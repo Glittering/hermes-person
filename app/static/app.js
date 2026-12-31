@@ -1,4 +1,4 @@
-/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话（P1.4/P1.5/P2.1）
+/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话 + 音量口型（P1.4–P2.3）
  * 协议见 docs/开发计划.md §3.2：
  *   client → server: hello / chat{text} / stop / playback.done{run_id} /
  *                    voice.start{mime} / voice.chunk{data(base64)} / voice.end{mime}
@@ -143,6 +143,78 @@
     if (!currentAudio) playNext();
   }
 
+  /* ---------------- 音量驱动口型（P2.3） ----------------
+   * 每个 TTS 音频在 AudioContext 已解锁时接 MediaElementSource → Analyser(fftSize=512) → destination；
+   * rAF 读时域 RMS → mouthDriver（α=0.35 平滑；>0.06 张嘴 / <0.03 闭嘴；每帧最多切一次；80ms 冷却）
+   * → rig.setMouthLevel(level)（--voice 身体跟随）+ rig.setMouthOpen(open)（talk 帧 / base emote 帧）。
+   * 未解锁 / 不支持 Web Audio 时不接图：保持 P2.2 行为（播放期间固定 talk 帧）。 */
+  let audioCtx = null;
+  let analyser = null;
+  let analyserBuf = null;
+  let mouth = null;
+  let mouthRaf = 0;
+
+  function ensureAudioGraph() {
+    if (audioCtx) return audioCtx;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try {
+      audioCtx = new AC();
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0;         // 平滑在 mouthDriver 里做
+      analyserBuf = new Uint8Array(analyser.fftSize);
+      analyser.connect(audioCtx.destination);
+      mouth = (window.mouthDriver && window.mouthDriver.create) ? window.mouthDriver.create() : null;
+    } catch (e) {
+      audioCtx = null; analyser = null; analyserBuf = null; mouth = null;
+      return null;
+    }
+    return audioCtx;
+  }
+
+  function unlockAudio() {
+    const ctx = ensureAudioGraph();
+    if (ctx && ctx.state === 'suspended') {
+      try {
+        const p = ctx.resume();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  function mouthLoop() {
+    mouthRaf = requestAnimationFrame(mouthLoop);
+    if (!analyser || !analyserBuf || !mouth) return;
+    analyser.getByteTimeDomainData(analyserBuf);
+    let sum = 0;
+    for (let i = 0; i < analyserBuf.length; i++) {
+      const x = (analyserBuf[i] - 128) / 128;
+      sum += x * x;
+    }
+    const rms = Math.sqrt(sum / analyserBuf.length);
+    const res = mouth.step(rms, performance.now());
+    if (window.rig) {
+      if (typeof rig.setMouthLevel === 'function') rig.setMouthLevel(res.level);
+      if (typeof rig.setMouthOpen === 'function') rig.setMouthOpen(res.talking);
+    }
+  }
+
+  function startMouth() {
+    if (!mouth || mouthRaf) return;
+    mouth.reset();
+    mouthRaf = requestAnimationFrame(mouthLoop);
+  }
+
+  function stopMouth() {
+    if (mouthRaf) { cancelAnimationFrame(mouthRaf); mouthRaf = 0; }
+    if (mouth) mouth.reset();
+    if (window.rig) {
+      if (typeof rig.setMouthOpen === 'function') rig.setMouthOpen(false);
+      if (typeof rig.setMouthLevel === 'function') rig.setMouthLevel(0);
+    }
+  }
+
   function playNext() {
     if (!audioQueue.length) { onQueueDrained(); return; }
     const seg = audioQueue.shift();
@@ -150,6 +222,15 @@
     playCount += 1;
     const audio = new Audio(seg.url);
     currentAudio = audio;
+    let routed = false;
+    if (audioCtx && audioCtx.state === 'running' && analyser) {
+      try {
+        const src = audioCtx.createMediaElementSource(audio);
+        src.connect(analyser);
+        routed = true;
+      } catch (e) { routed = false; }
+    }
+    if (routed) startMouth(); else stopMouth();
     audio.onplay = function () { if (window.rig) rig.setTalking(true); };
     audio.onended = function () { currentAudio = null; playNext(); };
     audio.onerror = function () { currentAudio = null; playNext(); };
@@ -162,6 +243,7 @@
   }
 
   function onQueueDrained() {
+    stopMouth();
     if (window.rig) rig.setTalking(false);
     if (playCount > 0) {
       const rid = playRunId;
@@ -174,6 +256,7 @@
   function stopPlayback() {
     const abandoned = playRunId || curRunId;
     if (abandoned) bannedRunId = abandoned;      // 它迟到的 tts.segment 之后一律不播
+    stopMouth();
     audioQueue = [];
     if (currentAudio) {
       const a = currentAudio;
@@ -241,6 +324,7 @@
   function beginVoice() {
     if (voice.recording || voice.pending) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) { addSys('还没连上服务，请稍候再试…'); return; }
+    unlockAudio();                // 按住说话也是用户手势：顺便解锁 AudioContext
     voice.pressed = true;
     voice.pending = true;
     voice.transcribing = false;
@@ -418,6 +502,7 @@
   function submitChat() {
     const text = (input.value || '').trim();
     if (!text) return;
+    unlockAudio();                // 首次用户手势里解锁 AudioContext（自动播放策略）
     if (!sendJson({ type: 'chat', text: text })) {
       addSys('还没连上服务，请稍候再试…');
       return;
@@ -436,6 +521,7 @@
   });
 
   stopBtn.addEventListener('click', function () {
+    unlockAudio();
     sendJson({ type: 'stop' });
     stopPlayback();               // 立即静音 + 清队列 + 收 talk 帧
     finishCharBubble();

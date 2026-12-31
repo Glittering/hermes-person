@@ -1,9 +1,12 @@
 /* 立绘表演器（从「对话立绘试玩页」抽离）
  *
- * 对外只暴露：window.rig = { apply(cmd), setTalking(bool), setCatalog(c) }
+ * 对外只暴露：window.rig = { apply(cmd), setTalking(bool), setCatalog(c), setMouthLevel(v), setMouthOpen(bool) }
  *   - apply({emote?, act?, fx?, tilt?})  执行一条表演指令（语义同试玩页 executeCommand：
  *       act 自带 emote/fx；显式 emote 优先于动作自带表情；tilt 会 clamp 到白名单范围并保持）
- *   - setTalking(true/false)              说话期间显示 talk 帧并暂停眨眼；false 恢复 base emote
+ *   - setTalking(true/false)              说话会话开/关：true 默认张嘴（无音量驱动时保持 talk 帧，兼容旧行为），
+ *                                         false 恢复 base emote；会话期间眨眼基线照常（P2.3）
+ *   - setMouthOpen(bool)                  音量驱动口型（P2.3）：说话中 true→talk 帧，false→base emote 帧
+ *   - setMouthLevel(v 0..1)               写 CSS 变量 --voice：说话中 #charMotion 轻微跟随（scale/translateY）
  *   - setCatalog(c)                       接收 /api/catalog（目前只同步 tilt 范围）
  *
  * EMOTIONS / ACTIONS / FX / TILT 常量必须与 app/catalog.py 双向一致（test_catalog_consistency.py 守护）。
@@ -91,7 +94,7 @@
   }
 
   /* ===== 状态 ===== */
-  const state = { emote: 'smile', act: '待机中', tilt: TILT.def, talking: false };
+  const state = { emote: 'smile', act: '待机中', tilt: TILT.def, talking: false, mouthOpen: false, voice: 0 };
   let seq = 0;
   let resetTimer = null;
   let blinkTimer = null;
@@ -110,7 +113,8 @@
   function renderHead() {
     const e = bind();
     if (!e) return;
-    const show = state.talking ? 'talk' : state.emote;
+    // P2.3：说话会话中由音量驱动张嘴（talk 帧）/ 闭嘴（base emote 帧）
+    const show = state.talking ? (state.mouthOpen ? 'talk' : state.emote) : state.emote;
     Object.keys(e.headEls).forEach((k) => e.headEls[k].classList.toggle('on', k === show));
   }
 
@@ -134,11 +138,10 @@
     if (e.statusPill) e.statusPill.classList.toggle('acting', state.act !== '待机中');
   }
 
-  /* ===== 自动眨眼 ===== */
+  /* ===== 自动眨眼（P2.3：说话中也保持眨眼基线，张嘴/闭嘴上叠加 120ms 眨眼帧） ===== */
   function scheduleBlink() {
     clearTimeout(blinkTimer);
     blinkTimer = null;
-    if (state.talking) return;
     blinkTimer = setTimeout(() => {
       doBlink();
       scheduleBlink();
@@ -147,16 +150,17 @@
 
   function doBlink() {
     const e = bind();
-    if (!e || state.talking) return;
+    if (!e) return;
     if (!BLINKABLE.includes(state.emote)) return;
-    const cur = e.headEls[state.emote];
+    const showExpr = state.talking ? (state.mouthOpen ? 'talk' : state.emote) : state.emote;
+    const cur = e.headEls[showExpr];
     const blink = e.headEls.blink;
     if (!cur || !blink) return;
     blink.classList.add('on');
     cur.classList.remove('on');
     setTimeout(() => {
       blink.classList.remove('on');
-      renderHead(); // 眨眼期间状态可能变了（说话/切表情），按当前状态还原
+      renderHead(); // 眨眼期间状态可能变了（说话/闭嘴/切表情），按当前状态还原
     }, 120);
   }
 
@@ -240,17 +244,30 @@
     return true;
   }
 
-  /* ===== 对外：setTalking ===== */
+  /* ===== 对外：setTalking / setMouthOpen / setMouthLevel（P2.3） ===== */
   function setTalking(on) {
     on = !!on;
     if (state.talking === on) return;
     state.talking = on;
-    if (on) {
-      clearTimeout(blinkTimer);
-      blinkTimer = null;
-    }
+    state.mouthOpen = on;          // 进入说话会话先默认张嘴；音量驱动器每帧会按 RMS 校正
     renderHead();
-    if (!on) scheduleBlink();
+    scheduleBlink();               // 说话中继续眨眼基线（不再暂停）
+  }
+
+  function setMouthOpen(on) {
+    on = !!on;
+    if (state.mouthOpen === on) return;
+    state.mouthOpen = on;
+    if (state.talking) renderHead();
+  }
+
+  function setMouthLevel(v) {
+    v = Number(v);
+    if (!isFinite(v)) v = 0;
+    v = Math.max(0, Math.min(1, Math.round(v * 1000) / 1000));
+    if (v === state.voice) return;
+    state.voice = v;
+    document.documentElement.style.setProperty('--voice', String(v));
   }
 
   /* ===== 对外：setCatalog ===== */
@@ -279,5 +296,5 @@
     init();
   }
 
-  window.rig = { apply, setTalking, setCatalog };
+  window.rig = { apply, setTalking, setCatalog, setMouthLevel, setMouthOpen };
 })();

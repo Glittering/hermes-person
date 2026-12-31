@@ -6,6 +6,7 @@
 
 :root{
   --tilt:-10; /* 头部角度：-10 = 扶正（默认），0 = 原图姿势，正值 = 更歪；可用范围 -16 ~ +6 */
+  --voice:0;  /* P2.3 音量电平 0~1（rig.setMouthLevel 写）：说话中身体轻微跟随，停声回 0 */
 }
 
 /* ===== 舞台 ===== */
@@ -31,6 +32,9 @@
 .char-motion{
   position:relative;width:100%;aspect-ratio:1330/1773; /* 与立绘原图同比例，保证两层像素级对齐 */
   transform-origin:50% 100%;will-change:transform;
+  /* P2.3 音量跟随：独立 scale/translate 属性与动作的 transform 动画叠加互不覆盖（停声 --voice:0 → 无效果） */
+  scale:calc(1 + 0.012 * var(--voice, 0));
+  translate:0 calc(-0.6% * var(--voice, 0));
   filter:drop-shadow(0 16px 20px rgba(130,100,80,.16));
 }
 .lyr{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;user-select:none}
