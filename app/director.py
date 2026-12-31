@@ -2,7 +2,8 @@
 
 纯逻辑、无 IO，便于单测（docs/开发计划.md §3.3）：
 - 状态机：idle → thinking（on_chat 本地立即触发，实测 SSE 没有 run.started）→ speaking（首个 delta）→ idle
-- 表演映射：chat→act:think；tool.started→act:lean（同 run 2.5s 节流）；tool.completed(error)→emote:sad+fx:sweat；
+- 表演映射：chat→act:think；tool.started→按 catalog.TOOL_MOVES 映射动作（未命中回退 act:lean，同 run 2.5s 节流）；
+  tool.completed(error)→emote:sad+fx:sweat；approval.request→approval 审批条消息 + act:tilt（P3.1）；
   run.completed→act:nod；run.failed/cancelled→emote:speechless+fx:sweat；stop→status idle + rig emote neutral
 - 标签流式剥离：正文里的 `[emote|act|fx|tilt:值]` 立刻转成 rig 消息，不进气泡/朗读文本。
   未闭合的 `[` 尾巴（≤32 字符）暂存等下一个 delta；超长 / 非白名单类型当普通文本原样放行；非法值丢弃并 warn。
@@ -18,6 +19,7 @@ import re
 import time
 from typing import Callable
 
+from app import catalog as catalog_mod
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS, TILT
 
 log = logging.getLogger("hermes_person.director")
@@ -26,6 +28,22 @@ TAG_RE = re.compile(r"\[(emote|act|fx|tilt):([^\]]{1,16})\]")
 TAG_TYPES = ("emote", "act", "fx", "tilt")
 MAX_PENDING = 32
 LEAN_THROTTLE_S = 2.5
+APPROVAL_CHOICES = ("once", "session", "always", "deny")
+APPROVAL_COMMAND_MAX = 600
+APPROVAL_DESC_MAX = 300
+
+
+def _tool_move(tool: str) -> dict:
+    """按 tool 名取 rig 指令（catalog.TOOL_MOVES 可配置；未知工具回退默认）。每次读模块属性保证运行时替换生效。"""
+    moves = catalog_mod.TOOL_MOVES
+    default = catalog_mod.TOOL_MOVE_DEFAULT
+    move = moves.get((tool or "").lower(), default)
+    return dict(move)
+
+
+def _approval_request_id(frame: dict) -> str:
+    """Hermes approval.request 的请求号：session-authority 模式叫 prompt_id，legacy 模式叫 request_id。"""
+    return str(frame.get("prompt_id") or frame.get("request_id") or "")[:128]
 
 
 def _build_stage_instructions() -> str:
@@ -59,6 +77,8 @@ class Director:
         self._saw_delta = False
         self._act_used = False
         self._last_lean: float | None = None
+        self.approval_request_id: str | None = None   # P3.1：当前待用户确认的审批请求号
+        self._resolved_approvals: set[str] = set()    # 本轮已处理过的审批号（去重 approvals.responded）
 
     # ------------------------------------------------------------ 生命周期
 
@@ -71,6 +91,8 @@ class Director:
         self._saw_delta = False
         self._act_used = False
         self._last_lean = None
+        self.approval_request_id = None
+        self._resolved_approvals = set()
         self.state = "thinking"
         return [
             {"type": "status", "state": "thinking", "run_id": None},
@@ -98,6 +120,10 @@ class Director:
             return self._on_tool_started(frame)
         if name == "tool.completed":
             return self._on_tool_completed(frame)
+        if name == "approval.request":
+            return self._on_approval_request(frame)
+        if name == "approval.responded":
+            return self._on_approval_responded(frame)
         if name == "run.completed":
             return self._finish_completed()
         if name == "run.failed":
@@ -105,7 +131,7 @@ class Director:
         if name == "run.cancelled":
             return self._finish_cancelled()
         # run.started（实测无故不发重复消息）/ message.interim / reasoning.available /
-        # approval.* / subagent.* / replay.truncated 等：P1 忽略
+        # subagent.* / replay.truncated 等：忽略
         return []
 
     def on_playback_done(self, run_id: str | None = None) -> list[dict]:
@@ -118,23 +144,27 @@ class Director:
         return [_rig(act="nod"), {"type": "status", "state": "idle", "run_id": self.run_id}]
 
     def on_stop(self) -> list[dict]:
-        """用户点停止：立刻回 idle + neutral，丢弃未完成文本。"""
+        """用户点停止：立刻回 idle + neutral，丢弃未完成文本（有审批在等则先关闭审批条）。"""
+        out = self._close_pending_approval("stopped")
         self._buf = ""
         self.state = "idle"
-        return [
+        out += [
             {"type": "status", "state": "idle", "run_id": self.run_id},
             _rig(emote="neutral"),
         ]
+        return out
 
     def on_error(self, message: str) -> list[dict]:
         """创建 run / 消费事件流异常（非用户 stop）。"""
+        out = self._close_pending_approval("error")
         self._buf = ""
         self.state = "idle"
-        return [
+        out += [
             {"type": "run.error", "message": str(message)[:300]},
             _rig(emote="speechless", fx="sweat"),
             {"type": "status", "state": "idle", "run_id": self.run_id},
         ]
+        return out
 
     # ------------------------------------------------------------ 文本 / 标签流
 
@@ -243,12 +273,13 @@ class Director:
     # ------------------------------------------------------------ 工具事件
 
     def _on_tool_started(self, frame: dict) -> list[dict]:
-        out = [{"type": "tool", "phase": "started", "tool": frame.get("tool") or "",
+        tool = frame.get("tool") or ""
+        out = [{"type": "tool", "phase": "started", "tool": tool,
                 "preview": frame.get("preview") or ""}]
         now = self._clock()
         if self._last_lean is None or now - self._last_lean >= LEAN_THROTTLE_S:
             self._last_lean = now
-            out.append(_rig(act="lean"))
+            out.append(_rig(**_tool_move(tool)))
         return out
 
     def _on_tool_completed(self, frame: dict) -> list[dict]:
@@ -259,13 +290,60 @@ class Director:
             out.append(_rig(emote="sad", fx="sweat"))
         return out
 
+    # ------------------------------------------------------------ 审批（P3.1）
+
+    def _on_approval_request(self, frame: dict) -> list[dict]:
+        """approval.request → 审批条消息 + 角色歪头（act:tilt）。"""
+        rid = _approval_request_id(frame)
+        raw_choices = frame.get("choices")
+        choices = [str(c) for c in raw_choices if str(c) in APPROVAL_CHOICES] if isinstance(raw_choices, list) else []
+        if not choices:
+            choices = ["once", "deny"]
+        msg: dict = {
+            "type": "approval", "phase": "request", "request_id": rid,
+            "command": str(frame.get("command") or "")[:APPROVAL_COMMAND_MAX],
+            "description": str(frame.get("description") or "")[:APPROVAL_DESC_MAX],
+            "choices": choices,
+        }
+        gen = frame.get("execution_generation")
+        if isinstance(gen, int) and not isinstance(gen, bool):
+            msg["execution_generation"] = gen
+        self.approval_request_id = rid
+        self._resolved_approvals.discard(rid)
+        return [msg, _rig(act="tilt")]
+
+    def on_approval_resolved(self, request_id: str, choice: str) -> list[dict]:
+        """本客户端 POST 审批成功 / 外部（超时、别处）已处理：发 resolved 并关闭审批条（同号去重）。"""
+        rid = str(request_id or "")[:128]
+        key = rid or "_"
+        if key in self._resolved_approvals:
+            return []
+        self._resolved_approvals.add(key)
+        if self.approval_request_id == rid:
+            self.approval_request_id = None
+        return [{"type": "approval", "phase": "resolved", "request_id": rid, "choice": str(choice or "")[:32]}]
+
+    def _on_approval_responded(self, frame: dict) -> list[dict]:
+        """Hermes SSE 的 approval.responded（legacy 模式会发；authority 模式可能不发）。无请求号的帧忽略。"""
+        rid = _approval_request_id(frame)
+        if not rid:
+            return []
+        return self.on_approval_resolved(rid, str(frame.get("choice") or ""))
+
+    def _close_pending_approval(self, reason: str) -> list[dict]:
+        """有审批在等时关闭审批条（stop / 出错 / 收尾）。"""
+        rid, self.approval_request_id = self.approval_request_id, None
+        if rid is None:
+            return []
+        return [{"type": "approval", "phase": "closed", "reason": reason, "request_id": rid}]
+
     # ------------------------------------------------------------ 终态
 
     def _done_msg(self) -> dict:
         return {"type": "assistant.done", "text": self.text.strip()}
 
     def _finish_completed(self) -> list[dict]:
-        out = self._flush()
+        out = self._close_pending_approval("completed") + self._flush()
         done = self._done_msg()
         if self.tts_enabled and self.tts_segments > 0:
             out.append(done)          # 还有语音句子没播完：等前端 playback.done 再 nod + idle
@@ -277,7 +355,7 @@ class Director:
         return out
 
     def _finish_failed(self, frame: dict) -> list[dict]:
-        out = self._flush()
+        out = self._close_pending_approval("failed") + self._flush()
         if self.text.strip():
             out.append(self._done_msg())
         msg = frame.get("error") or frame.get("message") or "run failed"
@@ -288,7 +366,7 @@ class Director:
         return out
 
     def _finish_cancelled(self) -> list[dict]:
-        out = self._flush()
+        out = self._close_pending_approval("cancelled") + self._flush()
         if self.text.strip():
             out.append(self._done_msg())
         out.append(_rig(emote="speechless", fx="sweat"))

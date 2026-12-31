@@ -2,6 +2,9 @@
 
 必须与 app/static/rig.js 里的 EMOTIONS / ACTIONS / FX / TILT 常量双向一致，
 由 app/tests/test_catalog_consistency.py 守护（改一边不改另一边测试会红）。
+
+P3.1 新增 TOOL_MOVES / TOOL_MOVE_DEFAULT：Hermes tool 名 → rig 指令子集（工具细分表演）。
+可按需增删映射；值里的 act/emote/fx 必须来自下面的白名单，由 test_catalog_consistency.py 守护。
 """
 
 # 全部表情（含 talk 说话帧 / blink 眨眼帧）
@@ -22,6 +25,24 @@ FX = ["heart", "sparkle", "sweat", "question", "exclaim", "anger", "zzz", "music
 
 TILT = {"min": -16, "max": 6, "def": -10}  # 度；-10=扶正（默认），0=原图姿势，正值=更歪
 
+# P3.1 工具细分表演：Hermes tool 名（小写精确匹配）→ rig 指令子集（act / emote / fx）
+# 例子：terminal→凑近 lean、browser→思考 thinking、image_gen→星星 sparkle
+TOOL_MOVES = {
+    "terminal": {"act": "lean"},
+    "browser": {"emote": "thinking"},
+    "browser_navigate": {"emote": "thinking"},
+    "web_search": {"act": "peek"},
+    "read_file": {"act": "peek"},
+    "search_files": {"act": "peek"},
+    "write_file": {"act": "nod"},
+    "patch": {"act": "nod"},
+    "image_gen": {"fx": "sparkle"},
+    "image_search": {"emote": "thinking"},
+}
+
+# 未命中 TOOL_MOVES 的工具：沿用 P1 行为（凑近 lean）
+TOOL_MOVE_DEFAULT = {"act": "lean"}
+
 
 def catalog_dict() -> dict:
     """GET /api/catalog 的响应体（§3.1 契约；model 段是给模型/标签校验用的子集）。"""
@@ -31,4 +52,6 @@ def catalog_dict() -> dict:
         "fx": list(FX),
         "tilt": dict(TILT),
         "model": {"emotions": list(MODEL_EMOTIONS)},
+        "tool_moves": {k: dict(v) for k, v in TOOL_MOVES.items()},
+        "tool_move_default": dict(TOOL_MOVE_DEFAULT),
     }

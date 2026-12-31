@@ -87,6 +87,29 @@
   .tool-line .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#d3a37e;margin-right:6px}
   .tool-line.err .dot{background:#d07a6a}
 
+  /* ===== 审批条（P3.1：approval.request → 角色歪头 + 弹条；点按钮调 POST /v1/runs/{id}/approval） ===== */
+  .approval-bar{
+    margin:2px 4px 8px;padding:10px 12px;border-radius:12px;
+    background:#fff7e8;border:1px solid #f0d1a8;box-shadow:0 4px 12px rgba(190,140,90,.12);
+  }
+  .approval-bar[hidden]{display:none}
+  .approval-head{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:#8a5a2c;margin-bottom:6px}
+  .approval-head .dot{width:7px;height:7px;border-radius:50%;background:#e0a458;flex:none}
+  .approval-cmd{
+    margin:0 0 8px;padding:7px 9px;border-radius:8px;background:#fffdf8;border:1px solid #f2e3cf;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.5;color:#5f4a3a;
+    max-height:84px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+  }
+  .approval-btns{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+  .approval-btns button{
+    appearance:none;border-radius:9px;padding:6px 11px;font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;
+    border:1px solid #e8d3bb;background:#fffaf3;color:#7a573d;
+  }
+  .approval-btns button.primary{background:linear-gradient(180deg,#d59a7a,#c48563);color:#fff;border-color:transparent}
+  .approval-btns button.danger{background:#fff1ec;border-color:#eec3b4;color:#b2452c}
+  .approval-btns button:disabled{opacity:.5;cursor:not-allowed}
+  .approval-err{margin-top:6px;font-size:12px;color:#b2452c}
+
   .chat-input{display:flex;gap:8px;margin-top:10px}
   .chat-input input{
     flex:1;min-width:0;border:1px solid var(--line);background:#fffaf5;border-radius:12px;padding:10px 13px;
@@ -164,6 +187,12 @@
     </div>
     <div class="messages" id="messages">
       <div class="empty" id="emptyHint">还没有消息，先和她说句话吧～</div>
+    </div>
+    <div class="approval-bar" id="approvalBar" hidden>
+      <div class="approval-head"><span class="dot"></span><span id="approvalDesc">需要你确认一个操作</span></div>
+      <pre class="approval-cmd" id="approvalCmd"></pre>
+      <div class="approval-btns" id="approvalBtns"></div>
+      <div class="approval-err" id="approvalErr" hidden></div>
     </div>
     <div class="tool-line" id="toolLine" hidden><span class="dot"></span><span id="toolText"></span></div>
     <form class="chat-input" id="chatForm" autocomplete="off">

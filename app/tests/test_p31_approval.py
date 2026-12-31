@@ -87,9 +87,9 @@ def test_tool_move_case_insensitive_and_default_for_unknown(monkeypatch):
     m2 = d.on_frame({"event": "tool.started", "tool": "mystery_tool", "preview": "", "tool_call_id": "c2"})
     assert m2[1]["cmd"] == {"act": "lean"}
 
-    # 映射表可配置：运行时替换 director.TOOL_MOVES 即生效（读模块级变量，不写死）
-    import app.director as director_mod
-    monkeypatch.setattr(director_mod, "TOOL_MOVES", {"custom_tool": {"act": "bounce"}})
+    # 映射表可配置：运行时替换 catalog.TOOL_MOVES 即生效（director 每次按模块属性读取，不写死）
+    import app.catalog as catalog_mod
+    monkeypatch.setattr(catalog_mod, "TOOL_MOVES", {"custom_tool": {"act": "bounce"}})
     clock["t"] = 106.0
     m3 = d.on_frame({"event": "tool.started", "tool": "custom_tool", "preview": "", "tool_call_id": "c3"})
     assert m3[1]["cmd"] == {"act": "bounce"}
@@ -185,7 +185,7 @@ def test_approval_pending_closed_on_stop_and_reset_on_new_chat():
     # 新对话重置审批状态与去重集合
     d.on_chat("再来")
     d.set_run_id("r2")
-    m2 = d.on_frame(approval_frame(prompt_id="p1"))
+    m2 = d.on_frame(approval_frame(prompt_id="p1", run_id="r2"))
     assert m2[0]["phase"] == "request"
 
 

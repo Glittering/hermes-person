@@ -238,7 +238,8 @@ def test_ws_approval_stop_closes_bar_and_clears_pending(monkeypatch):
         ws.send_json({"type": "chat", "text": "测停止"})
         recv_approval(ws)
         ws.send_json({"type": "stop"})
-        msgs = recv_until(ws, lambda ms: any(m.get("type") == "status" and m.get("state") == "idle" for m in ms))
+        msgs = recv_until(ws, lambda ms: any(m.get("type") == "status" and m.get("state") == "idle" for m in ms)
+                          and any(m.get("type") == "rig" and m.get("cmd") == {"emote": "neutral"} for m in ms))
         assert msgs[0] == {"type": "approval", "phase": "closed", "reason": "stopped", "request_id": "p1"}
         assert msgs[1:] == [
             {"type": "status", "state": "idle", "run_id": "run_ap1"},
@@ -266,28 +267,29 @@ def test_ws_approval_resume_replays_request_and_tilt(monkeypatch):
     }
     install_ws_env(monkeypatch, script=script, gates=gates, resolve_calls=resolve_calls)
 
-    # 第一次连接：起 run，收到审批请求后断线
-    with TestClient(app).websocket_connect("/ws") as ws1:
-        ws1.send_json({"type": "chat", "text": "测续传审批"})
-        first = recv_approval(ws1)
-        assert first[-1] == {"type": "rig", "cmd": {"act": "tilt"}}
+    with TestClient(app) as client:
+        # 第一次连接：起 run，收到审批请求后断线
+        with client.websocket_connect("/ws") as ws1:
+            ws1.send_json({"type": "chat", "text": "测续传审批"})
+            first = recv_approval(ws1)
+            assert first[-1] == {"type": "rig", "cmd": {"act": "tilt"}}
 
-    # 重连：resume 从 last_seq=0 回放 → 必须看到 approval request 和 rig tilt（都带 _seq）
-    with TestClient(app).websocket_connect("/ws") as ws2:
-        ws2.send_json({"type": "resume", "run_id": "run_ap1", "last_seq": 0})
-        replayed = recv_until(ws2, lambda ms: any(m.get("type") == "resume.ok" for m in ms))
-        ok = replayed[-1]
-        assert ok["type"] == "resume.ok" and ok["state"] == "thinking"
-        by_type = [m for m in replayed if m.get("type") == "approval" and m.get("phase") == "request"]
-        assert len(by_type) == 1 and by_type[0]["request_id"] == "p1" and isinstance(by_type[0].get("_seq"), int)
-        tilts = [m for m in replayed if m.get("type") == "rig" and m.get("cmd") == {"act": "tilt"}]
-        assert len(tilts) == 1 and isinstance(tilts[0].get("_seq"), int)
+        # 重连：resume 从 last_seq=0 回放 → 必须看到 approval request 和 rig tilt（都带 _seq）
+        with client.websocket_connect("/ws") as ws2:
+            ws2.send_json({"type": "resume", "run_id": "run_ap1", "last_seq": 0})
+            replayed = recv_until(ws2, lambda ms: any(m.get("type") == "resume.ok" for m in ms))
+            ok = replayed[-1]
+            assert ok["type"] == "resume.ok" and ok["state"] == "thinking"
+            by_type = [m for m in replayed if m.get("type") == "approval" and m.get("phase") == "request"]
+            assert len(by_type) == 1 and by_type[0]["request_id"] == "p1" and isinstance(by_type[0].get("_seq"), int)
+            tilts = [m for m in replayed if m.get("type") == "rig" and m.get("cmd") == {"act": "tilt"}]
+            assert len(tilts) == 1 and isinstance(tilts[0].get("_seq"), int)
 
-        ws2.send_json({"type": "approval.respond", "request_id": "p1", "choice": "deny"})
-        tail = recv_until(ws2, lambda ms: any(m.get("type") == "status" and m.get("state") == "idle" for m in ms))
-        assert tail[0] == {"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "deny"}
-        assert resolve_calls == [{"run_id": "run_ap1", "choice": "deny", "request_id": "p1",
-                                  "execution_generation": 2}]
+            ws2.send_json({"type": "approval.respond", "request_id": "p1", "choice": "deny"})
+            tail = recv_until(ws2, lambda ms: any(m.get("type") == "status" and m.get("state") == "idle" for m in ms))
+            assert tail[0] == {"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "deny"}
+            assert resolve_calls == [{"run_id": "run_ap1", "choice": "deny", "request_id": "p1",
+                                      "execution_generation": 2}]
 
 
 def test_ws_tool_moves_follow_catalog_mapping(monkeypatch):

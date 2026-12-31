@@ -7,6 +7,8 @@
                                `: keepalive` / `: open` / `: stream closed` 注释帧忽略
 - GET  /v1/runs/{id}           查询状态/输出（status: started/running/completed/failed/cancelled/stopping）
 - POST /v1/runs/{id}/stop      → {"status": "stopping"}；终态事件异步到达（run.cancelled / run.failed，interrupted=true）
+- POST /v1/runs/{id}/approval  → 审批响应；P3.1：session-authority 模式 body 必须严格为
+                                 {request_id=prompt_id, execution_generation, choice}；legacy 模式 {choice[, request_id]}
 
 每帧对外统一成 dict：原 payload 字段 + `_seq`（来自 SSE id:，缺省取 payload.seq，再缺省 None）。
 """
@@ -167,6 +169,36 @@ async def stop_run(client: httpx.AsyncClient, run_id: str) -> dict:
         return resp.json()
     except ValueError:
         return {}
+
+
+async def resolve_approval(
+    client: httpx.AsyncClient,
+    run_id: str,
+    *,
+    choice: str,
+    request_id: str | None = None,
+    execution_generation: int | None = None,
+) -> dict:
+    """POST /v1/runs/{run_id}/approval 提交审批选择（once/session/always/deny）。
+
+    两种 Hermes 部署形态：
+    - session-authority（本机实测）：body 严格等于 {request_id, execution_generation, choice}（多/少键都 400 invalid_params），
+      request_id 取 approval.request 的 prompt_id；返回 {"run_id","status":"resolved","prompt_id"}。
+    - legacy：body {choice[, request_id]}；返回 {"object":"hermes.run.approval_response",...,"resolved": N}。
+    """
+    payload: dict[str, Any] = {"choice": choice}
+    if isinstance(execution_generation, int) and not isinstance(execution_generation, bool):
+        payload["request_id"] = request_id or ""
+        payload["execution_generation"] = execution_generation
+    elif request_id:
+        payload["request_id"] = request_id
+    resp = await client.post(f"/v1/runs/{run_id}/approval", json=payload)
+    _check_response(resp, f"POST /v1/runs/{run_id}/approval")
+    try:
+        data = resp.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 async def stream_events(

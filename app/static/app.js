@@ -1,10 +1,12 @@
-/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话 + 音量口型 + 断线重连续传（P1.4–P2.4）
+/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话 + 音量口型 + 断线重连续传 + 审批条（P1.4–P3.1）
  * 协议见 docs/开发计划.md §3.2：
  *   client → server: hello{session_id?} / chat{text} / stop / playback.done{run_id} /
- *                    resume{run_id,last_seq} / voice.start{mime} / voice.chunk{data(base64)} / voice.end{mime}
+ *                    resume{run_id,last_seq} / voice.start{mime} / voice.chunk{data(base64)} / voice.end{mime} /
+ *                    approval.respond{request_id,choice}
  *   server → client: hello.ok{catalog,session_id} / status{state,run_id} / assistant.delta{delta} /
  *                    assistant.done{text} / rig{cmd} / tts.segment{seq,text,url,run_id} /
  *                    transcript{text,final} / tool{phase,tool,preview?,error?,duration?} / run.error{message} /
+ *                    approval{phase:request|resolved|closed|error,request_id,command?,description?,choices?,choice?,message?} /
  *                    resume.ok{run_id,from_seq,to_seq,last_seq,replayed,truncated,state} / resume.miss{run_id}
  *   P2.4：WS 断线自动重连（退避 0.5/1/2/5s 封顶）；断线前在回复中 → 重连 hello.ok 后发 resume{run_id,last_seq}，
  *   服务端从每 run 最近 200 帧出站缓冲回放丢失帧（回放帧带 _seq）；localStorage 持久化 session_id 与最近消息。
@@ -23,6 +25,11 @@
   const connHint = $('connHint');
   const toolLine = $('toolLine');
   const toolText = $('toolText');
+  const approvalBar = $('approvalBar');
+  const approvalDesc = $('approvalDesc');
+  const approvalCmd = $('approvalCmd');
+  const approvalBtns = $('approvalBtns');
+  const approvalErr = $('approvalErr');
 
   const HISTORY_KEY = 'hermes-person.history.v1';
   const HISTORY_MAX = 50;
@@ -41,6 +48,8 @@
   let pendingResume = false;       // 断线时还在回复中：重连 hello.ok 后发 resume{run_id,last_seq}
   let pendingPlaybackDone = null;  // 断线期间队列播完：重连 resume 完成后补发 playback.done
   let runActive = false;           // 发出 chat/transcript 之后、收到 status idle 之前为 true
+  let curState = 'idle';           // 服务端 status.state 镜像（thinking/speaking/idle）
+  let pendingApproval = null;      // P3.1：当前待确认的审批 {request_id, choices}
 
   /* ---------------- 气泡 ---------------- */
   function removeEmpty() {
@@ -129,6 +138,68 @@
       toolText.textContent = '工具完成：' + (msg.tool || '') + d;
       toolHideTimer = setTimeout(hideTool, 2500);
     }
+  }
+
+  /* ---------------- 审批条（P3.1） ---------------- */
+  const APPROVAL_LABELS = { once: '允许本次', session: '本会话允许', always: '始终允许', deny: '拒绝' };
+  const APPROVAL_DONE_TEXT = {
+    once: '已允许本次操作', session: '已允许（本会话内有效）', always: '已允许（始终有效）', deny: '已拒绝操作'
+  };
+
+  function hideApproval() {
+    pendingApproval = null;
+    approvalBar.hidden = true;
+    approvalBtns.textContent = '';
+    approvalErr.hidden = true;
+    approvalErr.textContent = '';
+  }
+
+  function enableApprovalBtns() {
+    const btns = approvalBtns.querySelectorAll('button');
+    for (let i = 0; i < btns.length; i++) btns[i].disabled = false;
+  }
+
+  function restoreConn() {
+    if (voice.recording) { setConn('听你说…（松开发送）'); return; }
+    if (voice.transcribing) { setConn('识别中…'); return; }
+    if (pendingApproval) { setConn('等待你确认…'); return; }
+    if (curState === 'thinking') setConn('思考中…');
+    else if (curState === 'speaking') setConn('回复中…');
+    else setConn('已连接 · Hermes');
+  }
+
+  function showApproval(msg) {
+    const choices = (Array.isArray(msg.choices) && msg.choices.length) ? msg.choices.slice() : ['once', 'deny'];
+    pendingApproval = { request_id: msg.request_id || '', choices: choices };
+    approvalDesc.textContent = msg.description || '需要你确认一个操作';
+    approvalCmd.textContent = msg.command || '';
+    approvalErr.hidden = true;
+    approvalErr.textContent = '';
+    approvalBtns.textContent = '';
+    choices.forEach(function (choice) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = APPROVAL_LABELS[choice] || choice;
+      if (choice === 'once') b.className = 'primary';
+      else if (choice === 'deny') b.className = 'danger';
+      b.dataset.choice = choice;
+      b.addEventListener('click', function () { respondApproval(choice); });
+      approvalBtns.appendChild(b);
+    });
+    approvalBar.hidden = false;
+  }
+
+  function respondApproval(choice) {
+    if (!pendingApproval) return;
+    const btns = approvalBtns.querySelectorAll('button');
+    for (let i = 0; i < btns.length; i++) btns[i].disabled = true;
+    approvalErr.hidden = true;
+    if (!sendJson({ type: 'approval.respond', request_id: pendingApproval.request_id, choice: choice })) {
+      addSys('还没连上服务，审批没发出去');
+      enableApprovalBtns();
+      return;
+    }
+    setConn('正在提交审批…');
   }
 
   /* ---------------- 按句 TTS 播放队列（P1.5 + P2.2） ----------------
@@ -345,6 +416,7 @@
     voice.pending = true;
     voice.transcribing = false;
     if (busy) sendJson({ type: 'stop' });   // 按住说话即打断当前回复
+    hideApproval();
     stopPlayback();
     finishCharBubble();
     setConn('准备麦克风…');
@@ -437,6 +509,7 @@
         break;
       case 'resume.ok':
         pendingResume = false;
+        curState = msg.state || 'idle';
         if (msg.state === 'idle') {
           runActive = false;
           setBusy(false);
@@ -456,7 +529,9 @@
         pendingResume = false;
         pendingPlaybackDone = null;
         runActive = false;
+        curState = 'idle';
         curRunId = null;
+        hideApproval();
         setBusy(false);
         stopPlayback(false);
         finishCharBubble();
@@ -466,9 +541,13 @@
         setConn('已连接 · Hermes');
         break;
       case 'status':
+        curState = msg.state || 'idle';
         if (msg.run_id) curRunId = msg.run_id;
         else if (msg.state === 'thinking') curRunId = null;
-        if (msg.state === 'idle') runActive = false; else runActive = true;
+        if (msg.state === 'idle') {
+          runActive = false;
+          if (pendingApproval) hideApproval();
+        } else runActive = true;
         setBusy(msg.state !== 'idle');
         if (msg.state === 'thinking') setConn('思考中…');
         else if (msg.state === 'speaking') setConn('回复中…');
@@ -503,6 +582,25 @@
         break;
       case 'tool':
         showTool(msg);
+        break;
+      case 'approval':
+        if (msg.phase === 'request') {
+          showApproval(msg);
+          setConn('等待你确认…');
+        } else if (msg.phase === 'resolved') {
+          hideApproval();
+          if (APPROVAL_DONE_TEXT[msg.choice]) addSys(APPROVAL_DONE_TEXT[msg.choice]);
+          restoreConn();
+        } else if (msg.phase === 'closed') {
+          hideApproval();
+          restoreConn();
+        } else if (msg.phase === 'error') {
+          if (pendingApproval && msg.request_id && msg.request_id !== pendingApproval.request_id) break;
+          approvalErr.textContent = msg.message || '审批提交失败';
+          approvalErr.hidden = false;
+          enableApprovalBtns();
+          restoreConn();
+        }
         break;
       case 'run.error':
         addSys('出错了：' + (msg.message || '未知错误'));
@@ -591,6 +689,7 @@
       return;
     }
     stopPlayback();               // 打断上一轮还没播完的语音
+    hideApproval();               // 新消息：旧审批条作废（服务端同步清空 _approval）
     finishCharBubble();           // 上一条未完成的角色气泡归档
     seqTracker.reset();           // 新 run 的计数从 0 起（服务端新 buffer 的 seq 也从 1 起）
     curRunId = null;
@@ -610,6 +709,7 @@
   stopBtn.addEventListener('click', function () {
     unlockAudio();
     sendJson({ type: 'stop' });
+    hideApproval();
     stopPlayback();               // 立即静音 + 清队列 + 收 talk 帧
     finishCharBubble();
   });

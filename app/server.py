@@ -4,7 +4,7 @@
 - GET /                   static/index.html 及静态资源（/rig.js /app.js /rig.css /assets/*）
 - GET /api/health         Hermes 可达性（带 key 探 /v1/models）
 - GET /api/catalog        表演白名单（app/catalog.py）
-- WS  /ws                 聊天/表演唯一交互通道（docs/开发计划.md §3.2 的 JSON 协议）
+- WS  /ws                 聊天/表演/审批唯一交互通道（docs/开发计划.md §3.2 的 JSON 协议）
 - GET /api/tts/{sha1}.mp3  TTS 缓存音频（P1.5，未命中 404）
 """
 from __future__ import annotations
@@ -27,11 +27,12 @@ from fastapi.staticfiles import StaticFiles
 
 from app.catalog import catalog_dict
 from app.config import APP_DIR, Settings, get_settings
-from app.director import STAGE_INSTRUCTIONS, Director
+from app.director import APPROVAL_CHOICES, STAGE_INSTRUCTIONS, Director
 from app.hermes_runs import (
     TERMINAL_EVENTS,
     create_run,
     make_client,
+    resolve_approval,
     stop_run,
     stream_events,
 )
@@ -328,6 +329,8 @@ class ChatSession:
         self._send_lock = asyncio.Lock()
         self._record: RunBuffer | None = None    # P2.4：当前（或最近一轮）run 的出站缓冲
         self._runs: "OrderedDict[str, RunBuffer]" = OrderedDict()
+        # P3.1：当前待确认的 Hermes 审批 {run_id, request_id, execution_generation, choices}
+        self._approval: dict | None = None
 
     async def start(self) -> None:
         self.client = make_client(self.settings)
@@ -399,6 +402,8 @@ class ChatSession:
             await self.on_stop()
         elif mtype == "playback.done":
             await self.send_many(self.director.on_playback_done(msg.get("run_id")))
+        elif mtype == "approval.respond":
+            await self.on_approval_respond(msg.get("request_id"), msg.get("choice"))
         elif mtype == "voice.start":
             await self.on_voice_start(msg.get("mime"))
         elif mtype == "voice.chunk":
@@ -429,6 +434,7 @@ class ChatSession:
             return
         old_run = self.run_id
         self.run_id = None
+        self._approval = None
         self._gen += 1                      # 旧 run 作废：后续帧全部丢弃
         gen = self._gen
         self._cancel_tts()
@@ -484,10 +490,72 @@ class ChatSession:
     async def on_stop(self) -> None:
         run = self.run_id
         self.run_id = None
+        self._approval = None
         self._gen += 1
         self._cancel_tts()
         await self._stop_run_quietly(run)
         await self.send_many(self.director.on_stop())
+
+    # ---------------------------------------------------------- 审批（P3.1）
+
+    async def on_approval_respond(self, request_id: Any, choice: Any) -> None:
+        """前端点了审批条：校验后调 POST /v1/runs/{run_id}/approval，成功发 approval resolved。"""
+        rid = request_id if isinstance(request_id, str) else ""
+        choice = choice if isinstance(choice, str) else ""
+        ap = self._approval
+        if self.run_id is None or ap is None:
+            await self.send({"type": "approval", "phase": "error", "request_id": rid,
+                             "message": "当前没有待确认的审批"}, record=False)
+            return
+        expected = ap.get("request_id") or ""
+        if rid and expected and rid != expected:
+            await self.send({"type": "approval", "phase": "error", "request_id": rid,
+                             "message": "审批请求已失效（可能已超时或被处理）"}, record=False)
+            return
+        rid = expected or rid
+        allowed = [c for c in (ap.get("choices") or []) if c in APPROVAL_CHOICES] or ["once", "deny"]
+        if choice not in allowed:
+            await self.send({"type": "approval", "phase": "error", "request_id": rid,
+                             "message": f"不支持的审批选项：{choice!r}（可用：{', '.join(allowed)}）"}, record=False)
+            return
+        gen = self._gen
+        try:
+            await resolve_approval(
+                self.client,
+                ap.get("run_id") or self.run_id,
+                choice=choice,
+                request_id=expected or None,
+                execution_generation=ap.get("execution_generation"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("审批响应失败: %s: %s", type(exc).__name__, exc)
+            await self.send({"type": "approval", "phase": "error", "request_id": rid,
+                             "message": str(exc)[:300]}, record=False)
+            return
+        if gen != self._gen:
+            return                          # 等 POST 期间被 stop/新消息取代：审批条已由 closed 处理
+        if self._approval is ap:
+            self._approval = None
+        await self.send_many(self.director.on_approval_resolved(rid, choice))
+
+    def _note_approval_frame(self, frame: dict) -> None:
+        """记录/清除当前待确认审批（来自 Hermes SSE 帧；session-authority 用 prompt_id，legacy 用 request_id）。"""
+        name = frame.get("event")
+        if name == "approval.request":
+            rid = str(frame.get("prompt_id") or frame.get("request_id") or "")[:128]
+            gen = frame.get("execution_generation")
+            raw_choices = frame.get("choices")
+            choices = [str(c) for c in raw_choices] if isinstance(raw_choices, list) else []
+            self._approval = {
+                "run_id": frame.get("run_id") or self.run_id,
+                "request_id": rid,
+                "execution_generation": gen if isinstance(gen, int) and not isinstance(gen, bool) else None,
+                "choices": choices,
+            }
+        elif name == "approval.responded":
+            rid = str(frame.get("prompt_id") or frame.get("request_id") or "")[:128]
+            if self._approval is not None and (not rid or rid == self._approval.get("request_id")):
+                self._approval = None
 
     # ---------------------------------------------------------- 语音输入（P2.1）
 
@@ -612,6 +680,8 @@ class ChatSession:
                     if tts is not None and name == "run.completed":
                         # 残尾必须在 director 判断「本轮有没有 TTS 段」之前派发并计数
                         tts.flush()
+                    if name in ("approval.request", "approval.responded"):
+                        self._note_approval_frame(frame)
                     for msg in self.director.on_frame(frame):
                         if tts is not None and msg.get("type") == "assistant.delta":
                             tts.feed(msg["delta"])
