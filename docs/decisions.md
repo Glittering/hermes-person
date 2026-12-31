@@ -56,6 +56,20 @@
   - `app/server.py`：`approval.respond` 校验 pending / request_id / 允许选项；校验失败或上游异常发 `approval{phase:"error", message}`，**保留 pending 可重试**（如 409）；成功后清 pending 并广播 `resolved`。
 - 验收隔离备注：同一 Hermes session 内被拒后，模型会带着“同类文件写入被系统拦下”的历史拒绝重试，导致后续场景不触发 `approval.request`；P3.1 浏览器验收脚本对 A/C/D 与 B、E 分别使用全新 Hermes 会话（`/tmp/p31_serve.py` 仅替换 `settings.session_id`，不改产品代码/`app/run.sh`/全局配置）。产品本身仍使用固定 `hermes-person-web` 会话。
 
+## D9（P3.2 定稿，2026-12-31）：桌面置顶小窗用 Electron 45.8.3，页面级 mini 模式 + 透明无边框原生窗口
+
+- 背景/证据：
+  - 本机未安装 Rust/cargo（Tauri 工具链不可用），已有 node v22.23.2、npm 10.9.8（registry `https://registry.npmmirror.com/`）；选 Electron 并固定 **45.8.3**（`desktop/package.json` + `package-lock.json` 入库，`desktop/node_modules/` 写 `.gitignore`）。
+  - 安装踩坑：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npm install` 两次仍走 github 下载卡住（约 1MB/几分钟）；`curl` 直连 npmmirror 约 18MB/s（115MB/6.4s）。可用方式：先 `npm install` 装包，再 `cd desktop && npm_config_electron_mirror=https://npmmirror.com/mirrors/electron/ node node_modules/electron/install.js`（二进制缓存 `~/Library/Caches/electron/.../electron-v45.8.3-darwin-arm64.zip`），`./node_modules/.bin/electron --version` → v45.8.3。
+  - 真实验收：Quartz `layer=3`（floating 置顶）、原生 `screencapture -l` RGBA 840x1400 四角 alpha=0、CGEvent 真实拖拽 topbar +90/+60 与立绘区 +60/+45、点击最小化/关闭、真实聊天「小窗正常」、离线页自动恢复；见 `docs/perf.md` P3.2。
+- 决定：
+  - **Electron 壳**放 `desktop/`：`window_config.js` 纯函数（420x700、`frame:false`、`transparent:true`、`backgroundColor:'#00000000'`、`hasShadow:false`、`alwaysOnTop:true`、`skipTaskbar:true`、`resizable/maximizable/fullscreenable:false`、`movable/minimizable:true`、`show:false`、`webPreferences={contextIsolation:true,nodeIntegration:false,sandbox:true,spellcheck:false,backgroundThrottling:false,preload}`）；`main.js` 负责单实例锁、`ready-to-show`、`setAlwaysOnTop(true,'floating')`、`did-fail-load` → `offline.html`、IPC 最小化/关闭、`window-all-closed` 一律 `app.quit()`（关窗即退出、不留后台）；`preload.js` 通过 `contextBridge` 仅暴露 `{isDesktop,platform,minimize,close}` 并在 DOMContentLoaded 加 `is-electron`。
+  - **mini 是页面级模式**：入口 URL 固定 `http://127.0.0.1:8790/?mini=1`（`HERMES_PERSON_URL` 可覆盖，覆盖时保留原 query 并强制追加 `mini=1`，非法值回退默认）；`index.html` head 内联脚本按 query 加 `html.mini`，CSS 在 `html.is-electron.mini` 下切换为 420x700 单列紧凑布局、`html/body` 透明、仅圆角卡片有不透明底色。
+  - **拖拽/按钮**：topbar 与 `.stage-col` 设 `-webkit-app-region: drag`（`user-select:none`），`.win-controls` 与 `.winMin/.winClose` 设 `no-drag`；最小化/关闭按钮通过 preload IPC 调用 `BrowserWindow.fromWebContents(event.sender)`；mini 隐藏旧 `#statusClose`。
+  - **无系统开机自启**：不写 LaunchAgent；`ensureNoAutoStart(app)` 仅当 `getLoginItemSettings().openAtLogin===true` 时调用 `setLoginItemSettings({openAtLogin:false})`，从不设置 `openAtLogin:true`；验收确认 `openAtLogin=false`、启动前后 LaunchAgents 目录无变化。
+  - **离线兜底**：`HERMES_PERSON_URL` 目标加载失败（主 frame 且非 `-3` 取消）→ 加载 `desktop/offline.html?url=<appUrl>`（透明、可拖拽、可关窗），每 1500ms `fetch(<origin>/api/health,{mode:'no-cors',cache:'no-store'})`，成功后 `location.replace(appUrl)` 自动恢复，无需手动刷新。
+  - **验收方法**：`webContents.sendInputEvent` 与 CDP `Input.dispatchMouseEvent` 无法拖 `-webkit-app-region: drag` 无边框窗口，真实拖拽/点击须用 OS 级 CGEvent（`/tmp/p32_drag`）；`win.getBackgroundColor()` 不体现 alpha，透明用原生 `screencapture -l` 像素 alpha 证明；Quartz 显示动画瞬时可能读到 420x702，需等稳定后测 420x700。
+
 ## F1（P1.1，2026-12-31）：pytest 用 `uv run --with pytest` 叠在 Hermes venv python 上跑
 
 - 证据：8 个 Hermes venv python 全都没有 pytest；`uv run --python "$HERMES_PY" --with pytest` 以 overlay 方式工作（实测 pytest 9.2.0 + fastapi 0.133.1 + httpx 0.28.1 + speech.transcription 同时可 import），不改 Hermes venv。

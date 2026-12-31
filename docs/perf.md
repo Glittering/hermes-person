@@ -253,3 +253,34 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - live 用例 `test_p31_live.py` 原先固定 `session_id="hermes-person-p31-live"`，多次运行后同样被该会话里上次被拒的历史影响而失败（未产生 `approval.request`）；改为每次 `uuid` 独立 session（提交 `9b51916`），复跑 live **8 passed**（28.25s）。
 
 **结论：P3.1 PASS**（红测 `baf4168` → 实现 `bc9f5a9` → live 测试会话隔离修复 `9b51916`；docs 同步提交）。新增 D8。
+
+## P3.2 置顶小窗（Electron 45.8.3，2026-12-31）
+
+**自动化测试**：
+- 非 live：`pytest app/tests -q -m "not live"` → **123 passed, 8 deselected**（6.04s；新增 `test_p32_node.py` + `test_p32_ui.py` 4 条）。
+- 全量：`pytest app/tests -q` → **131 passed**（45.57s，含 live 8 条）。
+- node：`node --test app/tests/test_p32_desktop.js` → **8/8 pass**（URL/mini 强制、窗口选项 420x700 无边框透明置顶、preload 隔离、无开机自启、main/preload/offline 静态契约、package/README、`node --check`）；`test_reconnect.js` **7/7 pass**、`test_mouth_driver.js` **8/8 pass**。
+
+**真实应用端到端验收（`/tmp/p32_accept.py`，真实 Electron 45.8.3 二进制 + 真实 8790 后端 + 真实 Hermes Gateway；macOS Quartz 窗口列表 `/tmp/p32_windows` + OS 级 CGEvent 鼠标 `/tmp/p32_drag` + 原生 `screencapture -l`；截图 `/tmp/p32_shots/`；结果 `/tmp/p32_result.json`；43/43 项全 `true`）**
+
+| 项 | 实测结果 |
+|---|---|
+| 启动与窗口属性 | 冷启动到窗口可见并加载 `?mini=1`：**828.6ms**；`bounds=420x700`（`contentBounds` 同）；`isAlwaysOnTop=true`、`isResizable/isMaximizable/isFullScreenable=false`、`isMovable/isMinimizable=true`、`openAtLogin=false` |
+| 原生置顶 / 尺寸 | Quartz 窗口列表：`layer=3`（floating 置顶）、`alpha=1.0`、`bounds 420x700`、title「白裙少女 · Hermes 陪伴端」；拖拽后仍 `layer=3`、420x700 |
+| 原生透明（无边框） | `screencapture -l <wid>` 得 RGBA 840x1400（2x）：四角 alpha **[0,0,0,0]**，中心 `(255,253,250,247)`；无标题栏、圆角透出桌面 |
+| mini 前端 | 重载→就绪已连接 **122.4ms**；`html.className="mini is-electron"`；`window.hermesDesktop` 暴露 `{isDesktop,platform:'darwin',minimize,close}`；`html/body` 背景 `rgba(0, 0, 0, 0)`、聊天卡 `rgba(255,253,249,0.97)`；`-webkit-app-region`: topbar=`drag`、stage-col=`drag`、win-controls/winMin=`no-drag`、chat-col=`none`；`#winControls` display=flex（`#winMin` 24x24、`#winClose` 24x24）、旧 `#statusClose` 隐藏；`innerWidth/Height=420/700` 且 `scrollWidth/Height` 无溢出；布局 topbar y=0、stage 在 chat 上方、输入栏/语音/发送/停止按钮全在 420x700 内；连接态「已连接 · Hermes」、语音/发送可用、停止禁用、状态条「微笑」可见；页面 JS 报错 **0** |
+| 真实拖拽（OS 鼠标） | 拖 topbar `(685,148)→(775,208)`：窗口 bounds 精确 **+90,+60**；拖立绘舞台 `(825,358)→(885,403)`：精确 **+60,+45**；两次尺寸始终 420x700 |
+| 最小化 / 恢复 | 真实点击 `#winMin` 中心：`isMinimized=true, visible=false`（点击→状态 842.9ms，含 100ms 状态轮询）；IPC restore → `isMinimized=false, visible=true, isAlwaysOnTop=true` |
+| 真实聊天一轮 | 输入「请只回复：小窗正常」→ 角色气泡「小窗正常」，耗时 **7240.3ms**（发送→回复气泡稳定且停止按钮复位）；气泡含 user+char，连接仍「已连接 · Hermes」，截图 `03_mini_chat.png` |
+| 关闭即退出 | 真实点击 `#winClose` 中心 → 进程退出、无残留（点击→退出 **489.4ms**） |
+| 离线兜底 | `HERMES_PERSON_URL=http://127.0.0.1:8798/?mini=1` 且 8798 未监听：启动 **1241.7ms** 后显示 `file://…/desktop/offline.html?url=…`，标题「Hermes 陪伴端 · 等待服务」，h1「正在等待陪伴端服务…」、提示 `bash app/run.sh`，背景透明、头部可拖、最小化/关闭可用，Quartz `layer=3`、420x700；渲染层截图 `04_offline.png` 四角 alpha `[0,0,3,3]`（底部为 CSS 投影 3/255≈1.2%）、中心不透明（已目视） |
+| 离线自动恢复 | 启动临时 8798 后端（`HERMES_PERSON_STT_WARMUP=0`，健康检查就绪 1925.5ms）→ 窗口 URL 自动变 `http://127.0.0.1:8798/?mini=1`、`html.className="mini is-electron"`、状态「已连接 · Hermes」、语音按钮可用，恢复耗时 **828.7ms**；渲染层截图 `05_recovered.png` 已目视正常（圆角卡片/立绘/输入栏/窗口按钮完整）；随后 quit 指令进程退出 |
+| 无系统开机自启 | `getLoginItemSettings().openAtLogin=false`；启动前后 `~/Library/LaunchAgents` 文件列表完全一致（原有 `ai.hermes.gateway.plist` 等 7 项为用户既有配置，未新增/未改动）；`launchctl list` 无 hermes-person 任务 |
+| 稳定性 | 主窗口页面 JS 报错 0；验收窗口期 8790 服务端日志 WARNING/ERROR/Traceback **0 行** |
+
+**验收细节说明（测量校准，非放宽产品门槛）**：
+- 首次测量 Quartz 窗口 bounds 为 420x702，是窗口显示动画收尾的瞬时值；等约 100–200ms 后复测为 420x700，拖拽后也稳定 420x700。验收脚本改为等窗口尺寸稳定后再断言语义。
+- 透明判定以**原生窗口截图** `02_os_window.png` 四角 alpha=0 为准；CDP 渲染层截图（`01/03/04/05`）底部两角带卡片 CSS `box-shadow` 溢出（alpha=3/255），验收脚本对渲染层截图使用低 alpha（≤8/255）判据，并在结果 JSON 保留原始 alpha 值。
+- Electron 透明窗口的 `webContents.sendInputEvent` 与 CDP `Input.dispatchMouseEvent` 无法驱动 `-webkit-app-region: drag` 的真实窗口移动，拖拽/最小化/关闭用 macOS CGEvent（`/tmp/p32_drag`）完成真实 OS 级点击与拖动。
+
+**结论：P3.2 PASS**（红测 `b763df6` → 实现 `b536557`；全量 123+8 绿、node 8/8；真实 Electron 验收 43/43 PASS）。新增 D9。
