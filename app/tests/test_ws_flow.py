@@ -1,12 +1,22 @@
 """P1.4/P1.5 WS 协议 + 文字对话闭环 + 按句 TTS（FakeRuns + FakeTTS，不依赖真实 gateway/网络）。"""
 import asyncio
 import hashlib
+from dataclasses import replace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import server as server_mod
 from app.config import get_settings
 from app.server import app
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cache(tmp_path, monkeypatch):
+    """每个用例用独立缓存目录，FakeTTS 不碰真实 app/cache/tts（避免污染真缓存）。"""
+    s = replace(get_settings(), cache_dir=tmp_path)
+    monkeypatch.setattr(server_mod, "get_settings", lambda: s)
+    return s
 
 
 class FakeClient:
@@ -19,7 +29,7 @@ class FakeClient:
 
 def make_fake_synth(*, delays=None, calls=None, fail=False):
     """Fake synthesize：按 sha1(text) 把伪 mp3 写进真实缓存目录（GET /api/tts 能取到）。"""
-    cache_dir = get_settings().tts_cache_dir
+    cache_dir = server_mod.get_settings().tts_cache_dir
     delays = delays or {}
 
     async def fake_synthesize(text, settings=None):
