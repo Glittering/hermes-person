@@ -2,8 +2,10 @@
  * 背景：edge_tts 每个短句 mp3 自带 ~0.19s 开头静音 + ~0.87s 结尾静音，按逗号切句后
  * 每个标点处会出现 ~1.1s 空白；且旧实现等上一段 ended 才 new Audio 下一段（不预取）。
  * 本模块：
- *   - pauseAfterMs(text)：逗号/顿号/冒号 220ms，句号/问号/叹号/省略号 460ms，默认 200ms；
- *   - trimSilenceRange(buffer)：按幅度阈值裁掉首尾静音（留 20ms/40ms 缓冲），返回起止秒；
+ *   - pauseAfterMs(text, pauses?)：逗号/顿号/冒号 220ms，句号/问号/叹号/省略号 460ms，默认 200ms；
+ *     pauses 可覆盖 {commaMs, periodMs, defaultMs}（P4.1.2）；
+ *   - trimSilenceRange(buffer, opts?)：按幅度阈值裁掉首尾静音（留 20ms/40ms 缓冲），返回起止秒；
+ *     opts 可覆盖 {threshold, padStart, padEnd}（P4.1.2）；引擎 opts.trim / opts.pauses 透传；
  *   - createPlaybackEngine(...)：入队即预取解码（≤3 并发），当前段播完后按标点停顿再播下一段，
  *     失败/全静音段跳过，clear() 立即停源、abort 未完成加载、清定时器并丢弃迟到回调（打断即放弃未播）。
  * 浏览器由 app.js 接 WebAudio（AudioBufferSourceNode → analyser → destination），Node 单测直接 require。
@@ -26,15 +28,20 @@
 
   var TRIM_DEFAULTS = { threshold: 0.01, padStart: 0.02, padEnd: 0.04 };
 
-  function pauseAfterMs(text) {
+  function _pauseNum(v, fallback) {
+    return (typeof v === 'number' && isFinite(v) && v >= 0) ? v : fallback;
+  }
+
+  function pauseAfterMs(text, pauses) {
+    var cfg = (pauses && typeof pauses === 'object') ? pauses : {};
     var s = String(text == null ? '' : text).trim();
     while (s && (CLOSERS[s.charAt(s.length - 1)] || /\s/.test(s.charAt(s.length - 1)))) {
       s = s.slice(0, -1);
     }
     var ch = s ? s.charAt(s.length - 1) : '';
-    if (COMMA_END[ch]) return COMMA_PAUSE_MS;
-    if (PERIOD_END[ch]) return PERIOD_PAUSE_MS;
-    return DEFAULT_PAUSE_MS;
+    if (COMMA_END[ch]) return _pauseNum(cfg.commaMs, COMMA_PAUSE_MS);
+    if (PERIOD_END[ch]) return _pauseNum(cfg.periodMs, PERIOD_PAUSE_MS);
+    return _pauseNum(cfg.defaultMs, DEFAULT_PAUSE_MS);
   }
 
   function trimSilenceRange(buffer, opts) {
@@ -82,7 +89,8 @@
     }
     var load = o.load;
     var play = o.play;
-    var pauseMs = (typeof o.pauseMs === 'function') ? o.pauseMs : function (seg) { return pauseAfterMs(seg && seg.text); };
+    var pauseCfg = o.pauses || null;
+    var pauseMs = (typeof o.pauseMs === 'function') ? o.pauseMs : function (seg) { return pauseAfterMs(seg && seg.text, pauseCfg); };
     var prefetchLimit = (typeof o.prefetchLimit === 'number' && o.prefetchLimit > 0) ? o.prefetchLimit : 3;
     var trimOpts = o.trim || null;
     var setTimer = o.setTimer || function (fn, ms) { return setTimeout(fn, ms); };

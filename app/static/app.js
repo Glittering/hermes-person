@@ -283,13 +283,29 @@
    * 现在：入队即 fetch 整段 → decodeAudioData 解码 → playback.js 裁掉首尾静音 → 当前段播完按
    * 标点停顿（逗号/顿号/冒号 220ms，句号/问号/叹号等 460ms）再播下一段；AudioBufferSourceNode
    * 仍接 analyser 驱动口型。stopPlayback 调 engine.clear() 立即停源 + abort 未完成加载并丢弃未播段。 */
+  /* P4.1.2：可选配置 window.hpPlaybackConfig = { pauses:{commaMs, periodMs, defaultMs}, trim:{threshold, padStart, padEnd}, fadeOutMs } */
+  const FADE_OUT_MS = 25;
+
+  function playbackConfig() {
+    const c = (typeof window !== 'undefined' && window.hpPlaybackConfig) || null;
+    return (c && typeof c === 'object') ? c : {};
+  }
+
+  function interruptFadeMs() {
+    const ms = Number(playbackConfig().fadeOutMs);
+    return Math.max(0, Math.min(200, isFinite(ms) ? ms : FADE_OUT_MS));
+  }
+
   function ensurePlaybackEngine() {
     if (playbackEngine) return playbackEngine;
     if (!audioCtx || !analyser || !window.hpPlayback) return null;
+    const pcfg = playbackConfig();
     playbackEngine = window.hpPlayback.createPlaybackEngine({
       load: loadAudioClip,
       play: playAudioClip,
       prefetchLimit: 3,
+      pauses: pcfg.pauses,
+      trim: pcfg.trim,
       onPlayStart: function () {
         if (window.rig) rig.setTalking(true);
         startMouth();
@@ -335,11 +351,21 @@
     }
     const src = audioCtx.createBufferSource();
     src.buffer = clip.buffer;
-    src.connect(analyser);
+    const gain = audioCtx.createGain();
+    gain.gain.value = 1;
+    src.connect(gain);
+    gain.connect(analyser);
     let stopped = false;
+    let cleanupTimer = null;
+    function cleanup() {
+      if (cleanupTimer !== null) { clearTimeout(cleanupTimer); cleanupTimer = null; }
+      try { src.disconnect(); } catch (e) { /* 忽略 */ }
+      try { gain.disconnect(); } catch (e) { /* 忽略 */ }
+    }
     src.onended = function () {
       if (stopped) return;
-      try { src.disconnect(); } catch (e) { /* 忽略 */ }
+      stopped = true;
+      cleanup();
       onEnded();
     };
     const dur = Math.max(0.001, clip.end - clip.start);
@@ -349,8 +375,24 @@
         if (stopped) return;
         stopped = true;
         try { src.onended = null; } catch (e) { /* 忽略 */ }
-        try { src.stop(0); } catch (e) { /* 忽略 */ }
-        try { src.disconnect(); } catch (e) { /* 忽略 */ }
+        const fadeMs = interruptFadeMs();
+        if (!(fadeMs > 0)) {
+          try { src.stop(0); } catch (e) { /* 忽略 */ }
+          cleanup();
+          return;
+        }
+        const fadeS = fadeMs / 1000;
+        const now = audioCtx.currentTime;
+        // P4.1.2：打断先做短淡出再停源，避免字中间硬切爆音
+        try {
+          gain.gain.cancelScheduledValues(now);
+          gain.gain.setValueAtTime(gain.gain.value, now);
+          gain.gain.linearRampToValueAtTime(0.0001, now + fadeS);
+        } catch (e) { /* 忽略：淡出失败仍继续停源 */ }
+        try { src.stop(now + fadeS + 0.005); } catch (e) {
+          try { src.stop(0); } catch (e2) { /* 忽略 */ }
+        }
+        cleanupTimer = setTimeout(cleanup, Math.ceil((fadeS + 0.05) * 1000));
       }
     };
   }

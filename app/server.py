@@ -39,7 +39,7 @@ from app.hermes_runs import (
 )
 import app.stt as stt_mod
 from app.stt import transcribe_bytes
-from app.tts import IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
+from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
 
 log = logging.getLogger("hermes_person.server")
 
@@ -253,6 +253,8 @@ class _RunTTS:
       且距上次 delta ≥ IDLE_S 秒没新内容 → 提前切出合成，不等终止符（降低首声延迟）。
     - P4.1：≥ SOFT_MIN_LEN（6）字的逗号子句一到就切；派发时立即 start_stream 预取，等首个音频块
       到达就发 tts.segment（url=/api/tts/stream?text=...），浏览器边收边播，不等整句合成落盘。
+    - P4.1.2 混合分句：首段按上述逗号快切；后续按整句合成（保留自然语调），仅长句缓冲 ≥
+      FOLLOWUP_SOFT_MIN_LEN（16 字）时在最近软停顿处保底切分。
     - seq 在句子派发时分配；首块到达可能乱序，必须等下一个待发 seq 就绪才往前发。
     - 缓存命中直接发 segment；失败的句子记 None 占位（跳过但不堵后面的 seq）。
     - 生成代号 gen 与 ChatSession._gen 不一致时（stop/新消息/按住说话）结果一律丢弃；
@@ -262,13 +264,15 @@ class _RunTTS:
     IDLE_S = IDLE_FLUSH_S
     MIN_LEN = IDLE_MIN_LEN
     SOFT_MIN_LEN = SOFT_MIN_LEN
+    FOLLOWUP_SOFT_MIN_LEN = FOLLOWUP_SOFT_MIN_LEN
 
     def __init__(self, session: "ChatSession", run_id: str | None, gen: int):
         self.session = session
         self.run_id = run_id
         self.gen = gen
         self.splitter = IncrementalSplitter(idle_s=self.IDLE_S, min_len=self.MIN_LEN,
-                                            soft_min_len=self.SOFT_MIN_LEN)
+                                            soft_min_len=self.SOFT_MIN_LEN,
+                                            followup_soft_min_len=self.FOLLOWUP_SOFT_MIN_LEN)
         self.next_seq = 0
         self.next_send = 0
         self.ready: dict[int, dict | None] = {}

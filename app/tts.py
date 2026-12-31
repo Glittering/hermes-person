@@ -100,6 +100,7 @@ def split_sentences(text: str) -> list[str]:
 IDLE_FLUSH_S = 0.8
 IDLE_MIN_LEN = 18
 SOFT_MIN_LEN = 6
+FOLLOWUP_SOFT_MIN_LEN = 16
 
 
 class IncrementalSplitter:
@@ -108,6 +109,10 @@ class IncrementalSplitter:
     - feed(delta)：遇终止符立即吐句（与 split_sentences 一次性切分结果一致）；P4.1 起若缓冲开头
       到某个软停顿符（，,、：:）的前缀（去空白）≥ soft_min_len 字，也立即切出子句（不等 idle）；
       传入极大的 soft_min_len（如 10**9）可关闭即时软切、保留旧语义；
+    - P4.1.2 混合分句：**首段**仍按上面的逗号子句立即快切（保证首声）；首段之后不再见逗号就拆，
+      而是按整句（逗号保留在句内交给 TTS 自然语调）等终止符；只有后续缓冲达到
+      followup_soft_min_len（默认 16 字，覆盖长句流式场景）且含软停顿符时，才在最近软停顿符处
+      保底切一刀，避免长句合成拖慢进度；否则一直攒到终止符/idle/flush；
     - tick(now=...)：缓冲中最后一个软停顿符（，,、：:）及之前的部分 ≥ min_len 字，且距上次 delta
       ≥ idle_s 没有新内容 → 在该软停顿符处先切一刀提前合成（减少首声延迟）；
     - flush()：流终吐残尾；
@@ -115,13 +120,17 @@ class IncrementalSplitter:
     """
 
     def __init__(self, *, idle_s: float = IDLE_FLUSH_S, min_len: int = IDLE_MIN_LEN,
-                 soft_min_len: int = SOFT_MIN_LEN, clock: Callable[[], float] = time.monotonic) -> None:
+                 soft_min_len: int = SOFT_MIN_LEN,
+                 followup_soft_min_len: int = FOLLOWUP_SOFT_MIN_LEN,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.idle_s = idle_s
         self.min_len = min_len
         self.soft_min_len = soft_min_len
+        self.followup_soft_min_len = followup_soft_min_len
         self._clock = clock
         self._buf = ""
         self._last_delta = clock()
+        self._emitted = False
 
     def feed(self, delta: str) -> list[str]:
         if not delta:
@@ -135,14 +144,21 @@ class IncrementalSplitter:
                 break
             piece = self._buf[:j]
             self._buf = self._buf[j:]
-            out.extend(s for s in _split_long(piece) if s.strip())
+            pieces = [s for s in _split_long(piece) if s.strip()]
+            out.extend(pieces)
+            if pieces:
+                self._emitted = True
         while True:
-            idx = self._first_soft_cut()
+            idx = self._followup_soft_cut() if self._emitted else self._first_soft_cut()
             if idx < 0:
                 break
             prefix, rest = self._buf[: idx + 1], self._buf[idx + 1:]
+            pieces = [s for s in _split_long(prefix) if s.strip()]
+            if not pieces:
+                break
             self._buf = rest
-            out.extend(s for s in _split_long(prefix) if s.strip())
+            out.extend(pieces)
+            self._emitted = True
         return out
 
     def _first_soft_cut(self) -> int:
@@ -153,6 +169,14 @@ class IncrementalSplitter:
             if ch in SOFT_BREAK and len(self._buf[: i + 1].strip()) >= self.soft_min_len:
                 return i
         return -1
+
+    def _followup_soft_cut(self) -> int:
+        """P4.1.2 首段之后：只有缓冲去空白 ≥ followup_soft_min_len 字且含软停顿符时，在最近软停顿符处保底切。"""
+        if self.followup_soft_min_len > 10**8:
+            return -1
+        if len(self._buf.strip()) < self.followup_soft_min_len:
+            return -1
+        return self._soft_cut()
 
     def _soft_cut(self) -> int:
         """缓冲中最后一个软停顿符的下标；没有返回 -1。"""
@@ -177,13 +201,19 @@ class IncrementalSplitter:
             return []
         prefix, rest = self._buf[: idx + 1], self._buf[idx + 1:]
         self._buf = rest
-        return [s for s in _split_long(prefix) if s.strip()]
+        pieces = [s for s in _split_long(prefix) if s.strip()]
+        if pieces:
+            self._emitted = True
+        return pieces
 
     def flush(self) -> list[str]:
         rest, self._buf = self._buf, ""
         if not rest:
             return []
-        return [s for s in _split_long(rest) if s.strip()]
+        pieces = [s for s in _split_long(rest) if s.strip()]
+        if pieces:
+            self._emitted = True
+        return pieces
 
 
 # ---------------------------------------------------------------- 合成缓存
