@@ -1,16 +1,16 @@
-"""P2.2 流式 TTS 流水线 + 打断（FakeRuns + FakeTTS，不依赖真实 gateway/网络）：
-- 空闲软切：长句（≥18 字且缓冲末尾有逗号/顿号等）在距上次 delta ≥ IDLE_S 后提前吐句合成，
-  不等终止符；终止符 / flush 语义与 SentenceStream 一致。
-- 打断：stop 清待发队列并取消在途合成；旧 run 的句子不再下发 tts.segment，不合成后续句。
+"""P2.2/P4.1 流式 TTS 流水线 + 打断（FakeRuns + Fake edge 流，不依赖真实 gateway/网络）：
+- 空闲软切（关闭即时子句切时）：长句 ≥18 字且距上次 delta ≥ IDLE_S 后提前吐句；
+- 即时子句软切（P4.1）：≥ soft_min_len 的逗号子句一到就切，不等句号/idle；
+- 打断：stop 清待发队列并取消在途流式合成；旧 run 的句子不再下发 tts.segment，不合成后续句。
 """
 import asyncio
-import hashlib
 import time
 from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.tts as tts_mod
 from app import server as server_mod
 from app.config import get_settings
 from app.server import app
@@ -28,26 +28,21 @@ class FakeClient:
         pass
 
 
-def make_fake_synth(*, delays=None, calls=None, completed=None):
-    """Fake synthesize：sleep(delay) 之后才记入 completed（用于观测在途合成是否被取消）。"""
-    cache_dir = server_mod.get_settings().tts_cache_dir
+def make_fake_edge(*, delays=None, calls=None, completed=None):
+    """Fake edge 流：首块 yield 前 sleep(delay)，yield 完后记入 completed（用于观测在途是否被取消）。"""
     delays = delays or {}
 
-    async def fake_synthesize(text, settings=None):
+    async def fake_edge(text, voice):
         if calls is not None:
             calls.append(text)
         d = delays.get(text, 0)
         if d:
             await asyncio.sleep(d)
+        yield b"ID3fake-mp3:" + text.encode("utf-8")
         if completed is not None:
             completed.append(text)
-        key = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"{key}.mp3"
-        path.write_bytes(b"ID3fake-mp3:" + text.encode("utf-8"))
-        return key, path
 
-    return fake_synthesize
+    return fake_edge
 
 
 def install_fake_runs(monkeypatch, *, script, run_ids=None, stop_calls=None, synth_calls=None,
@@ -77,8 +72,12 @@ def install_fake_runs(monkeypatch, *, script, run_ids=None, stop_calls=None, syn
     monkeypatch.setattr(server_mod, "create_run", fake_create)
     monkeypatch.setattr(server_mod, "stream_events", fake_stream)
     monkeypatch.setattr(server_mod, "stop_run", fake_stop)
-    monkeypatch.setattr(server_mod, "synthesize",
-                        make_fake_synth(delays=synth_delays, calls=synth_calls, completed=synth_completed))
+    async def fail_cmd(text, settings, out_path, timeout=None):
+        raise RuntimeError("fake command failure")
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio",
+                        make_fake_edge(delays=synth_delays, calls=synth_calls, completed=synth_completed))
+    monkeypatch.setattr(tts_mod, "_synth_command", fail_cmd)
 
 
 def recv_until(ws, pred, limit=120):
@@ -93,6 +92,7 @@ def recv_until(ws, pred, limit=120):
 
 def test_ws_idle_soft_flush_emits_first_segment_before_terminator(monkeypatch):
     monkeypatch.setattr(server_mod._RunTTS, "IDLE_S", 0.05)   # 缩短空闲窗口便于测试
+    monkeypatch.setattr(server_mod._RunTTS, "SOFT_MIN_LEN", 10**9)  # 关闭即时软切，专测 idle 路径
     prefix = "今天天气真的非常非常不错而且阳光也很温暖，"        # 21 字，以逗号结尾
     rest = "我们出门去公园走走吧。"
     script = {
@@ -136,6 +136,48 @@ def test_ws_idle_soft_flush_emits_first_segment_before_terminator(monkeypatch):
     assert t_d2 - t_seg0 > 0.15
     done = [m for _, m in timed if m["type"] == "assistant.done"][0]
     assert done["text"] == prefix + rest
+    assert synth_calls == [prefix, rest]
+
+
+def test_ws_soft_clause_emits_first_segment_before_sentence_terminator(monkeypatch):
+    """P4.1：≥6 字的逗号子句到达时立即派发首段，不等句号（也不靠 0.8s idle）。"""
+    prefix = "主人你今天状态好好，"        # 10 字，以逗号结尾
+    rest = "说话声音软软的。"
+    script = {
+        "run_c": [
+            {"event": "message.delta", "run_id": "run_c", "delta": prefix, "_seq": 1},
+            0.40,
+            {"event": "message.delta", "run_id": "run_c", "delta": rest, "_seq": 2},
+            {"event": "run.completed", "run_id": "run_c", "output": prefix + rest, "_seq": 3},
+        ]
+    }
+    synth_calls = []
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_c"], synth_calls=synth_calls)
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "说个带逗号的句子"})
+        timed = []
+        t0 = time.monotonic()
+        for _ in range(80):
+            m = ws.receive_json()
+            timed.append((time.monotonic() - t0, m))
+            if (any(x["type"] == "assistant.done" for _, x in timed)
+                    and sum(1 for _, x in timed if x["type"] == "tts.segment") >= 2):
+                break
+        ws.send_json({"type": "playback.done", "run_id": "run_c"})
+        tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
+
+    assert tail == [
+        {"type": "rig", "cmd": {"act": "nod"}},
+        {"type": "status", "state": "idle", "run_id": "run_c"},
+    ]
+    deltas = [(t, m) for t, m in timed if m["type"] == "assistant.delta"]
+    segs = [(t, m) for t, m in timed if m["type"] == "tts.segment"]
+    assert [m["delta"] for _, m in deltas] == [prefix, rest]
+    assert [m["text"] for _, m in segs] == [prefix, rest]
+    assert [m["seq"] for _, m in segs] == [0, 1]
+    # 首段必须在句号 delta 到达前就发出
+    assert segs[0][0] < deltas[1][0] - 0.15
     assert synth_calls == [prefix, rest]
 
 

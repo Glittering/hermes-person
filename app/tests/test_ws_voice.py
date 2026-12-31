@@ -1,13 +1,13 @@
 """P2.1 WS 语音：voice.start/chunk/end → transcript + 自动起 run（FakeRuns + FakeSTT）。"""
 import asyncio
 import base64
-import hashlib
 import time
 from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.tts as tts_mod
 from app import server as server_mod
 from app.config import get_settings
 from app.server import app
@@ -50,17 +50,20 @@ def install_fake_runs(monkeypatch, *, script, run_ids=None, create_calls=None, s
             stop_calls.append(run_id)
         return {"status": "stopping"}
 
-    async def fake_synth(text, settings=None):
+    async def fake_edge(text, voice):
         if synth_calls is not None:
             synth_calls.append(text)
-        key = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        return key, server_mod.get_settings().tts_cache_dir / f"{key}.mp3"
+        yield b"ID3fake-mp3:" + text.encode("utf-8")
+
+    async def fail_cmd(text, settings, out_path, timeout=None):
+        raise RuntimeError("fake command failure")
 
     monkeypatch.setattr(server_mod, "make_client", lambda settings=None: FakeClient())
     monkeypatch.setattr(server_mod, "create_run", fake_create)
     monkeypatch.setattr(server_mod, "stream_events", fake_stream)
     monkeypatch.setattr(server_mod, "stop_run", fake_stop)
-    monkeypatch.setattr(server_mod, "synthesize", fake_synth)
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", fake_edge)
+    monkeypatch.setattr(tts_mod, "_synth_command", fail_cmd)
 
 
 def recv_until(ws, pred, limit=120):

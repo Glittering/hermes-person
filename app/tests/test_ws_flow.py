@@ -1,14 +1,16 @@
 """P1.4/P1.5 WS 协议 + 文字对话闭环 + 按句 TTS（FakeRuns + FakeTTS，不依赖真实 gateway/网络）。"""
 import asyncio
-import hashlib
 from dataclasses import replace
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.tts as tts_mod
 from app import server as server_mod
 from app.config import get_settings
 from app.server import app
+from app.tts import stream_url
 
 
 @pytest.fixture(autouse=True)
@@ -27,12 +29,11 @@ class FakeClient:
         self.closed = True
 
 
-def make_fake_synth(*, delays=None, calls=None, fail=False):
-    """Fake synthesize：按 sha1(text) 把伪 mp3 写进真实缓存目录（GET /api/tts 能取到）。"""
-    cache_dir = server_mod.get_settings().tts_cache_dir
+def make_fake_stream(*, delays=None, calls=None, fail=False):
+    """Fake edge_tts 流：首块 yield 前可 sleep(delay)；fail=True 在出声前抛错。"""
     delays = delays or {}
 
-    async def fake_synthesize(text, settings=None):
+    async def fake_edge(text, voice):
         if calls is not None:
             calls.append(text)
         if fail:
@@ -40,13 +41,9 @@ def make_fake_synth(*, delays=None, calls=None, fail=False):
         d = delays.get(text, 0)
         if d:
             await asyncio.sleep(d)
-        key = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"{key}.mp3"
-        path.write_bytes(b"ID3fake-mp3:" + text.encode("utf-8"))
-        return key, path
+        yield b"ID3fake-mp3:" + text.encode("utf-8")
 
-    return fake_synthesize
+    return fake_edge
 
 
 def install_fake_runs(monkeypatch, *, script, run_ids=None, stop_calls=None, create_calls=None,
@@ -81,7 +78,12 @@ def install_fake_runs(monkeypatch, *, script, run_ids=None, stop_calls=None, cre
     monkeypatch.setattr(server_mod, "create_run", fake_create)
     monkeypatch.setattr(server_mod, "stream_events", fake_stream)
     monkeypatch.setattr(server_mod, "stop_run", fake_stop)
-    monkeypatch.setattr(server_mod, "synthesize", make_fake_synth(delays=synth_delays, calls=synth_calls, fail=synth_fail))
+    async def fail_cmd(text, settings, out_path, timeout=None):
+        raise RuntimeError("fake command failure")
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio",
+                        make_fake_stream(delays=synth_delays, calls=synth_calls, fail=synth_fail))
+    monkeypatch.setattr(tts_mod, "_synth_command", fail_cmd)
 
 
 def recv_until(ws, pred, limit=120):
@@ -152,11 +154,10 @@ def test_ws_chat_full_flow_with_tts(monkeypatch):
 
     segs = [m for m in msgs if m["type"] == "tts.segment"]
     assert len(segs) == 1
-    key = hashlib.sha1("你好，我是测试。".encode("utf-8")).hexdigest()
     assert segs[0] == {"type": "tts.segment", "seq": 0, "text": "你好，我是测试。",
-                       "url": f"/api/tts/{key}.mp3", "run_id": "run_fake"}
+                       "url": stream_url("你好，我是测试。"), "run_id": "run_fake"}
     r = TestClient(app).get(segs[0]["url"])
-    assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg"
+    assert r.status_code == 200 and r.headers["content-type"].startswith("audio/mpeg")
     assert r.content == b"ID3fake-mp3:" + "你好，我是测试。".encode("utf-8")
 
     assert create_calls and create_calls[0]["input"] == "你好" and create_calls[0]["session_id"] == "hermes-person-web"
@@ -296,7 +297,11 @@ def test_ws_create_run_failure_reports_error(monkeypatch):
         return {"status": "stopping"}
 
     monkeypatch.setattr(server_mod, "stop_run", fake_stop)
-    monkeypatch.setattr(server_mod, "synthesize", make_fake_synth())
+    async def fail_cmd(text, settings, out_path, timeout=None):
+        raise RuntimeError("fake command failure")
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", make_fake_stream())
+    monkeypatch.setattr(tts_mod, "_synth_command", fail_cmd)
 
     with TestClient(app).websocket_connect("/ws") as ws:
         ws.send_json({"type": "chat", "text": "hi"})

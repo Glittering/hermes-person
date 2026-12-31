@@ -1,11 +1,11 @@
 """P1.6 表演标签协议：STAGE_INSTRUCTIONS 契约 + 标签清洗端到端（含 TTS 文本）+ live 命中率。"""
 import asyncio
-import hashlib
 from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.tts as tts_mod
 from app import server as server_mod
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS, TILT
 from app.config import get_settings, load_settings
@@ -75,17 +75,20 @@ def test_ws_passes_stage_instructions_and_strips_tags_from_tts(monkeypatch, tmp_
     async def fake_stop(client, run_id):
         return {"status": "stopping"}
 
-    async def fake_synth(text, settings=None):
+    async def fake_edge(text, voice):
         synth_calls.append(text)
-        key = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        return key, tmp_path / f"{key}.mp3"
+        yield b"ID3fake-mp3:" + text.encode("utf-8")
+
+    async def fail_cmd(text, settings, out_path, timeout=None):
+        raise RuntimeError("fake command failure")
 
     monkeypatch.setattr(server_mod, "get_settings", lambda: replace(get_settings(), cache_dir=tmp_path))
     monkeypatch.setattr(server_mod, "make_client", lambda settings=None: _FakeClient())
     monkeypatch.setattr(server_mod, "create_run", fake_create)
     monkeypatch.setattr(server_mod, "stream_events", fake_stream)
     monkeypatch.setattr(server_mod, "stop_run", fake_stop)
-    monkeypatch.setattr(server_mod, "synthesize", fake_synth)
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", fake_edge)
+    monkeypatch.setattr(tts_mod, "_synth_command", fail_cmd)
 
     with TestClient(app).websocket_connect("/ws") as ws:
         ws.send_json({"type": "chat", "text": "害羞地夸我一句"})

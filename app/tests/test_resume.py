@@ -19,6 +19,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import app.tts as tts_mod
 from app import server as server_mod
 from app.config import get_settings
 from app.server import app
@@ -37,19 +38,17 @@ class FakeClient:
         pass
 
 
-def make_fake_synth(*, calls=None):
-    cache_dir = server_mod.get_settings().tts_cache_dir
-
-    async def fake_synthesize(text, settings=None):
+def install_fake_tts(monkeypatch, *, calls=None):
+    async def fake_edge(text, voice):
         if calls is not None:
             calls.append(text)
-        key = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"{key}.mp3"
-        path.write_bytes(b"ID3fake-mp3:" + text.encode("utf-8"))
-        return key, path
+        yield b"ID3fake-mp3:" + text.encode("utf-8")
 
-    return fake_synthesize
+    async def fail_cmd(text, settings, out_path, timeout=None):
+        raise RuntimeError("fake command failure")
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", fake_edge)
+    monkeypatch.setattr(tts_mod, "_synth_command", fail_cmd)
 
 
 def install_fake_runs(monkeypatch, *, script, run_ids=None, stop_calls=None, stream_calls=None,
@@ -86,7 +85,7 @@ def install_fake_runs(monkeypatch, *, script, run_ids=None, stop_calls=None, str
     monkeypatch.setattr(server_mod, "create_run", fake_create)
     monkeypatch.setattr(server_mod, "stream_events", stream_fn or default_stream)
     monkeypatch.setattr(server_mod, "stop_run", fake_stop)
-    monkeypatch.setattr(server_mod, "synthesize", make_fake_synth(calls=synth_calls))
+    install_fake_tts(monkeypatch, calls=synth_calls)
 
 
 def recv_json(ws, timeout=4.0):
