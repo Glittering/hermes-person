@@ -1,0 +1,251 @@
+[
+  {
+    "id": "T0.1",
+    "name": "简单回复",
+    "pass": true,
+    "checks": [
+      [
+        true,
+        "run 创建成功"
+      ],
+      [
+        true,
+        "终态事件为 run.completed（实际: run.completed）"
+      ],
+      [
+        true,
+        "delta 拼接含『你好』: '你好'"
+      ],
+      [
+        true,
+        "GET /v1/runs/{id} output 含『你好』: '你好'"
+      ]
+    ],
+    "metrics": {
+      "ttft_s": 1.833,
+      "total_s": 3.341,
+      "event_seq": [
+        "message.delta",
+        "run.completed"
+      ],
+      "delta_chunks": 1,
+      "run_status": "completed",
+      "final_keys": [
+        "admission_id",
+        "created_at",
+        "execution_generation",
+        "model",
+        "object",
+        "output",
+        "pending_controls",
+        "run_id",
+        "runtime",
+        "session_id",
+        "status",
+        "usage"
+      ],
+      "completed_payload_keys": [
+        "completed",
+        "event",
+        "interrupted",
+        "output",
+        "partial",
+        "run_id",
+        "runtime",
+        "seq",
+        "timestamp",
+        "usage"
+      ]
+    },
+    "note": "events=['message.delta', 'run.completed']",
+    "elapsed_s": 3.34
+  },
+  {
+    "id": "T0.2",
+    "name": "工具轮",
+    "pass": true,
+    "checks": [
+      [
+        true,
+        "出现 tool.started（实际: ['terminal']）"
+      ],
+      [
+        true,
+        "出现 tool.completed（实际: [('terminal', False)]）"
+      ],
+      [
+        true,
+        "终态 run.completed（实际: run.completed）"
+      ],
+      [
+        true,
+        "最终文本含随机命令输出 p0-xxxxxx: '\\n\\np0-abe893'"
+      ]
+    ],
+    "metrics": {
+      "total_s": 7.397,
+      "tools_started": [
+        "terminal"
+      ],
+      "tools_completed": [
+        [
+          "terminal",
+          false
+        ]
+      ],
+      "tool_previews": [
+        "python3 -c 'import secrets; print(\"p0-\" + secrets.token_hex(3))'"
+      ],
+      "tool_event_samples": [
+        {
+          "event": "tool.started",
+          "run_id": "run_65ed11d4d26c47559e6f818be0742a48",
+          "timestamp": 1798700090.9283981,
+          "tool": "terminal",
+          "preview": "python3 -c 'import secrets; print(\"p0-\" + secrets.token_hex(3))'",
+          "tool_call_id": "call_06baf5da2e8847d6b5f88184",
+          "seq": 0
+        },
+        {
+          "event": "tool.completed",
+          "run_id": "run_65ed11d4d26c47559e6f818be0742a48",
+          "timestamp": 1798700091.064735,
+          "tool": "terminal",
+          "duration": 0,
+          "error": false,
+          "tool_call_id": "call_06baf5da2e8847d6b5f88184",
+          "preview": "",
+          "seq": 1
+        }
+      ],
+      "event_seq": [
+        "tool.started",
+        "tool.completed",
+        "message.delta",
+        "message.delta",
+        "run.completed"
+      ]
+    },
+    "note": "events=['tool.started', 'tool.completed', 'message.delta', 'message.delta', 'run.completed']",
+    "elapsed_s": 7.4
+  },
+  {
+    "id": "T0.3",
+    "name": "运行中打断",
+    "pass": true,
+    "checks": [
+      [
+        true,
+        "首个 message.delta 后发出了 /stop"
+      ],
+      [
+        true,
+        "终态为 cancelled/failed（实际: run.cancelled）"
+      ],
+      [
+        true,
+        "终态 payload interrupted=true: True"
+      ],
+      [
+        true,
+        "stop→终态耗时 < 8s（实际: 3.982）"
+      ],
+      [
+        true,
+        "GET run status: cancelled"
+      ]
+    ],
+    "metrics": {
+      "stop_response": {
+        "run_id": "run_6ee9e5c44a6d4756802b318edc32f1c9",
+        "status": "stopping",
+        "admission_id": "2aed1e5bb8ae4441882a1da0161923ff"
+      },
+      "stop_to_terminal_s": 3.982,
+      "deltas_before_stop": 1,
+      "deltas_after_stop": 24,
+      "terminal": "run.cancelled",
+      "terminal_keys": [
+        "completed",
+        "event",
+        "interrupted",
+        "partial",
+        "run_id",
+        "seq",
+        "timestamp",
+        "turn_exit_reason"
+      ],
+      "event_seq_tail": [
+        "message.delta",
+        "message.delta",
+        "message.delta",
+        "message.delta",
+        "message.delta",
+        "message.delta",
+        "message.delta",
+        "run.cancelled"
+      ]
+    },
+    "note": "stop_resp={'run_id': 'run_6ee9e5c44a6d4756802b318edc32f1c9', 'status': 'stopping', 'admission_id': '2aed1e5bb8ae4441882a1da0161923ff'}",
+    "elapsed_s": 29.86
+  },
+  {
+    "id": "T0.4",
+    "name": "session_id 续聊",
+    "pass": true,
+    "checks": [
+      [
+        true,
+        "两轮都有终态事件"
+      ],
+      [
+        true,
+        "第二轮复述出名字『赵士诚』: '赵士诚。'"
+      ]
+    ],
+    "metrics": {
+      "session_id": "hermes-person-web-p0",
+      "turn1_output": "好的。",
+      "turn2_output": "赵士诚。",
+      "turn1_status_session": "hermes-person-web-p0"
+    },
+    "note": "若 FAIL → D1 决策：改用 previous_response_id 或后端自持 conversation_history",
+    "elapsed_s": 7.94
+  },
+  {
+    "id": "T0.5",
+    "name": "instructions 语义",
+    "pass": true,
+    "checks": [
+      [
+        true,
+        "未带 instructions 的回复不含口令: '你好，主人。'"
+      ],
+      [
+        true,
+        "带 instructions 的回复含口令: '你好 ZEBRA'"
+      ],
+      [
+        true,
+        "带 instructions 时工具仍可用（tool.started/completed 出现）: ['tool.started', 'tool.completed']"
+      ],
+      [
+        true,
+        "带 instructions 的工具轮回复也含口令: 'ZEBRA-TOOL'"
+      ]
+    ],
+    "metrics": {
+      "out_a": "你好，主人。",
+      "out_b": "你好 ZEBRA",
+      "out_c": "ZEBRA-TOOL",
+      "events_c": [
+        "tool.started",
+        "tool.completed",
+        "message.delta",
+        "run.completed"
+      ]
+    },
+    "note": "全部 PASS → instructions 为『附加』语义，可用于舞台标签协议（P1.6）",
+    "elapsed_s": 18.68
+  }
+]

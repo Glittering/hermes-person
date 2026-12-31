@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -204,7 +205,9 @@ def t01_simple_reply():
 
 
 def t02_tool_call():
-    prompt = "用终端工具执行命令：echo hermes-person-test 。然后把命令输出原样告诉我，不要做别的事。"
+    # 命令输出是随机 token，模型不实际调用终端就不可能答对（首版用 echo 固定串，模型会直接“猜”答案而不调工具）
+    prompt = ("用终端工具运行这条命令：python3 -c 'import secrets; print(\"p0-\" + secrets.token_hex(3))' 。"
+              "必须实际执行，然后把命令输出原样告诉我，不要猜测。")
     run_id, events, t0 = collect_run({"input": prompt}, timeout=240)
     names = ev_names(events)
     term = terminal_event(events)
@@ -215,12 +218,13 @@ def t02_tool_call():
                 if e["payload"].get("event") == "tool.started"]
     text = delta_text(events)
     total = round(term["ts"] - t0, 3) if term else None
+    has_token = re.search(r"p0-[0-9a-f]{6}", text) is not None
     checks = [
         (bool(tools_started), f"出现 tool.started（实际: {tools_started}）"),
         (bool(tools_done), f"出现 tool.completed（实际: {tools_done}）"),
         (term is not None and term["payload"].get("event") == "run.completed",
          f"终态 run.completed（实际: {names[-1] if names else '无'}）"),
-        ("hermes-person-test" in text, f"最终文本含命令输出: {text[:120]!r}"),
+        (has_token, f"最终文本含随机命令输出 p0-xxxxxx: {text[:120]!r}"),
     ]
     return result("T0.2", "工具轮", checks,
                   metrics={"total_s": total, "tools_started": tools_started,
