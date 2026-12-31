@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.catalog import catalog_dict
 from app.config import APP_DIR, Settings, get_settings
-from app.director import Director
+from app.director import STAGE_INSTRUCTIONS, Director
 from app.hermes_runs import (
     TERMINAL_EVENTS,
     create_run,
@@ -297,6 +297,7 @@ class ChatSession:
                 self.client,
                 input=text,
                 session_id=self.settings.session_id,
+                instructions=STAGE_INSTRUCTIONS,   # D3：舞台标签协议随每次 run 附加（不改 Hermes 全局人格）
             )
             run_id = resp["run_id"]
             if gen != self._gen:            # create_run 期间已被新消息/stop 取代

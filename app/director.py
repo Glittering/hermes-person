@@ -28,6 +28,21 @@ MAX_PENDING = 32
 LEAN_THROTTLE_S = 2.5
 
 
+def _build_stage_instructions() -> str:
+    """P1.6 舞台协议（D3）：作为 /v1/runs 的 instructions 附加给模型（≤300 字，白名单取自 catalog）。"""
+    return (
+        "舞台协议：回复中可插入隐藏标签（不朗读）\n"
+        f"[emote:表情] {'/'.join(MODEL_EMOTIONS)}\n"
+        f"[act:动作] {'/'.join(ACTIONS)}\n"
+        f"[fx:特效] {'/'.join(FX)}\n"
+        f"[tilt:角度] {TILT['min']}~{TILT['max']}\n"
+        "规则：最多1个act+1个emote；放句首/句尾；不确定不加；不解释。"
+    )
+
+
+STAGE_INSTRUCTIONS = _build_stage_instructions()
+
+
 def _rig(**cmd) -> dict:
     return {"type": "rig", "cmd": cmd}
 
