@@ -1,12 +1,15 @@
-"""按句 TTS：断句（split_sentences / SentenceStream）+ 合成缓存（synthesize）。
+"""按句 TTS：断句（split_sentences / SentenceStream）+ 合成缓存（synthesize）+ 流式合成（StreamJob/start_stream）。
 
 D5：主通道 edge_tts 库直连流式（zh-CN-XiaoxuanNeural），失败降级到 config.yaml 里的
 tts command 模板（{text_path} {output_path}）。产物落 app/cache/tts/<sha1(text)>.mp3，
 原子改名，并发上限 2。
+P4.1：IncrementalSplitter 支持即时子句软切；start_stream 边收 edge 音频块边写入 StreamJob，
+浏览器通过 /api/tts/stream 渐进播放（首声不等整句合成完成）。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -15,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import quote
 
 from app.config import Settings, get_settings
 
@@ -95,12 +99,15 @@ def split_sentences(text: str) -> list[str]:
 
 IDLE_FLUSH_S = 0.8
 IDLE_MIN_LEN = 18
+SOFT_MIN_LEN = 6
 
 
 class IncrementalSplitter:
     """P2.2 增量切句器（SentenceStream 的超集，供 _RunTTS 流式使用）：
 
-    - feed(delta)：遇终止符立即吐句（与 split_sentences 一次性切分结果一致）；
+    - feed(delta)：遇终止符立即吐句（与 split_sentences 一次性切分结果一致）；P4.1 起若缓冲开头
+      到某个软停顿符（，,、：:）的前缀（去空白）≥ soft_min_len 字，也立即切出子句（不等 idle）；
+      传入极大的 soft_min_len（如 10**9）可关闭即时软切、保留旧语义；
     - tick(now=...)：缓冲中最后一个软停顿符（，,、：:）及之前的部分 ≥ min_len 字，且距上次 delta
       ≥ idle_s 没有新内容 → 在该软停顿符处先切一刀提前合成（减少首声延迟）；
     - flush()：流终吐残尾；
@@ -108,9 +115,10 @@ class IncrementalSplitter:
     """
 
     def __init__(self, *, idle_s: float = IDLE_FLUSH_S, min_len: int = IDLE_MIN_LEN,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 soft_min_len: int = SOFT_MIN_LEN, clock: Callable[[], float] = time.monotonic) -> None:
         self.idle_s = idle_s
         self.min_len = min_len
+        self.soft_min_len = soft_min_len
         self._clock = clock
         self._buf = ""
         self._last_delta = clock()
@@ -128,7 +136,23 @@ class IncrementalSplitter:
             piece = self._buf[:j]
             self._buf = self._buf[j:]
             out.extend(s for s in _split_long(piece) if s.strip())
+        while True:
+            idx = self._first_soft_cut()
+            if idx < 0:
+                break
+            prefix, rest = self._buf[: idx + 1], self._buf[idx + 1:]
+            self._buf = rest
+            out.extend(s for s in _split_long(prefix) if s.strip())
         return out
+
+    def _first_soft_cut(self) -> int:
+        """缓冲中第一个满足即时软切条件（前缀去空白 ≥ soft_min_len 字）的软停顿符下标。"""
+        if self.soft_min_len > 10**8:
+            return -1
+        for i, ch in enumerate(self._buf):
+            if ch in SOFT_BREAK and len(self._buf[: i + 1].strip()) >= self.soft_min_len:
+                return i
+        return -1
 
     def _soft_cut(self) -> int:
         """缓冲中最后一个软停顿符的下标；没有返回 -1。"""
@@ -185,16 +209,22 @@ def _cache_dir(settings: Settings) -> Path:
     return Path(settings.tts_cache_dir)
 
 
-async def _synth_edge(text: str, voice: str, out_path: Path) -> None:
+async def _iter_edge_audio(text: str, voice: str):
+    """逐块产出 edge_tts 的音频 byte 块（测试可 monkeypatch 本函数）。"""
     import edge_tts  # 延迟导入：缺库/导入失败时走命令模板降级
 
     comm = edge_tts.Communicate(text, voice)
+    async for chunk in comm.stream():
+        if chunk.get("type") == "audio":
+            data = chunk.get("data")
+            if data:
+                yield data
+
+
+async def _synth_edge(text: str, voice: str, out_path: Path) -> None:
     with open(out_path, "wb") as f:
-        async for chunk in comm.stream():
-            if chunk.get("type") == "audio":
-                data = chunk.get("data")
-                if data:
-                    f.write(data)
+        async for data in _iter_edge_audio(text, voice):
+            f.write(data)
 
 
 async def _synth_command(text: str, settings: Settings, out_path: Path, timeout: float | None = None) -> None:
@@ -261,3 +291,169 @@ async def synthesize(text: str, *, settings: Optional[Settings] = None) -> tuple
         finally:
             tmp_path.unlink(missing_ok=True)
     return key, out_path
+
+
+# ---------------------------------------------------------------- P4.1 流式合成（边收边播）
+
+def stream_url(text: str) -> str:
+    """浏览器 <audio> 渐进播放的 URL（文本完全 URL 编码）。"""
+    return "/api/tts/stream?text=" + quote(text, safe="")
+
+
+class StreamJob:
+    """一条文本的流式合成任务：chunks 在合成过程中持续增长，done 表示收尾（成功或失败）。
+
+    等待用 asyncio.Event 唤醒（只在事件循环线程内同步改状态/置位，无锁）；调用方按 index
+    增量取块，可边取边喂给 StreamingResponse / <audio>，缓存文件在整句完成后原子落盘。
+    """
+
+    def __init__(self, *, text: str, key: str, cache_dir: Path, out_path: Path, registry_key: tuple[int, str]):
+        self.text = text
+        self.key = key
+        self.registry_key = registry_key
+        self.cache_path = out_path
+        self.tmp_path = cache_dir / f".{key}.{uuid.uuid4().hex}.tmp.stream.mp3"
+        self.chunks: list[bytes] = []
+        self.done = False
+        self.error: str | None = None
+        self.task: asyncio.Task | None = None
+        self._event = asyncio.Event()
+        self._write_error: OSError | None = None
+
+    def _append(self, data: bytes) -> None:
+        self.chunks.append(data)
+        try:
+            with open(self.tmp_path, "ab") as f:
+                f.write(data)
+        except OSError as exc:
+            if self._write_error is None:
+                self._write_error = exc
+        self._event.set()
+
+    def notify(self) -> None:
+        self._event.set()
+
+    def set_done(self, error: str | None = None) -> None:
+        self.done = True
+        if error is not None and self.error is None:
+            self.error = error
+        self._event.set()
+
+    async def _wait_change(self) -> None:
+        self._event.clear()
+        await self._event.wait()
+
+    async def wait_first(self) -> bool:
+        """等到首个音频块或任务结束；有块且无错返回 True。"""
+        while not self.chunks and not self.done:
+            await self._wait_change()
+        return bool(self.chunks) and self.error is None
+
+    async def wait_from(self, index: int) -> tuple[list[bytes], bool]:
+        """等 index 之后有新块或任务结束；返回 (新增块, 是否已结束且取完)。"""
+        while len(self.chunks) <= index and not self.done:
+            await self._wait_change()
+        new = list(self.chunks[index:])
+        finished = self.done and index + len(new) >= len(self.chunks)
+        return new, finished
+
+    async def wait_done(self) -> None:
+        while not self.done:
+            await self._wait_change()
+
+
+_STREAMS: dict[tuple[int, str], StreamJob] = {}
+
+
+def _stream_release(job: StreamJob, error: str | None = None) -> None:
+    """结束任务：失败/取消清临时文件；从注册表摘除（仅当仍是自己）；置 done 唤醒等待者。"""
+    if error is not None:
+        with contextlib.suppress(OSError):
+            job.tmp_path.unlink(missing_ok=True)
+    if _STREAMS.get(job.registry_key) is job:
+        _STREAMS.pop(job.registry_key, None)
+    job.set_done(error)
+
+
+def _job_task_done(task: asyncio.Task, job: StreamJob) -> None:
+    """任务被取消而未跑到 runner 收尾（如刚创建就被 cancel）时，补做清理，避免注册表卡死。"""
+    if not job.done:
+        _stream_release(job, "cancelled")
+
+
+def _cached_file(out_path: Path) -> bool:
+    try:
+        return out_path.is_file() and out_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+async def _run_stream_job(job: StreamJob, settings: Settings) -> None:
+    cache_dir = job.tmp_path.parent
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        async with _get_sem(2):
+            if _cached_file(job.cache_path):
+                data = job.cache_path.read_bytes()
+                for i in range(0, len(data), 16384):
+                    job._append(data[i: i + 16384])
+                _stream_release(job)
+                return
+            got_audio = False
+            try:
+                async for data in _iter_edge_audio(job.text, settings.tts_voice):
+                    if not data:
+                        continue
+                    got_audio = True
+                    job._append(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if got_audio:
+                    raise
+                log.warning("edge_tts 流式失败（%s: %s），降级 command 模板", type(exc).__name__, exc)
+                cmd_tmp = cache_dir / f".{job.key}.{uuid.uuid4().hex}.cmd.mp3"
+                try:
+                    await _synth_command(job.text, settings, cmd_tmp)
+                    if not cmd_tmp.is_file() or cmd_tmp.stat().st_size == 0:
+                        raise RuntimeError("TTS 产物为空")
+                    raw = cmd_tmp.read_bytes()
+                finally:
+                    with contextlib.suppress(OSError):
+                        cmd_tmp.unlink(missing_ok=True)
+                for i in range(0, len(raw), 16384):
+                    job._append(raw[i: i + 16384])
+            if job._write_error is not None:
+                raise job._write_error
+            if not job.chunks:
+                raise RuntimeError("TTS 产物为空")
+            if not job.tmp_path.is_file() or job.tmp_path.stat().st_size == 0:
+                raise RuntimeError("TTS 临时文件为空")
+            os.replace(job.tmp_path, job.cache_path)
+            _stream_release(job)
+    except asyncio.CancelledError:
+        _stream_release(job, "cancelled")
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("流式 TTS 失败（%s: %s）", type(exc).__name__, exc)
+        _stream_release(job, f"{type(exc).__name__}: {exc}")
+
+
+def start_stream(text: str, *, settings: Optional[Settings] = None) -> Optional[StreamJob]:
+    """开始（或复用）一条文本的流式合成；命中缓存返回 None。"""
+    settings = settings or get_settings()
+    key = cache_key(text)
+    cache_dir = _cache_dir(settings)
+    out_path = cache_dir / f"{key}.mp3"
+    if _cached_file(out_path):
+        return None
+    loop = asyncio.get_running_loop()
+    registry_key = (id(loop), key)
+    existing = _STREAMS.get(registry_key)
+    if existing is not None and not existing.done:
+        return existing
+    job = StreamJob(text=text, key=key, cache_dir=cache_dir, out_path=out_path, registry_key=registry_key)
+    _STREAMS[registry_key] = job
+    job.task = loop.create_task(_run_stream_job(job, settings), name=f"hermes-person-tts-stream-{key[:8]}")
+    job.task.add_done_callback(lambda t: _job_task_done(t, job))
+    return job

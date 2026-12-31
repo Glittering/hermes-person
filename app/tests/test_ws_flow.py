@@ -1,7 +1,6 @@
 """P1.4/P1.5 WS 协议 + 文字对话闭环 + 按句 TTS（FakeRuns + FakeTTS，不依赖真实 gateway/网络）。"""
 import asyncio
 from dataclasses import replace
-from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient

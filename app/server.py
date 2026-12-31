@@ -6,6 +6,7 @@
 - GET /api/catalog        表演白名单（app/catalog.py）
 - WS  /ws                 聊天/表演/审批唯一交互通道（docs/开发计划.md §3.2 的 JSON 协议）
 - GET /api/tts/{sha1}.mp3  TTS 缓存音频（P1.5，未命中 404）
+- GET /api/tts/stream?text=  P4.1 流式 TTS 渐进播放（首块边合成边播，整句完成后落缓存）
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.catalog import catalog_dict
@@ -38,7 +39,7 @@ from app.hermes_runs import (
 )
 import app.stt as stt_mod
 from app.stt import transcribe_bytes
-from app.tts import IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, synthesize
+from app.tts import IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
 
 log = logging.getLogger("hermes_person.server")
 
@@ -117,6 +118,55 @@ async def catalog() -> dict:
     return catalog_dict()
 
 
+@app.get("/api/tts/stream")
+async def stream_tts(text: str = ""):
+    """P4.1 流式 TTS：缓存命中直接回文件；否则边合成边流式回 mp3（整句完成后落缓存）。"""
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail="text is required")
+    if len(text) > 500:
+        raise HTTPException(status_code=400, detail="text too long (max 500)")
+    settings = get_settings()
+    key = cache_key(text)
+    path = settings.tts_cache_dir / f"{key}.mp3"
+    try:
+        if path.is_file() and path.stat().st_size > 0:
+            return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
+    except OSError:
+        pass
+    try:
+        job = start_stream(text, settings=settings)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("流式 TTS 启动失败: %s: %s", type(exc).__name__, exc)
+        raise HTTPException(status_code=503, detail="TTS unavailable") from exc
+    if job is None:
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
+        except OSError:
+            pass
+        raise HTTPException(status_code=503, detail="TTS unavailable")
+
+    ok = await job.wait_first()
+    if not ok:
+        raise HTTPException(status_code=502, detail=job.error or "TTS failed")
+
+    async def _gen():
+        idx = 0                                   # 块下标（不是字节数）：wait_from 按 chunks 列表切片
+        while True:
+            chunks, finished = await job.wait_from(idx)
+            idx += len(chunks)
+            for chunk in chunks:
+                yield chunk
+            if finished:
+                break
+
+    return StreamingResponse(
+        _gen(),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/tts/{name}")
 async def get_tts(name: str):
     """返回 app/cache/tts/<sha1>.mp3 缓存音频；非法名/未命中 404。"""
@@ -130,6 +180,8 @@ async def get_tts(name: str):
         media_type="audio/mpeg",
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
     )
+
+
 
 
 # ====================================================================== WS 会话
@@ -174,24 +226,28 @@ class RunBuffer:
 
 
 class _RunTTS:
-    """一轮 run 的按句 TTS 流水线：增量断句（终止符立即吐句 + 空闲软切）→ 并发合成（≤2）→ 按 seq 有序发 tts.segment。
+    """一轮 run 的按句 TTS 流水线：增量断句（终止符立即吐句 + 即时子句软切 + 空闲软切）→ 并发流式合成（≤2）→ 按 seq 有序发 tts.segment。
 
     - P2.2：IncrementalSplitter + 后台空闲定时器：缓冲里最后一个软停顿符之前 ≥ IDLE_MIN_LEN 字、
       且距上次 delta ≥ IDLE_S 秒没新内容 → 提前切出合成，不等终止符（降低首声延迟）。
-    - seq 在句子派发时分配；合成完成可能乱序，必须等下一个待发 seq 就绪才往前发。
-    - 失败的句子记 None 占位（跳过但不堵后面的 seq）。
+    - P4.1：≥ SOFT_MIN_LEN（6）字的逗号子句一到就切；派发时立即 start_stream 预取，等首个音频块
+      到达就发 tts.segment（url=/api/tts/stream?text=...），浏览器边收边播，不等整句合成落盘。
+    - seq 在句子派发时分配；首块到达可能乱序，必须等下一个待发 seq 就绪才往前发。
+    - 缓存命中直接发 segment；失败的句子记 None 占位（跳过但不堵后面的 seq）。
     - 生成代号 gen 与 ChatSession._gen 不一致时（stop/新消息/按住说话）结果一律丢弃；
-      cancel() 取消全部在途合成与空闲定时器并清空待发队列。
+      cancel() 取消全部流式合成、等待任务与空闲定时器并清空待发队列。
     """
 
     IDLE_S = IDLE_FLUSH_S
     MIN_LEN = IDLE_MIN_LEN
+    SOFT_MIN_LEN = SOFT_MIN_LEN
 
     def __init__(self, session: "ChatSession", run_id: str | None, gen: int):
         self.session = session
         self.run_id = run_id
         self.gen = gen
-        self.splitter = IncrementalSplitter(idle_s=self.IDLE_S, min_len=self.MIN_LEN)
+        self.splitter = IncrementalSplitter(idle_s=self.IDLE_S, min_len=self.MIN_LEN,
+                                            soft_min_len=self.SOFT_MIN_LEN)
         self.next_seq = 0
         self.next_send = 0
         self.ready: dict[int, dict | None] = {}
@@ -231,6 +287,20 @@ class _RunTTS:
         except Exception as exc:  # noqa: BLE001
             log.warning("TTS 空闲切句定时器异常: %s: %s", type(exc).__name__, exc)
 
+    def _segment(self, seq: int, text: str) -> dict:
+        return {
+            "type": "tts.segment",
+            "seq": seq,
+            "text": text,
+            "url": stream_url(text),
+            "run_id": self.run_id,
+        }
+
+    def _track(self, task: asyncio.Task) -> asyncio.Task:
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
     def _dispatch(self, sentences: list[str]) -> None:
         for sentence in sentences:
             seq = self.next_seq
@@ -239,34 +309,45 @@ class _RunTTS:
                 self.ready[seq] = None
                 continue
             self.session.director.note_tts_segment()
-            task = asyncio.create_task(self._synth(seq, sentence), name=f"hermes-person-tts-{self.gen}-{seq}")
-            self.tasks.add(task)
-            task.add_done_callback(self.tasks.discard)
+            job = None
+            try:
+                job = start_stream(sentence, settings=self.session.settings)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("TTS 流启动失败（seq=%s）: %s: %s", seq, type(exc).__name__, exc)
+                self.ready[seq] = None
+                self._track(asyncio.create_task(self._pump(), name=f"hermes-person-tts-pump-{self.gen}-{seq}"))
+                continue
+            if job is None:                       # 缓存命中：无需等首块，直接发 segment
+                self.ready[seq] = self._segment(seq, sentence)
+                self._track(asyncio.create_task(self._pump(), name=f"hermes-person-tts-pump-{self.gen}-{seq}"))
+                continue
+            if job.task is not None:
+                self._track(job.task)
+            self._track(asyncio.create_task(
+                self._await_first(seq, sentence, job),
+                name=f"hermes-person-tts-wait-{self.gen}-{seq}",
+            ))
 
     def cancel(self) -> None:
-        """stop / 新消息 / 按住说话：清空待发队列，取消在途合成与空闲定时器。"""
+        """stop / 新消息 / 按住说话：清空待发队列，取消在途流式合成、等待任务与空闲定时器。"""
         self.ready.clear()
         for task in list(self.tasks):
             task.cancel()
         if self._ticker is not None and not self._ticker.done():
             self._ticker.cancel()
 
-    async def _synth(self, seq: int, text: str) -> None:
-        segment: dict | None
+    async def _await_first(self, seq: int, text: str, job) -> None:
+        segment: dict | None = None
         try:
-            key, _path = await synthesize(text, settings=self.session.settings)
-            segment = {
-                "type": "tts.segment",
-                "seq": seq,
-                "text": text,
-                "url": f"/api/tts/{key}.mp3",
-                "run_id": self.run_id,
-            }
+            ok = await job.wait_first()
+            if ok:
+                segment = self._segment(seq, text)
+            else:
+                log.warning("TTS 首块不可用（seq=%s）: %s", seq, job.error)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            log.warning("TTS 合成失败（seq=%s）: %s: %s", seq, type(exc).__name__, exc)
-            segment = None
+            log.warning("TTS 流等待失败（seq=%s）: %s: %s", seq, type(exc).__name__, exc)
         if self.gen != self.session._gen:
             return
         self.ready[seq] = segment

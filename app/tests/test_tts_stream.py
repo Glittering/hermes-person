@@ -15,8 +15,10 @@ from app.tts import cache_key, start_stream, stream_url
 
 
 def _tmp_settings(tmp_path, **kw) -> Settings:
-    return Settings(hermes_home=Path("/nonexistent-hermes"), cache_dir=tmp_path,
-                    tts_voice="zh-CN-XiaoxuanNeural", tts_command=None, **kw)
+    base = dict(hermes_home=Path("/nonexistent-hermes"), cache_dir=tmp_path,
+                tts_voice="zh-CN-XiaoxuanNeural", tts_command=None)
+    base.update(kw)
+    return Settings(**base)
 
 
 async def _fail_cmd(text, settings, out_path, timeout=None):

@@ -9,7 +9,6 @@
 - 前端接线：index.html 在 app.js 之前加载 reconnect.js；app.js 使用退避/seq 追踪/resume/localStorage session。
 """
 import asyncio
-import hashlib
 import json
 import time
 from dataclasses import replace

@@ -203,7 +203,8 @@
   }
 
   /* ---------------- 按句 TTS 播放队列（P1.5 + P2.2） ----------------
-   * tts.segment 按 seq 入队 → new Audio(url) 顺序播放；
+   * tts.segment 按 seq 入队 → new Audio(url) 顺序播放（P4.1 起 url 指向 /api/tts/stream，
+   * 浏览器对分块 mp3 渐进播放，首声不等整句合成落盘）；
    * onplay → rig.setTalking(true)（talk 嘴型帧，跨句保持），onended → 下一句；
    * 队列空 → setTalking(false) + 发 playback.done{run_id} 让服务端收尾（nod + idle）。
    * P2.2 只播当前 run 的段：curRunId 来自 status；被本地 stop/新消息/按住说话打断的 run 记入
@@ -349,6 +350,8 @@
       currentAudio = null;
       a.onplay = null; a.onended = null; a.onerror = null;
       try { a.pause(); } catch (e) { /* 忽略 */ }
+      // P4.1 流式音频：清 src 并 load 以中止还没下完的 /api/tts/stream 连接
+      try { a.removeAttribute('src'); a.load(); } catch (e) { /* 忽略 */ }
     }
     playRunId = null;
     playCount = 0;
