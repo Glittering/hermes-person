@@ -4,6 +4,7 @@
 再调 POST /v1/runs/{run_id}/approval（deny）——不动 Hermes 全局配置，只写临时目录里的 AGENTS.md（被拒绝，不会落盘）。
 """
 import asyncio
+import uuid
 
 import pytest
 
@@ -20,7 +21,9 @@ def test_live_approval_request_deny_roundtrip(tmp_path):
 
     async def go():
         async with make_client() as client:
-            r = await create_run(client, input=prompt, session_id="hermes-person-p31-live")
+            # 每次跑用全新 Hermes 会话：同一会话里“被拒写 AGENTS.md”的历史会让模型直接拒绝重试
+            session_id = f"hermes-person-p31-live-{uuid.uuid4().hex[:10]}"
+            r = await create_run(client, input=prompt, session_id=session_id)
             run_id = r["run_id"]
             approval = None
             resolved = None
