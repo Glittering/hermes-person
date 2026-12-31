@@ -118,3 +118,12 @@
 - 证据：真实 Safari 27.3.1 探测（`/tmp/safari_probe.log`）——`StreamingResponse` 分块 mp3 无论是否接 AudioContext：`duration=Infinity`、播到末尾 `stalled`、`ended=false`；接 `MediaElementSource→analyser` 时 `maxRms=0.0000`（静音）。同一 mp3 走 `FileResponse`：`duration=3.264`、`ended=true`、经 AudioContext `maxRms≈0.234`（有信号）；未路由直放有 ended 但无 analyser。修复后在 8790 实测新文本：两次 `206 Partial Content`、`duration=6.36`、`ended=true ct=6.36`、`maxRms=0.3219`。
 - 决定：`GET /api/tts/stream?text=` 新增 `_needs_full_file(request)`：请求带 `Range` 头，或 UA 含 `Safari` 且不含 `Chrome/Chromium/Edg/OPR` → `await job.wait_done()` 等整句落盘，确认缓存文件非空且 `job.error is None` 后返回 `FileResponse(audio/mpeg, Cache-Control: no-cache)`（框架自动支持 200/206 与有限 Content-Length），失败/空文件 502；缓存命中路径本来就是 `FileResponse`。其他浏览器保持 `wait_first()` + `StreamingResponse` 首块渐进。
 - 原因/取舍：只靠前端结束兜底无法解决 AudioContext 路由下静音与 `duration=Infinity`；等待整句牺牲 Safari 的流式首块（edge 尾段约 0.2–0.3s），但保留 P4.1 软切句（首句更早开始合成）的收益，且 Safari 的首个探测请求 `Range: bytes=0-1` 与后续完整请求都统一拿有限长度文件，`ended` 正常触发、队列可推进。
+
+## D13（P4.1.1 定稿，2027-01-01）：前端 WebAudio 整段加载 + 首尾静音裁剪 + 标点停顿 + 预取，打断即丢弃
+
+- 证据：`silencedetect` 实测 edge_tts 每个逗号子句 mp3 自带约 0.19s 头静音 + 0.86–0.88s 尾静音（静音区峰值 <0.001、语音峰值 0.37–0.49）；旧队列在音频已就绪时切换本身仅约 40ms，但每个逗号叠加前后静音与切换约 **1.1s** 死气，7 子句长回复额外约 6s。真实 app.js Chromium 端到端 6 子句实测：裁剪后每段省约 1.0s，段间间隔 221.9/462.3/222.3/460.5/223.5ms，首声早于文本完成 1970ms，0 JS 报错，`status idle` 仅末段后一次；打断后 1.8s 内无新段起播。Safari 探针同样得到 222/222/461ms 与 `clear()` 立即停源/静音。
+- 决定：
+  - 新增 `app/static/playback.js`（UMD 纯逻辑）：标点停顿 逗号/顿号/冒号 `220ms`、句号/问号/叹号/省略号/分号 `460ms`、默认 `200ms`（判标点前剥尾部收尾引号/括号/空白）；静音裁剪阈值 `0.01`、头缓冲 `20ms`、尾缓冲 `40ms`；播放引擎入队即预取解码（最多 3 并发），当前段播完按定时器衔接下一段。
+  - `app.js` 改用 WebAudio `AudioBufferSourceNode`（`AudioBufferSource→analyser→destination` 保持口型驱动）：`fetch(no-store)` 整段取回 + `decodeAudioData` 完整解码后才入播放（满足「加载完等待播放」），`start(when, clip.start, clip.end-clip.start)` 只播裁剪区间；`playbackEngine.clear()` 在停止/打断时递增代际、清定时器、`stop(0)` 当前源、abort 所有预取、丢弃未播队列并忽略迟到回调；旧 `<audio>` 队列保留为降级路径（`hpPlayback` 缺失时）。
+  - `assistant.done` 前若本地队列暂空但 `playCount>0`，置 `pendingLocalDrain` 等待 `assistant.done` 再补发 `playback.done`，避免服务端 director 提前收到完成信号；`resume.ok` 也按 `isPlaybackIdle()` 收口。
+- 原因/取舍：问题根因是**音频素材自身静音 + 等 `ended` 才加载下一段**，不是 ASR（本地 faster-whisper 松手转写约 376ms），也不是模型生成；在浏览器端裁剪 + 精确定时比服务端拼接/整段合并更早出首声、更低首声延迟，且能按子句粒度即时打断；220/460ms 对应自然口语逗号/句号停顿量级，头 20ms/尾 40ms 缓冲防止切掉字音；用 `0.01` 峰值阈值基于实测静音 <0.001 与语音 >0.37 的安全间隔，不改变静音以外的语音。保留 D11/D12 服务端策略不动，避免 Safari `FileResponse` 回退。

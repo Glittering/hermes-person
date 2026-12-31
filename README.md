@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-137%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-153%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -155,16 +155,17 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 
 | 指标 | 实测 |
 | --- | --- |
-| 首句文本出现 → 首声播放 | **1.26s**（P4.1 真实浏览器实测；整句合成时代实测 1.55–2.69s，验收门槛 ≤ 2.5s） |
+| 首句文本出现 → 首声播放 | **1.26–1.33s**（P4.1 / P4.1.1 真实浏览器实测；整句合成时代实测 1.55–2.69s，验收门槛 ≤ 2.5s） |
+| 子句间停顿（逗号 / 句号） | 约 **222ms / 461ms**（P4.1.1 实测；裁掉每段约 1.0s 首尾静音，旧版每标点约 1.1s 死静音） |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
 | 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
 | 模型舞台标签命中率 | **1/1（100%）**，原始输出无 `[...]` 残留 |
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **150 passed**（非 live 141 + live 9）；Node 单测 P3.2 **8/8**、P3.3 **7/7** |
+| 自动化测试 | 全量 **153 passed**（非 live 144 + live 9）；Node 单测 **39/39**（含 P4.1.1 播放引擎 9/9） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D12）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D13）。
 
 ---
 
@@ -244,19 +245,20 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 129 passed, 8 deselected
+# 144 passed, 9 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 137 passed
+# 153 passed
 ```
 
 **Node 单测**
 
 ```bash
+node --test app/tests/test_playback.js      # 播放引擎/静音裁剪/标点停顿 9/9
 node --test app/tests/test_p32_desktop.js   # Electron 小窗契约 8/8
 node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 ```

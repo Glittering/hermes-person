@@ -354,3 +354,40 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - node：`node --test app/tests/test_p32_desktop.js app/tests/test_p33_plugin.js` → **15/15 pass**（8 + 7）。
 
 **结论：P4.1 PASS**（红测 `e14d8a1` → 实现 + 测试夹具修正（随后提交）；全量 140+9 绿、node 15/15；真实浏览器首声文字→播报 1.26s，比改前 1.55–2.69s 明显下降，且首声早于文本完成）。
+
+## P4.1.1 标点处长静音修复：整段加载 + 首尾静音裁剪 + 标点停顿 + 预取 + 打断丢弃（2027-01-01）
+
+**问题与根因（修改前实测）**：
+- 用户反馈「说完一句话到标点以后，会卡顿非常久」「感觉算法有问题」，并要求：ASR 若是自研调用则加载完等待播放、逗号/句号按正常停顿拼接两段语音、被打断没播的放弃。
+- 先排除 ASR：本项目的 STT 确实是自研直接调用本地 faster-whisper（`app/stt.py`，opencc `t2s`），但松手→转写仅约 376ms，且卡顿发生在**已出文字后的 TTS 子句之间**，不是 ASR 环节。
+- 真实会话 DB（`~/.hermes/state.db`）确认用户「你多大了」3 个子句、股市长回复 7 个子句；真实 Safari 时间线探针（`_p42_probe.html`，真 WS + 真 Hermes + 当前队列代码）显示：文字 delta→首段约 0.03s，音频 `ended`→下一段 `playing` 仅约 40ms——**队列自身在音频已就绪时没有长停顿**。
+- 用 ffmpeg `silencedetect` 实测 edge_tts 按逗号切出的短 mp3：每段自带约 **0.19s 开头静音 + 约 0.86–0.88s 结尾静音**。样本：`af8053c4`（「我没有真正的年龄，」）dur=2.328，静音 0–0.199 与 1.464–2.328（尾 0.864s）；`0c443cc9` dur=3.240 尾 0.880s；`32753bf7` dur=1.848 尾 0.871s；股市子句 `7c79a523` dur=2.184 尾 0.870s、`0a2a4dd8` dur=2.784 尾 0.866s。静音区 PCM 峰值 <0.001、语音峰值 0.37–0.49，故 0.01 阈值安全。
+- 因此每个逗号处实际空白 ≈ 前段 0.87s 尾静音 + 后段 0.19s 头静音 + ~40ms 切换 ≈ **1.1s**；7 子句长回复额外约 6s 死气，正是「到标点后卡顿非常久」的来源。次要问题：旧 `playNext()` 等上一段 `ended` 才 `new Audio(下一段)`，不预取；`assistant.done` 前两段之间队列暂空时 `onQueueDrained()` 会提前发 `playback.done`，服务端 director 误判本轮已播完。
+
+**实现**：
+- `app/static/playback.js`（UMD，新增）：`COMMA_PAUSE_MS=220`（`，,、：:`）、`PERIOD_PAUSE_MS=460`（`。！？；…!?;.`）、`DEFAULT_PAUSE_MS=200`，`pauseAfterMs(text)` 先剥尾部收尾引号/括号/空白再判标点；`trimSilenceRange(buffer,{threshold=0.01,padStart=0.02,padEnd=0.04})` 逐样本找首/末个超过阈值的幅度，返回裁剪区间（含 20ms 头、40ms 尾缓冲），全静音返回 null；`createPlaybackEngine({load,play,pauseMs,prefetchLimit=3,trim,setTimer,clearTimer,onPlayStart,onPlayEnd,onSkip,onIdle})`——`enqueue(seg)` 入队即预取解码（最多 3 并发），当前段播完按标点定时后播下一段，加载失败/全静音/`play()` 抛错跳过并 `onSkip`，结束后只 `onIdle` 一次；`clear()` 递增代际 gen、清定时器、调当前 `handle.stop()`、abort 所有未完成 `AbortController`、清空队列，迟到的加载结果/`ended` 回调按 gen 与 playing 身份丢弃。
+- `app/static/app.js`：新增 `assistantDone`、`pendingLocalDrain`、`playbackEngine`；`onTtsSegment` 通过校验后 `playCount += 1`，`ensurePlaybackEngine()` 可用则 `eng.enqueue(msg)`，否则保留旧 `<audio>` 降级队列；`unlockAudio()` 同时创建引擎。引擎 `load` = `fetch(url,{signal,cache:'no-store'})` → `res.ok` → `arrayBuffer()` → `decodeAudioData`（Promise/回调双兼容）；`play` = `audioCtx.createBufferSource()` → `src.buffer=clip.buffer` → `src.connect(analyser)`（analyser 仍接 destination 驱动口型）→ `src.start(audioCtx.currentTime+0.01, clip.start, clip.end-clip.start)`，`stop()` 清 `onended`/`stop(0)`/disconnect；`onPlayStart` 调 `rig.setTalking(true)` + `startMouth()`，`onPlayEnd` 调 `stopMouth()`，`onIdle` 调 `onPlaybackIdle()`。
+- `onPlaybackIdle()`：`stopMouth()` + `rig.setTalking(false)`；若 `playCount>0 && !assistantDone` 置 `pendingLocalDrain=true` 并返回（不提前发 `playback.done`）；否则 `flushPlaybackDone()` 发 `{type:'playback.done',run_id}`。`stopPlayback()`：`playbackEngine.clear()`（停源/abort/清定时器/丢弃未播）+ 清旧队列 + 复位状态 + `rig.setTalking(false)`。`assistant.done` 置 `assistantDone=true`，若 `pendingLocalDrain && isPlaybackIdle()` 补发 `playback.done`；`resume.ok` 的 `pendingPlaybackDone` 改用 `isPlaybackIdle()` 并在 `state==='idle'` 时置 `assistantDone=true` 补发。
+- `app/static/index.html`：`reconnect.js` 之后、内联脚本与 `app.js` 之前加载 `playback.js`。
+- 服务端未改：保留 P4.1 Safari/WebKit `FileResponse` 整句落盘策略（D12）与 Chrome/Electron 首块流式策略（D11）。
+
+**自动化测试**：
+- 红测独立提交 `dffa151`：`app/tests/test_playback.js`（9 条 Node 单测：标点映射含后置引号、裁剪精确值/底噪/全静音/立体声、预取+标点停顿+onIdle、预取并发上限 3、加载失败/全静音跳过、clear 打断播放/abort/迟到回调忽略/新代可播、仅预取时 clear、play 抛错跳过）、`test_playback_node.py`、`test_playback_wiring.py`（2 条静态接线测试）。实现提交 `481613c`。
+- 非 live：`pytest app/tests -q -m "not live"` → **144 passed, 9 deselected**（7.95s）。
+- live：`pytest app/tests -q -m "live"` → **9 passed**（40.59s）。
+- node：`node --test app/tests/test_playback.js app/tests/test_reconnect.js app/tests/test_mouth_driver.js app/tests/test_p32_desktop.js app/tests/test_p33_plugin.js` → **39/39 pass**（含新增 9 条）。
+
+**真实 Safari 播放探针验收（8790 新代码，真 `playback.js` + 与 `app.js` 相同 fetch/decode/AudioBufferSource→analyser→destination 接线，临时页已删）**：
+- 每段 `fetch` 均 `status=200` 单次请求（43/50/55ms），decode 后 `sr=44100`，原始时长 2.328/3.240/1.848s。
+- 裁剪区间 `[0.157,1.482]` dur 1.325、`[0.144,2.378]` dur 2.234、`[0.139,0.995]` dur 0.857（每段省约 1.0s 静音）。
+- 播放衔接：`ON_END seq0 8.522` → 下段 `PLAY 8.744`（**222ms**，逗号）；`ON_END seq1 10.986` → `PLAY 11.208`（**222ms**）；末段句号 `ON_END seq2 12.075` → `ON_IDLE 12.536`（**461ms**）。
+- 口型 analyser `maxRms` 0.177 / 0.209（有真实信号）。Phase2 打断：13.790 `clear()` 同刻 `SRC stop`，1.5s 后 `starts=1`（后续段未播）、`rmsNow=0.0000`、`idle=true`。
+
+**真实 app.js Chromium 端到端验收（`/tmp/p411_accept.py`，页面 8790 + 真实 Hermes + 真实网络 TTS，注入 WebSocket/fetch/AudioBufferSource 时间线；结果 `/tmp/p411_result.json`）**：
+- 提示「请用三句简短的话夸夸我，每句话中间带一个逗号。」真实回复 6 个子句：`你今天状态真好，` / `说话特别自然。` / `你办事很踏实，` / `安排事情从不含糊。` / `你待人很温柔，` / `连休息都照顾得很好。`
+- 首个 delta 6732.4ms → 首段 7777.9ms（文字→段 1045.5ms）→ 首个 `AudioBufferSource.start` **8057.4ms**（文字→首声 **1325.0ms**，段→首声 279.5ms）；`assistant.done` 10027.4ms（首声早于文本完成 **1970ms**）。
+- 6 段 fetch 全部 status=200、共 6 次；buffer 原长 2.304/2.256/2.136/2.520/2.136/2.856s，实际播放 offset 0.147–0.177、dur 1.339/1.271/1.161/1.532/1.167/1.843s（每段省 0.965–1.013s）。
+- 相邻段间隔（前段 ended→后段 start）：**221.9 / 462.3 / 222.3 / 460.5 / 223.5ms**（对应逗号 220 / 句号 460 / 逗号 / 句号 / 逗号）；`status idle` 仅在末段 ended 后 462.3ms（18482.7ms）出现一次，无段间提前 idle；0 JS 报错；旧 `window.Audio` 调用 0 次。
+- 真实 app.js 打断验收（`/tmp/p411_stop_accept.py`，结果 `/tmp/p411_stop_result.json`，提示「给我讲一个五句话的超短睡前小故事，每句话都短一点。」）：首段 5287ms 起播，5712.7ms 点击停止，当前源被 `stop`，此后 1.8s 内总起播源仍为 **1**（第 2 段已 fetch 200 也不播），`talking=false`、connection 保持「已连接 · Hermes」、`status idle` 5720.8ms、0 JS 报错。
+
+**结论：P4.1.1 PASS**（红测 `dffa151` → 实现 `481613c`；非 live 144 + live 9 绿、node 39/39；每标点死静音从约 1.1s 降到逗号约 222ms / 句号约 461ms，打断立即放弃未播并 abort 预取；Safari 整句落盘与口型链路保持）。新增 D13。
