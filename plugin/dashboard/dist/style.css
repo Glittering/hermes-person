@@ -1,0 +1,114 @@
+/* Hermes Dashboard 插件 · 白裙少女陪伴端（P3.3）
+ * 根容器占满 Dashboard 内容区；顶部工具栏 + iframe 填满剩余高度。
+ * 颜色跟随 Dashboard 主题变量（未提供时回退中性色）。
+ */
+.hp-plugin-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  height: calc(100vh - 104px);
+  min-height: 520px;
+  box-sizing: border-box;
+  color: inherit;
+}
+
+.hp-plugin-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.24));
+  border-radius: 12px;
+  background: var(--card, rgba(127, 127, 127, 0.06));
+}
+
+.hp-plugin-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.hp-plugin-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #c98a6e;
+  flex: 0 0 auto;
+}
+
+.hp-plugin-title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hp-plugin-url {
+  font-size: 11px;
+  opacity: 0.65;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.12);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hp-plugin-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.hp-plugin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.28));
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.hp-plugin-btn:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.hp-plugin-frame-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.hp-plugin-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 16px;
+  background: #f7f1e8;
+  box-shadow: var(--shadow, 0 10px 30px rgba(0, 0, 0, 0.12));
+}
+
+@media (max-width: 720px) {
+  .hp-plugin-url {
+    display: none;
+  }
+  .hp-plugin-root {
+    height: calc(100vh - 88px);
+    min-height: 420px;
+  }
+}

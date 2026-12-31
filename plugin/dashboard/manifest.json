@@ -1,0 +1,13 @@
+{
+  "name": "hermes-person",
+  "label": "陪伴端",
+  "description": "白裙少女 2D 陪伴端：聊天、语音与实时语音流，一边说话一边做表情动作。",
+  "icon": "Heart",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/hermes-person",
+    "position": "end"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css"
+}

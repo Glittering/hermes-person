@@ -48,7 +48,13 @@ def test_plugin_native_manifest_and_noop_register():
     spec = importlib.util.spec_from_file_location("hp_p33_plugin_init", INIT_PY)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # 仅验证入口可注册；不往仓库 plugin/ 里写 __pycache__（安装脚本/测试随后断言源码树干净）
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = old_bytecode
     assert callable(getattr(mod, "register", None)), "__init__.py 必须暴露 register(ctx)"
     assert mod.register(object()) is None
 

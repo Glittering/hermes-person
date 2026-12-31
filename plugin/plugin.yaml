@@ -1,0 +1,6 @@
+name: hermes-person
+label: 白裙少女 · Hermes 陪伴端
+version: "0.1.0"
+kind: standalone
+description: "Hermes Dashboard 插件：在 Dashboard 侧边栏增加「陪伴端」标签页，用 iframe 嵌入本地 2D 白裙少女陪伴端（文字/语音/实时语音流 + 表情动作）。"
+author: Zhuanz
