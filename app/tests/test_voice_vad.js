@@ -1,4 +1,4 @@
-/* P4.2 连续语音纯逻辑单测（app/static/voice.js / app/tests/test_voice_vad.js）
+/* P4.2/P4.3 连续语音纯逻辑单测（app/static/voice.js / app/tests/test_voice_vad.js）
  * 覆盖：VAD 起始确认、静音断句且累计语音足够才提交、短噪声丢弃、单段最长兜底、
  * 播报期回声门限（高门限不误触发/高能量可打断）、预录缓冲组包 WAV、取消/手动停止不提交。 */
 'use strict';
@@ -246,12 +246,82 @@ test('ContinuousVoice：达到最长单段（15s 默认语义）也会兜底提�
   assert.equal(utterances.length, 1, '未到下一段上限/静音前不应重复提交');
 });
 
-test('默认值：单段上限 15000ms、静音 700ms、最短 800ms、起始确认 160ms、回声系数 >1', () => {
+test('默认值：单段上限 15000ms、静音 700ms、最短 400ms、起始确认 160ms、回声系数 >1、回声尾 400ms', () => {
   const d = voice.VAD_DEFAULTS;
   assert.equal(d.maxSegmentMs, 15000);
   assert.equal(d.endSilenceMs, 700);
-  assert.equal(d.minSpeechMs, 800);
+  assert.equal(d.minSpeechMs, 400);
   assert.equal(d.startMs, 160);
   assert.ok(d.echoFactor > 1);
   assert.equal(voice.DEFAULTS.prerollMs, 300);
+  assert.equal(voice.DEFAULTS.echoTailMs, 400);
+});
+
+test('P4.3 默认参数：约 500ms 的短句（如「你好」）也能自动断句提交', () => {
+  const vad = voice.createVad();
+  const frames = [];
+  for (let i = 0; i < 10; i++) frames.push(...vad.push(0.08, 50, false));   // 500ms 语音
+  for (let i = 0; i < 14; i++) frames.push(...vad.push(0.001, 50, false));  // 700ms 静音断句
+  const ends = frames.filter((e) => e.type === 'end');
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].reason, 'silence');
+  assert.equal(frames.filter((e) => e.type === 'discard').length, 0);
+});
+
+test('P4.3 ContinuousVoice：丢弃短音时回调带 durationMs/peakRms，便于前端提示「太短了」', () => {
+  const states = [], utterances = [];
+  const cv = voice.createContinuousVoice({
+    sampleRate: 1000, vad: cfg(), prerollMs: 100,
+    isAssistantBusy: () => false,
+    onStateChange: (s, info) => states.push({ state: s, info }),
+    onUtterance: (wav, meta) => utterances.push({ wav, meta }),
+  });
+  for (let i = 0; i < 2; i++) cv.pushFrame(frameOf(0.1));
+  for (let i = 0; i < 4; i++) cv.pushFrame(frameOf(0.001));
+  assert.equal(utterances.length, 0);
+  const last = states[states.length - 1];
+  assert.equal(last.state, 'listening');
+  assert.equal(last.info.discarded, true);
+  assert.equal(last.info.reason, 'too_short');
+  assert.ok(last.info.durationMs >= 200 && last.info.durationMs <= 400, 'dur=' + last.info.durationMs);
+  assert.ok(Math.abs(last.info.peakRms - 0.1) < 1e-6, 'peak=' + last.info.peakRms);
+});
+
+test('P4.3 ContinuousVoice：思考期（busy 但无播放回声）用正常门限，可轻声打断', () => {
+  const interrupts = [], states = [];
+  const cv = voice.createContinuousVoice({
+    sampleRate: 1000, vad: cfg({ threshold: 0.02, echoFactor: 2.0 }), prerollMs: 100,
+    isAssistantBusy: () => true,     // 正在思考/等待：需要打断 run
+    isEchoActive: () => false,       // 没有 TTS 播放：不需要回声门限
+    onInterrupt: (info) => interrupts.push(info),
+    onStateChange: (s, info) => states.push({ state: s, info }),
+    onUtterance: () => {},
+  });
+  for (let i = 0; i < 2; i++) cv.pushFrame(frameOf(0.03));   // 0.03 > 0.02 基础门限
+  assert.equal(states[0].state, 'speaking');
+  assert.equal(interrupts.length, 1);
+  assert.equal(interrupts[0].reason, 'barge_in');
+});
+
+test('P4.3 ContinuousVoice：回声尾保持——播放停止后 echoTailMs 内仍用回声门限，之后恢复正常', () => {
+  const states = [];
+  let echo = false;
+  const cv = voice.createContinuousVoice({
+    sampleRate: 1000, vad: cfg({ threshold: 0.02, echoFactor: 2.0, startMs: 100 }), prerollMs: 0,
+    echoTailMs: 300,
+    isAssistantBusy: () => false,
+    isEchoActive: () => echo,
+    onStateChange: (s, info) => states.push({ state: s, info }),
+    onUtterance: () => {},
+  });
+  echo = true;
+  for (let i = 0; i < 2; i++) cv.pushFrame(frameOf(0.03));  // 回声期低能量：不触发
+  assert.equal(states.length, 0);
+  echo = false;                                              // 播放刚结束
+  for (let i = 0; i < 6; i++) cv.pushFrame(frameOf(0.03));  // 300ms 内仍低于回声门限 0.04
+  assert.equal(states.length, 0, '回声尾 300ms 内不应触发');
+  cv.pushFrame(frameOf(0.03));
+  cv.pushFrame(frameOf(0.03));                               // 超过 300ms 后按正常门限，100ms 确认
+  assert.equal(states.length, 1);
+  assert.equal(states[0].state, 'speaking');
 });

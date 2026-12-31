@@ -168,6 +168,32 @@ def test_ws_voice_end_without_data_reports_error(monkeypatch):
     assert "录音" in msgs[0]["message"]
 
 
+def test_ws_voice_diag_logs_cover_end_stt_playback(monkeypatch, caplog):
+    """P4.3：服务端诊断日志记录 voice.end 字节数、STT 耗时/字数、playback.done，便于排查真实语音失败。"""
+    import logging
+    script = {"run_log": [
+        {"event": "message.delta", "run_id": "run_log", "delta": "收到。", "_seq": 1},
+        {"event": "run.completed", "run_id": "run_log", "_seq": 2},
+    ]}
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_log"])
+    monkeypatch.setattr(server_mod, "transcribe_bytes", lambda data, mime=None, *, settings=None: "日志测试")
+    caplog.set_level(logging.INFO, logger="hermes_person.server")
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "voice.start", "mime": "audio/wav"})
+        ws.send_json({"type": "voice.chunk", "data": b64(b"12345")})
+        ws.send_json({"type": "voice.end", "mime": "audio/wav"})
+        msgs = recv_until(ws, lambda ms: any(m["type"] == "assistant.done" for m in ms)
+                          and sum(1 for m in ms if m["type"] == "tts.segment") >= 1)
+        assert any(m["type"] == "transcript" and m["text"] == "日志测试" for m in msgs)
+        ws.send_json({"type": "playback.done", "run_id": "run_log"})
+        recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "voice.start mime=audio/wav" in text
+    assert "voice.end mime=audio/wav bytes=5" in text
+    assert "STT ok" in text and "chars=4" in text
+    assert "playback.done" in text
+
+
 def test_ws_chat_during_transcription_discards_stale_transcript(monkeypatch):
     script = {"run_chat": [
         {"event": "message.delta", "run_id": "run_chat", "delta": "你好呀。", "_seq": 1},
