@@ -37,7 +37,7 @@ def test_parse_fixture_frames():
         "run.completed",
     ]
     # id: 行 → _seq；无 id 且 JSON 无 seq → None；只有 data: 的帧也能解析
-    assert [f["_seq"] for f in frames] == [0, 1, None, 3, None, 10, 11]
+    assert [f["_seq"] for f in frames] == [0, 1, None, 3, 4, 10, 11]
     deltas = "".join(f.get("delta", "") for f in frames if f["event"] == "message.delta")
     assert deltas == "你好，世界！多行"
     assert frames[5]["oldest_retained_seq"] == 5 and frames[5]["requested_seq"] == 2
@@ -78,7 +78,7 @@ def test_stream_events_mock_transport():
 
     frames = asyncio.run(collect(-1))
     assert len(frames) == 7 and frames[-1]["event"] == "run.completed"
-    assert [f["_seq"] for f in frames] == [0, 1, None, 3, None, 10, 11]
+    assert [f["_seq"] for f in frames] == [0, 1, None, 3, 4, 10, 11]
     assert seen["url"] == "http://hermes.test/v1/runs/run_abc/events"
     assert seen["accept"] == "text/event-stream"
 
