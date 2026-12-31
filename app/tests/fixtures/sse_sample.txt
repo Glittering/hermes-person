@@ -1,0 +1,27 @@
+: open
+
+id: 0
+data: {"event": "run.started", "run_id": "run_abc", "timestamp": 1798700000.1, "seq": 0}
+
+id: 1
+data: {"event": "message.delta", "run_id": "run_abc", "timestamp": 1798700000.2, "seq": 1, "delta": "你好"}
+
+: keepalive
+
+data: {"event": "message.delta", "run_id": "run_abc", "timestamp": 1798700000.3, "delta": "，世界"}
+
+id: 3
+event: message.delta
+data: {"event": "message.delta", "run_id": "run_abc", "timestamp": 1798700000.4, "seq": 3, "delta": "！"}
+
+id: 4
+data: {"event": "message.delta",
+data: "run_id": "run_abc", "delta": "多行"}
+
+id: 10
+data: {"event": "replay.truncated", "run_id": "run_abc", "oldest_retained_seq": 5, "requested_seq": 2}
+
+id: 11
+data: {"event": "run.completed", "run_id": "run_abc", "timestamp": 1798700001.0, "seq": 11, "output": "你好，世界！多行"}
+
+: stream closed
