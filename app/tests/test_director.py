@@ -66,7 +66,7 @@ def test_ignores_frames_of_other_run():
 
 def test_ignored_event_types_produce_nothing():
     d = started_director()
-    for name in ("message.interim", "reasoning.available", "approval.request", "subagent.start",
+    for name in ("message.interim", "reasoning.available", "subagent.start",
                  "subagent.complete", "replay.truncated", "run.queued", "run.stopping", "run.steered"):
         assert d.on_frame({"event": name, "run_id": "r1"}) == []
 
