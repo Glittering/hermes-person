@@ -1,10 +1,13 @@
-/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话 + 音量口型（P1.4–P2.3）
+/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话 + 音量口型 + 断线重连续传（P1.4–P2.4）
  * 协议见 docs/开发计划.md §3.2：
- *   client → server: hello / chat{text} / stop / playback.done{run_id} /
- *                    voice.start{mime} / voice.chunk{data(base64)} / voice.end{mime}
+ *   client → server: hello{session_id?} / chat{text} / stop / playback.done{run_id} /
+ *                    resume{run_id,last_seq} / voice.start{mime} / voice.chunk{data(base64)} / voice.end{mime}
  *   server → client: hello.ok{catalog,session_id} / status{state,run_id} / assistant.delta{delta} /
  *                    assistant.done{text} / rig{cmd} / tts.segment{seq,text,url,run_id} /
- *                    transcript{text,final} / tool{phase,tool,preview?,error?,duration?} / run.error{message}
+ *                    transcript{text,final} / tool{phase,tool,preview?,error?,duration?} / run.error{message} /
+ *                    resume.ok{run_id,from_seq,to_seq,last_seq,replayed,truncated,state} / resume.miss{run_id}
+ *   P2.4：WS 断线自动重连（退避 0.5/1/2/5s 封顶）；断线前在回复中 → 重连 hello.ok 后发 resume{run_id,last_seq}，
+ *   服务端从每 run 最近 200 帧出站缓冲回放丢失帧（回放帧带 _seq）；localStorage 持久化 session_id 与最近消息。
  */
 (function () {
   'use strict';
@@ -23,12 +26,21 @@
 
   const HISTORY_KEY = 'hermes-person.history.v1';
   const HISTORY_MAX = 50;
+  const SESSION_KEY = 'hermes-person.session.v1';
+  // reconnect.js（退避 / 续传序号 / resume 消息构造）
+  const backoff = window.hpReconnect.createBackoff();       // 0.5 → 1 → 2 → 5s（封顶）
+  const seqTracker = window.hpReconnect.createSeqTracker(); // 当前 run 已处理消息序号（= 服务端 RunBuffer seq）
+  let savedSessionId = '';
 
   let ws = null;
   let busy = false;
   let curCharBubble = null;   // 正在流式写入的角色气泡
   let curCharRow = null;
   let toolHideTimer = null;
+  let reconnectTimer = null;
+  let pendingResume = false;       // 断线时还在回复中：重连 hello.ok 后发 resume{run_id,last_seq}
+  let pendingPlaybackDone = null;  // 断线期间队列播完：重连 resume 完成后补发 playback.done
+  let runActive = false;           // 发出 chat/transcript 之后、收到 status idle 之前为 true
 
   /* ---------------- 气泡 ---------------- */
   function removeEmpty() {
@@ -249,13 +261,16 @@
       const rid = playRunId;
       playCount = 0;
       playRunId = null;
-      sendJson({ type: 'playback.done', run_id: rid });
+      // 断线期间播完：记下来，重连 resume 完成后补发（否则服务端一直等 playback.done）
+      if (!sendJson({ type: 'playback.done', run_id: rid })) pendingPlaybackDone = rid;
     }
   }
 
-  function stopPlayback() {
-    const abandoned = playRunId || curRunId;
-    if (abandoned) bannedRunId = abandoned;      // 它迟到的 tts.segment 之后一律不播
+  function stopPlayback(ban) {
+    if (ban !== false) {
+      const abandoned = playRunId || curRunId;
+      if (abandoned) bannedRunId = abandoned;      // 它迟到的 tts.segment 之后一律不播
+    }
     stopMouth();
     audioQueue = [];
     if (currentAudio) {
@@ -266,6 +281,7 @@
     }
     playRunId = null;
     playCount = 0;
+    pendingPlaybackDone = null;
     if (window.rig) rig.setTalking(false);
   }
 
@@ -403,13 +419,56 @@
   /* ---------------- 收到服务器消息 ---------------- */
   function onServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
+    seqTracker.observe(msg);          // run 消息逐条 +1；回放帧按 _seq 对齐；非 run 消息不计数
     switch (msg.type) {
       case 'hello.ok':
         if (window.rig && msg.catalog) rig.setCatalog(msg.catalog);
+        if (msg.session_id) {
+          savedSessionId = msg.session_id;
+          try { localStorage.setItem(SESSION_KEY, savedSessionId); } catch (e) { /* 忽略配额/隐私模式 */ }
+        }
+        if (pendingResume) {
+          pendingResume = false;
+          sendJson(window.hpReconnect.resumeMessage(curRunId, seqTracker.get()));
+          setConn('正在续传上一轮回复…');
+        } else {
+          setConn('已连接 · Hermes');
+        }
+        break;
+      case 'resume.ok':
+        pendingResume = false;
+        if (msg.state === 'idle') {
+          runActive = false;
+          setBusy(false);
+          setConn(voice.recording ? '听你说…（松开发送）' : '已连接 · Hermes');
+        } else {
+          runActive = true;
+          setBusy(true);
+          setConn(msg.state === 'thinking' ? '思考中…' : '回复中…');
+        }
+        if (pendingPlaybackDone && !currentAudio && !audioQueue.length) {
+          const ridDone = pendingPlaybackDone;
+          pendingPlaybackDone = null;
+          sendJson({ type: 'playback.done', run_id: ridDone });
+        }
+        break;
+      case 'resume.miss':
+        pendingResume = false;
+        pendingPlaybackDone = null;
+        runActive = false;
+        curRunId = null;
+        setBusy(false);
+        stopPlayback(false);
+        finishCharBubble();
+        seqTracker.reset();
+        if (window.rig) rig.apply({ emote: 'neutral' });
+        addSys('连接已恢复，但上一轮回复中断了');
         setConn('已连接 · Hermes');
         break;
       case 'status':
         if (msg.run_id) curRunId = msg.run_id;
+        else if (msg.state === 'thinking') curRunId = null;
+        if (msg.state === 'idle') runActive = false; else runActive = true;
         setBusy(msg.state !== 'idle');
         if (msg.state === 'thinking') setConn('思考中…');
         else if (msg.state === 'speaking') setConn('回复中…');
@@ -456,6 +515,9 @@
           finishCharBubble();
           addBubble('user', msg.text);
           saveHistory('user', msg.text);
+          seqTracker.reset();
+          curRunId = null;
+          runActive = true;           // 服务端随后自动 submit_chat（buffer 从 status thinking 重新编号）
         }
         break;
       case 'tts.segment':
@@ -466,29 +528,50 @@
     }
   }
 
-  /* ---------------- WebSocket ---------------- */
+  /* ---------------- WebSocket（P2.4 自动重连 + 续传） ---------------- */
+  function fmtDelay(ms) {
+    return (ms < 1000 ? (ms / 1000).toFixed(1) : String(ms / 1000)) + ' 秒';
+  }
+
+  function onSocketClosed() {
+    sendBtn.disabled = true;
+    voiceBtn.disabled = true;
+    abortVoice();
+    if (runActive || busy) pendingResume = true;   // 重连后要 resume 续传；本地播放队列保留继续播
+    const delay = backoff.next();
+    setConn('连接已断开，' + fmtDelay(delay) + '后重连…');
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(function () { reconnectTimer = null; connect(); }, delay);
+  }
+
   function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(proto + '://' + location.host + '/ws');
-    ws.onopen = function () {
+    const sock = new WebSocket(proto + '://' + location.host + '/ws');
+    ws = sock;
+    sock.onopen = function () {
+      if (ws !== sock) return;
+      backoff.reset();                          // 连上就重置：下次断线重新从 0.5s 起
       sendBtn.disabled = false;
       voiceBtn.disabled = false;
-      ws.send(JSON.stringify({ type: 'hello' }));
+      const hello = { type: 'hello' };
+      if (savedSessionId) hello.session_id = savedSessionId;
+      sendJson(hello);
     };
-    ws.onmessage = function (ev) {
+    sock.onmessage = function (ev) {
+      if (ws !== sock) return;
       let msg = null;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       onServerMessage(msg);
     };
-    ws.onclose = function () {
-      sendBtn.disabled = true;
-      voiceBtn.disabled = true;
-      abortVoice();
-      stopPlayback();
-      setConn('连接已断开（刷新页面重连）');
+    sock.onclose = function () {
+      if (ws !== sock) return;
+      ws = null;
+      onSocketClosed();
     };
-    ws.onerror = function () {
-      setConn('连接出错');
+    sock.onerror = function () {
+      if (ws !== sock) return;
+      setConn('连接出错，正在重连…');
     };
   }
 
@@ -509,6 +592,10 @@
     }
     stopPlayback();               // 打断上一轮还没播完的语音
     finishCharBubble();           // 上一条未完成的角色气泡归档
+    seqTracker.reset();           // 新 run 的计数从 0 起（服务端新 buffer 的 seq 也从 1 起）
+    curRunId = null;
+    pendingResume = false;
+    runActive = true;
     addBubble('user', text);
     saveHistory('user', text);
     input.value = '';
@@ -540,6 +627,7 @@
 
   /* ---------------- 启动 ---------------- */
   loadHistory();
+  try { savedSessionId = localStorage.getItem(SESSION_KEY) || ''; } catch (e) { savedSessionId = ''; }
   sendBtn.disabled = true;
   voiceBtn.disabled = true;
   stopBtn.disabled = true;

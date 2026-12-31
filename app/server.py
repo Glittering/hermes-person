@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict, deque
 from typing import Any
 
 import httpx
@@ -106,6 +107,45 @@ async def get_tts(name: str):
 
 
 # ====================================================================== WS 会话
+
+# P2.4：按 session_id 持久化的会话（WS 断线重连复用同一 ChatSession，run 与出站缓冲不丢）
+_SESSIONS: dict[str, "ChatSession"] = {}
+
+
+class RunBuffer:
+    """单个 run 的服务端出站消息缓冲（断线重连 resume 回放用，只保留最近 MAX_FRAMES=200 帧）。
+
+    - seq 从 1 开始单调递增；超出 200 帧时最老的帧被挤掉，since() 返回 truncated=True。
+    - 只记录 run 相关消息（record=True 的 send）；hello.ok / transcript / resume.* 不进入缓冲。
+    """
+
+    MAX_FRAMES = 200
+
+    def __init__(self, run_id: str | None = None):
+        self.run_id = run_id
+        self.items: deque[tuple[int, dict]] = deque(maxlen=self.MAX_FRAMES)
+        self.next_seq = 1
+
+    def append(self, msg: dict) -> int:
+        seq = self.next_seq
+        self.next_seq += 1
+        self.items.append((seq, msg))
+        return seq
+
+    @property
+    def last_seq(self) -> int:
+        return self.next_seq - 1
+
+    @property
+    def oldest_seq(self) -> int:
+        return self.items[0][0] if self.items else self.next_seq
+
+    def since(self, last_seq: int) -> tuple[list[tuple[int, dict]], bool]:
+        """返回 seq > last_seq 的帧快照；若中间有帧已被挤掉则 truncated=True。"""
+        items = [(seq, msg) for seq, msg in self.items if seq > last_seq]
+        truncated = bool(items) and items[0][0] > last_seq + 1
+        return items, truncated
+
 
 class _RunTTS:
     """一轮 run 的按句 TTS 流水线：增量断句（终止符立即吐句 + 空闲软切）→ 并发合成（≤2）→ 按 seq 有序发 tts.segment。
@@ -245,8 +285,11 @@ class ChatSession:
       旧 run 的后续帧一律丢弃、只等终态收尾；新一轮的 create_run 返回后若代号已变也立刻 stop。
     """
 
-    def __init__(self, websocket: WebSocket, settings: Settings | None = None):
-        self.ws = websocket
+    RUN_HISTORY = 8                          # 内存里保留最近多少个 run 的出站缓冲（供晚到的 resume）
+    UPSTREAM_RETRY_DELAYS = (0.3, 0.8, 2.0)  # 上游 Hermes 事件流中断后的续传退避（?last_seq=）
+
+    def __init__(self, websocket: WebSocket | None = None, settings: Settings | None = None):
+        self.ws: WebSocket | None = websocket
         self.settings = settings or get_settings()
         self.tts_enabled = True
         self.director = Director(tts_enabled=self.tts_enabled)
@@ -258,13 +301,26 @@ class ChatSession:
         self._voice_task: asyncio.Task | None = None
         self._gen = 0
         self._send_lock = asyncio.Lock()
-        self._closed = False
+        self._record: RunBuffer | None = None    # P2.4：当前（或最近一轮）run 的出站缓冲
+        self._runs: "OrderedDict[str, RunBuffer]" = OrderedDict()
 
     async def start(self) -> None:
         self.client = make_client(self.settings)
 
+    def attach(self, websocket: WebSocket) -> None:
+        """（重）连接挂到这个会话：之后所有消息发往新连接，等待中的 run 继续。"""
+        self.ws = websocket
+
+    def detach(self, websocket: WebSocket) -> None:
+        """连接断开：只摘连接（run / TTS / 缓冲继续，供重连 resume）；放弃该连接未完成的语音识别。"""
+        if self.ws is not websocket:
+            return
+        self.ws = None
+        self._voice = None
+        self._cancel_voice_task()
+
     async def close(self) -> None:
-        self._closed = True
+        """彻底关闭会话（进程收尾/测试清理）：取消任务并 stop 当前 Hermes run。"""
         self._gen += 1
         self._cancel_tts()
         self._cancel_voice_task()
@@ -281,25 +337,37 @@ class ChatSession:
 
     # ---------------------------------------------------------- 发送 / 分发
 
-    async def send(self, msg: dict) -> None:
-        if self._closed:
+    async def send(self, msg: dict, *, record: bool = True) -> None:
+        """串行发送一条消息；record=True 且存在当前 run 缓冲时先入缓冲（同一把锁内，保证序号=发送顺序）。"""
+        async with self._send_lock:
+            if record and self._record is not None:
+                self._record.append(msg)
+            await self._raw_send(msg)
+
+    async def _raw_send(self, msg: dict) -> None:
+        """持锁发送（ws 未连接时静默丢弃：已入缓冲的帧之后由 resume 回放）。"""
+        ws = self.ws
+        if ws is None:
             return
         try:
-            async with self._send_lock:
-                await self.ws.send_json(msg)
-        except Exception:  # 连接已断：后续静默
-            self._closed = True
+            await ws.send_json(msg)
+        except Exception:  # 连接已断：摘掉该连接，会话/缓冲保留
+            if self.ws is ws:
+                self.ws = None
 
-    async def send_many(self, msgs: list[dict]) -> None:
+    async def send_many(self, msgs: list[dict], *, record: bool = True) -> None:
         for m in msgs:
-            await self.send(m)
+            await self.send(m, record=record)
 
     async def handle(self, msg: Any) -> None:
         if not isinstance(msg, dict):
             return
         mtype = msg.get("type")
         if mtype == "hello":
-            await self.send({"type": "hello.ok", "catalog": catalog_dict(), "session_id": self.settings.session_id})
+            await self.send({"type": "hello.ok", "catalog": catalog_dict(), "session_id": self.settings.session_id},
+                            record=False)
+        elif mtype == "resume":
+            await self.on_resume(msg.get("run_id"), msg.get("last_seq"))
         elif mtype == "chat":
             await self.on_chat(str(msg.get("text") or ""))
         elif mtype == "stop":
@@ -340,8 +408,53 @@ class ChatSession:
         gen = self._gen
         self._cancel_tts()
         await self._stop_run_quietly(old_run)
+        self._record = RunBuffer()          # 新 run 的出站缓冲：从 status thinking 起逐条编号（1 基）
         await self.send_many(self.director.on_chat(text))
         self.run_task = asyncio.create_task(self._run(text, gen), name=f"hermes-person-run-{gen}")
+
+    def _bind_run(self, run_id: str) -> None:
+        """create_run 返回 run_id 后，把当前缓冲挂到该 run_id 名下（保留最近 RUN_HISTORY 个）。"""
+        buf = self._record
+        if buf is None or buf.run_id is not None:
+            return
+        buf.run_id = run_id
+        self._runs[run_id] = buf
+        while len(self._runs) > self.RUN_HISTORY:
+            self._runs.popitem(last=False)
+
+    async def on_resume(self, run_id: Any, last_seq: Any) -> None:
+        """断线重连：持锁原子地回放缓冲里 seq > last_seq 的帧（各带 `_seq`），末尾发 resume.ok。
+
+        持锁期间 live 的 send 会排队等回放结束，保证客户端收到的帧严格有序且不重不漏。
+        找不到缓冲（服务重启/缓冲已过窗口）→ resume.miss，由前端复位界面。
+        """
+        rid = run_id if isinstance(run_id, str) and run_id else None
+        buf = self._runs.get(rid) if rid else self._record
+        if buf is None:
+            await self.send({"type": "resume.miss", "run_id": rid}, record=False)
+            return
+        try:
+            ls = int(last_seq) if last_seq is not None else 0
+        except (TypeError, ValueError):
+            ls = 0
+        if ls < 0:
+            ls = 0
+        async with self._send_lock:
+            items, truncated = buf.since(ls)
+            for seq, msg in items:
+                replay = dict(msg)
+                replay["_seq"] = seq
+                await self._raw_send(replay)
+            await self._raw_send({
+                "type": "resume.ok",
+                "run_id": buf.run_id,
+                "from_seq": items[0][0] if items else None,
+                "to_seq": items[-1][0] if items else ls,
+                "last_seq": buf.last_seq,
+                "replayed": len(items),
+                "truncated": truncated,
+                "state": self.director.state,
+            })
 
     async def on_stop(self) -> None:
         run = self.run_id
@@ -379,13 +492,13 @@ class ChatSession:
         if len(v["buf"]) > self.MAX_VOICE_BYTES:
             self._voice = None
             self._cancel_voice_task()
-            await self.send_many(self.director.on_error("录音过长（超过 15MB）"))
+            await self.send_many(self.director.on_error("录音过长（超过 15MB）"), record=False)
 
     async def on_voice_end(self, mime: Any) -> None:
         v, self._voice = self._voice, None
         if not v or not v["buf"]:
             self._cancel_voice_task()
-            await self.send_many(self.director.on_error("没有收到录音数据"))
+            await self.send_many(self.director.on_error("没有收到录音数据"), record=False)
             return
         self._cancel_voice_task()
         gen = self._gen
@@ -402,15 +515,16 @@ class ChatSession:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("STT 失败: %s: %s", type(exc).__name__, exc)
-            if gen == self._gen and not self._closed:
-                await self.send_many(self.director.on_error(f"STT 失败: {type(exc).__name__}: {str(exc)[:150]}"))
+            if gen == self._gen and self.ws is not None:
+                await self.send_many(self.director.on_error(f"STT 失败: {type(exc).__name__}: {str(exc)[:150]}"),
+                                     record=False)
             return
-        if gen != self._gen or self._closed:
+        if gen != self._gen or self.ws is None:
             return
         text = (text or "").strip()
-        await self.send({"type": "transcript", "text": text, "final": True})
+        await self.send({"type": "transcript", "text": text, "final": True}, record=False)
         if not text:
-            await self.send_many(self.director.on_error("没有听清，请再说一次"))
+            await self.send_many(self.director.on_error("没有听清，请再说一次"), record=False)
             return
         await self.submit_chat(text)
 
@@ -429,24 +543,11 @@ class ChatSession:
                 await self._stop_run_quietly(run_id)
                 return
             self.run_id = run_id
+            self._bind_run(run_id)
             self.director.set_run_id(run_id)
             tts = _RunTTS(self, run_id, gen) if self.tts_enabled else None
             self._tts = tts
-            async for frame in stream_events(self.client, run_id):
-                name = frame.get("event")
-                if gen != self._gen:
-                    if name in TERMINAL_EVENTS:
-                        break
-                    continue                # 过期 run：丢弃文本/事件，只等终态
-                if tts is not None and name == "run.completed":
-                    # 残尾必须在 director 判断「本轮有没有 TTS 段」之前派发并计数
-                    tts.flush()
-                for msg in self.director.on_frame(frame):
-                    if tts is not None and msg.get("type") == "assistant.delta":
-                        tts.feed(msg["delta"])
-                    await self.send(msg)
-                if name in TERMINAL_EVENTS:
-                    break
+            await self._consume_run(run_id, gen, tts)
             if gen == self._gen:
                 self.run_id = None
                 if tts is not None:
@@ -466,13 +567,82 @@ class ChatSession:
                 self._cancel_tts()
                 await self.send_many(self.director.on_error(f"{type(exc).__name__}: {str(exc)[:200]}"))
 
+    async def _consume_run(self, run_id: str, gen: int, tts: _RunTTS | None) -> None:
+        """消费 Hermes 事件流直到终态；中途断流时从 `?last_seq=<已处理的最大 _seq>` 续传（不重不漏）。"""
+        last_hermes_seq = -1
+        attempt = 0
+        while True:
+            try:
+                async for frame in stream_events(self.client, run_id, last_seq=last_hermes_seq):
+                    name = frame.get("event")
+                    fseq = frame.get("_seq")
+                    if isinstance(fseq, int) and last_hermes_seq >= 0 and fseq <= last_hermes_seq:
+                        continue                # 防御：续传回放里出现已处理过的帧
+                    if gen != self._gen:
+                        if isinstance(fseq, int) and fseq > last_hermes_seq:
+                            last_hermes_seq = fseq
+                        if name in TERMINAL_EVENTS:
+                            break
+                        continue                # 过期 run：丢弃文本/事件，只等终态
+                    if tts is not None and name == "run.completed":
+                        # 残尾必须在 director 判断「本轮有没有 TTS 段」之前派发并计数
+                        tts.flush()
+                    for msg in self.director.on_frame(frame):
+                        if tts is not None and msg.get("type") == "assistant.delta":
+                            tts.feed(msg["delta"])
+                        await self.send(msg)
+                    if isinstance(fseq, int) and fseq > last_hermes_seq:
+                        last_hermes_seq = fseq
+                    if name in TERMINAL_EVENTS:
+                        break
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if gen != self._gen:
+                    log.warning("旧 run 事件流中断（已作废，不再续传）: %s: %s", type(exc).__name__, exc)
+                    return
+                if attempt >= len(self.UPSTREAM_RETRY_DELAYS):
+                    raise
+                delay = self.UPSTREAM_RETRY_DELAYS[attempt]
+                attempt += 1
+                log.warning("Hermes 事件流中断（%s: %s），%.2fs 后从 ?last_seq=%s 续传（%d/%d）",
+                            type(exc).__name__, str(exc)[:120], delay, last_hermes_seq,
+                            attempt, len(self.UPSTREAM_RETRY_DELAYS))
+                await asyncio.sleep(delay)
+
+
+def _acquire_session(settings: Settings) -> ChatSession:
+    """按 session_id 取/建会话：同一会话的 WS 断线重连复用同一 ChatSession（run 与缓冲不丢）。"""
+    session = _SESSIONS.get(settings.session_id)
+    if session is None:
+        session = ChatSession(settings=settings)
+        _SESSIONS[settings.session_id] = session
+    return session
+
+
+def reset_sessions() -> None:
+    """取消并清空所有会话的后台任务（测试隔离 / 进程收尾用）。"""
+    for sess in list(_SESSIONS.values()):
+        with contextlib.suppress(Exception):
+            sess._gen += 1
+            sess._cancel_tts()
+            sess._cancel_voice_task()
+            task = sess.run_task
+            if task is not None and not task.done():
+                task.cancel()
+    _SESSIONS.clear()
+
 
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
-    session = ChatSession(websocket)
-    try:
+    settings = get_settings()
+    session = _acquire_session(settings)
+    if session.client is None:
         await session.start()
+    session.attach(websocket)
+    try:
         while True:
             raw = await websocket.receive_text()
             try:
@@ -485,7 +655,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
     except Exception as exc:  # noqa: BLE001
         log.warning("ws 异常: %s: %s", type(exc).__name__, exc)
     finally:
-        await session.close()
+        session.detach(websocket)
 
 
 # 静态站点放最后挂载，避免 "/" 抢先匹配 /api/*、/ws。
