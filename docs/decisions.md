@@ -127,3 +127,12 @@
   - `app.js` 改用 WebAudio `AudioBufferSourceNode`（`AudioBufferSource→analyser→destination` 保持口型驱动）：`fetch(no-store)` 整段取回 + `decodeAudioData` 完整解码后才入播放（满足「加载完等待播放」），`start(when, clip.start, clip.end-clip.start)` 只播裁剪区间；`playbackEngine.clear()` 在停止/打断时递增代际、清定时器、`stop(0)` 当前源、abort 所有预取、丢弃未播队列并忽略迟到回调；旧 `<audio>` 队列保留为降级路径（`hpPlayback` 缺失时）。
   - `assistant.done` 前若本地队列暂空但 `playCount>0`，置 `pendingLocalDrain` 等待 `assistant.done` 再补发 `playback.done`，避免服务端 director 提前收到完成信号；`resume.ok` 也按 `isPlaybackIdle()` 收口。
 - 原因/取舍：问题根因是**音频素材自身静音 + 等 `ended` 才加载下一段**，不是 ASR（本地 faster-whisper 松手转写约 376ms），也不是模型生成；在浏览器端裁剪 + 精确定时比服务端拼接/整段合并更早出首声、更低首声延迟，且能按子句粒度即时打断；220/460ms 对应自然口语逗号/句号停顿量级，头 20ms/尾 40ms 缓冲防止切掉字音；用 `0.01` 峰值阈值基于实测静音 <0.001 与语音 >0.37 的安全间隔，不改变静音以外的语音。保留 D11/D12 服务端策略不动，避免 Safari `FileResponse` 回退。
+
+## D14（P4.1.2 定稿，2027-01-01）：混合分句 + 打断短淡出 + 播放参数可配置
+
+- 证据：旧 P4.1 逐逗号切句会把一段 3 句含逗号的回复切成 9 个独立合成片段，每段各自收语调、拼接感明显；真实 Chromium 新分句实测同一风格回复变为 4 段（`你今天很稳，` / 3 个完整句），段间 221.3/460.7/462.6ms，0 JS 报错。打断实测 Chromium 记录 `linearRampToValueAtTime(0.0001, now+0.025)` + `src.stop(now+0.030)`、停止后无新段；Safari 探针 `rampOk=true`、35ms 后 RMS=0。Safari 冷文本 33 字：整段合成 1650ms + 解码 36ms = 1686ms，裁剪省 0.995s，无额外浏览器停顿。
+- 决定：
+  - `IncrementalSplitter` 采用混合策略：首段仍按 `soft_min_len=6` 逗号子句立即快切（保留 P4.1 首声收益）；首段之后按终止符整句合成（句内逗号保留给 TTS 自然语调）；仅当后续缓冲去空白 ≥ `FOLLOWUP_SOFT_MIN_LEN=16` 字且含软停顿符时在最近软停顿处保底切分，避免长句流式合成拖慢播放；`_emitted` 在 terminate/soft/idle/flush 任意产出后置位。
+  - 打断淡出：播放链路改为 `AudioBufferSource → GainNode → analyser → destination`；`stop()` 先 25ms 线性淡出到 0.0001，再 `src.stop(now+fadeS+0.005)`，淡出后延迟清理节点；`fadeOutMs` 可通过 `window.hpPlaybackConfig` 覆盖（0–200ms，0 回退立即停源）。
+  - 配置：`window.hpPlaybackConfig = { pauses:{commaMs,periodMs,defaultMs}, trim:{threshold,padStart,padEnd}, fadeOutMs }` 可选覆盖；`pauseAfterMs(text, pauses)` 与 `createPlaybackEngine({pauses, trim})` 逐字段校验回退默认；默认值保持 220/460/200ms、0.01/0.02/0.04、25ms 不变。
+- 原因/取舍：首段短切保证首声，后续整句让问句/语气词有完整语调并减少请求与句内人工停顿；16 字保底阈值只在流式长句尚未结束时触发，短句不拆；淡出只作用于打断（自然播完不淡出），避免字中硬切爆音；参数配置默认不改变听感，用于按设备/音色微调。代价：首段后若首段命中缓存立即播完而第二整句 LLM/合成未就绪，可能出现一次约 300–500ms 等待（实测 335ms，含 150ms 配置停顿 + 加载等待；默认配置常态 221ms 衔接），仍远低于旧版每逗号约 1.1s 死静音；WebCodecs 流式解码与 edge_tts 连接预热评估后不做（仅 Chrome 收益约 0.15–0.25s、复杂度高）。

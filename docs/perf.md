@@ -391,3 +391,37 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 真实 app.js 打断验收（`/tmp/p411_stop_accept.py`，结果 `/tmp/p411_stop_result.json`，提示「给我讲一个五句话的超短睡前小故事，每句话都短一点。」）：首段 5287ms 起播，5712.7ms 点击停止，当前源被 `stop`，此后 1.8s 内总起播源仍为 **1**（第 2 段已 fetch 200 也不播），`talking=false`、connection 保持「已连接 · Hermes」、`status idle` 5720.8ms、0 JS 报错。
 
 **结论：P4.1.1 PASS**（红测 `dffa151` → 实现 `481613c`；非 live 144 + live 9 绿、node 39/39；每标点死静音从约 1.1s 降到逗号约 222ms / 句号约 461ms，打断立即放弃未播并 abort 预取；Safari 整句落盘与口型链路保持）。新增 D13。
+
+## P4.1.2 音质与体验精修：混合分句 + 打断淡出 + 可配置停顿/裁剪（2027-01-01）
+
+**逐条优化与验证**：
+
+1. **混合分句（语气自然度）**——首段仍快切，后续整句保留语调
+   - 实现：`IncrementalSplitter` 记录首段是否已出（`_emitted`）：首段仍按 `soft_min_len=6` 的逗号子句即时软切；首段之后的缓冲不再见逗号就拆，按终止符整句派发（句内逗号交给 edge_tts 自然语调）；仅当后续缓冲去空白 ≥ `FOLLOWUP_SOFT_MIN_LEN=16` 字且含软停顿符时，才在最近软停顿处保底切一刀（长句流式场景不拖慢合成）；`tick()`/`flush()` 同步维护首段标记。`_RunTTS` 透传 `FOLLOWUP_SOFT_MIN_LEN`（类属性可 monkeypatch）。
+   - 测试：`test_tts.py` 新增/更新 4 条（首段快切+后续短句整句、终止符首段后不再拆短逗号句、16 字长句缓冲保底切、无软停顿长串等终止符），`test_streaming_interrupt.py` 新增 1 条 WS 用例（首段仍在第二句 delta 前下发；第二句含逗号须等句末 delta 才派发，合成调用 `[prefix, mid+end]`）。红测 6 failed（含接线/node）→ 实现后全绿。
+   - 真实 app.js Chromium 端到端（`/tmp/p412_accept.py`，页面 8790 + 真实 Hermes + 真实 TTS，结果 `/tmp/p412_result.json`，截图 `/tmp/p412_shots/01_playing.png`）：
+     - 提示「请用三句话夸夸我，每句话都要有一个逗号，说说我今天的状态和给人的感觉。」真实回复：`你今天很稳，说话不着急，听起来很舒服。你想法清楚，表达不啰嗦，给人信任。你很真诚，愿意承认不确定，待人很暖。`
+     - 切段结果 **4 段**：`你今天很稳，` / `说话不着急，听起来很舒服。` / `你想法清楚，表达不啰嗦，给人信任。` / `你很真诚，愿意承认不确定，待人很暖。`（同风格 3 句含逗号回复在旧 P4.1 逻辑下会切成 9 段；现在第二句起整句保留句内逗号）。
+     - 4 次 fetch 全部 200、4 个 GainNode、0 JS 报错、旧 `window.Audio` 0 次；段间间隔 **221.3 / 460.7 / 462.6ms**（首段逗号 220、后续句号 460），`status idle` 仅末段结束后一次（17888.1ms，末段 ended 17424.9ms + 463ms）。
+     - 时间线：首个 delta 4944.5ms → 首段 `tts.segment` 6078.8ms（文字→段 1134.3ms）→ 首声 `AudioBufferSource.start` 6625.2ms（**文字→首声 1680.7ms**，段→首声 546.4ms）→ `assistant.done` 7469.9ms（首声早于文本完成 844.7ms）。注：本次首子句尾块/网络抖动使 `段→首声` 为 546ms（P4.1.1 同法实测 279.5ms），未改变首段在首块即下发的结构；门槛 ≤2.5s 仍满足。
+2. **打断爆音消除（25ms 淡出）**
+   - 实现：`app.js` 播放源改接 `createGain()` 的 GainNode 再入 analyser（analyser 仍接 destination 驱动口型）；`stop()` 不再立即 `stop(0)/disconnect`，而是 `cancelScheduledValues` → `setValueAtTime(current)` → `linearRampToValueAtTime(0.0001, now+fadeS)`，`src.stop(now + fadeS + 0.005)`，淡出结束后 `setTimeout` 清理；`fadeOutMs` 可配（默认 25ms，钳制 0–200ms，0 退回立即停源）。
+   - 真实 Chromium 打断验收（`/tmp/p412_accept.py` 场景 2，结果 `/tmp/p412_result.json`）：播放中点击停止，新起播源仅 1 个（停止后 1.8s 内总数不变），记录到 `setValueAtTime(1, now)` + `linearRampToValueAtTime(0.0001, now+0.025)`，`src.stop(now+0.030)`（`stopWhen - ctxNow = 0.030s`），当前源 `stopped=true`，`talking=false`、保持「已连接 · Hermes」、0 JS 报错。
+   - 真实 Safari 27.3.1 探针（`/tmp/p412_safari_probe.log`，真机 AudioContext→GainNode→analyser→destination）：`rampOk=true`、`rampErr=""`、淡出前 `maxRmsBefore=0.1554`、35ms 后 `rmsAfter35ms=0`、115ms 后 `rmsAfter115ms=0`、`stopDelayS=0.03`。
+3. **停顿 / 裁剪 / 淡出参数可配置**
+   - 实现：`playback.js` 的 `pauseAfterMs(text, pauses?)` 支持 `{commaMs, periodMs, defaultMs}` 覆盖（缺省回退 220/460/200；负数/非数字回退默认）；`createPlaybackEngine` 透传 `opts.pauses` 与 `opts.trim`；`app.js` 读取可选 `window.hpPlaybackConfig = { pauses, trim, fadeOutMs }`。
+   - 测试：`test_playback.js` 新增 2 条（`pauseAfterMs` 覆盖与缺省回退；引擎用 `pauses` 150/320 驱动定时器、`trim` 的 padStart/padEnd 0.01/0.02 生效 → clip.start=0.19/end=1.02），`test_playback_wiring.py` 新增 1 条接线测试（`createGain`/`linearRampToValueAtTime`/`FADE_OUT_MS`/`fadeOutMs`/`hpPlaybackConfig`/`pauses:`/`trim:`/`src.stop(now + fadeS`）。
+   - 真实 app.js 配置覆盖验收（`/tmp/p412_config_accept.py` → `/tmp/p412_config_result.json`，注入 `window.hpPlaybackConfig = { pauses:{commaMs:150, periodMs:320}, fadeOutMs:40 }`）：句号间隔实测 **322.1 / 322.9ms**（≈320ms）；打断淡出 `when-now = 0.040s`、`src.stop(now+0.045s)`（`stopWhen-ctxNow=0.045`）；0 JS 报错。首段后一次间隔 335.4ms 不是配置失效：首段命中缓存立即起播（3975.2→4979.3ms），第二整句 segment 5053.1ms 才到、clip 5314.7ms 才解码完（150ms 定时器先到后等加载约 185ms）；仍远低于旧版约 1.1s 死静音。
+4. **Safari 冷文本首声补测（无代码改动）**
+   - 真实 Safari 27.3.1 探针（临时页已删，日志 `/tmp/p412_safari_probe.log`），33 字未缓存文本「窗台上的绿萝今天又悄悄抽出一片嫩绿的新叶子，我拿喷壶给它浇了点水。」直接走 `/api/tts/stream?text=`（`cache:no-store`）：`status=200`、`headersMs=1650`、`arrayMs=0`、`decodeMs=36`、**整段合成+解码 1686ms**；`bufDur=7.248s`，裁剪区间 `[0.136, 6.388]` dur 6.253s（省约 0.995s）；起播后 `playMs=6262`、`maxRms=0.1925`（有真实信号）。
+   - 结论：Safari 冷文本首个可播时间 = 整段 edge_tts 合成完成 + 36ms 解码，未观察到除整句落盘策略（D12）之外的额外浏览器静音/卡顿；Safari 与 Chromium 客户端都要等整段下载/流结束才能 `decodeAudioData`，整句合成耗时（随文本长度/网络波动，本样本 1.65s）是主项。
+5. **暂不做项（评估后记录）**
+   - WebCodecs 边下边解码（仅 Chrome/Electron 可省约 0.15–0.25s，需自行拆 MP3 帧、Safari 不可用）、edge_tts WebSocket 连接预热/复用（收益 0.1–0.3s 但受服务端策略影响、需改库或自实现协议）：复杂度/风险高于收益，本节点不引入；保留后续按需评估。
+
+**自动化测试**：
+- 红测独立提交 `1963b21`（修正测试夹具后 amend，含 4 条 splitter、1 条 WS、1 条接线、2 条 node）；实现提交 `28b2301`。
+- 非 live：`pytest app/tests -q -m "not live"` → **150 passed, 9 deselected**（8.27s）。
+- live：`pytest app/tests -q -m "live"` → **9 passed**（30.80s）。
+- node：`node --test app/tests/test_playback.js app/tests/test_reconnect.js app/tests/test_mouth_driver.js app/tests/test_p32_desktop.js app/tests/test_p33_plugin.js` → **41/41 pass**（播放引擎 11/11）。
+
+**结论：P4.1.2 PASS**（红测 `1963b21` → 实现 `28b2301`；非 live 150 + live 9 绿、node 41/41；真实 Chromium 混合分句 9 段→4 段、句间 221/461/463ms、打断 30ms 排程淡出；真实 Safari 淡出 35ms 内 RMS 归零、冷文本 33 字 1686ms 可播；临时探针页与 9399 已清理）。新增 D14。
