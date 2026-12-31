@@ -103,3 +103,34 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 | 页面 JS 报错 | 0 | 0 ✅ |
 
 **结论：P2.1 PASS**（红测 `312875e` → 实现 `a15891b`）。D4 落定：webm/opus 直传可行，无需 PCM 回退。
+
+## P2.2 流式 TTS 流水线 + 打断（2026-12-31）
+
+**自动化测试**：非 live `85 passed`（3.20s，新增 6 条 IncrementalSplitter 单测 + 3 条 WS 用例）；全量含 live `92 passed`（25.24s）。
+- `IncrementalSplitter`：feed 遇终止符立即吐句且分块喂入结果与 `split_sentences` 一致；`tick()` 仅在「最后软停顿符及之前 ≥18 字」且「距上次 delta ≥0.8s」时切；新 delta 重置计时；无软停顿符永不 idle 切；`flush()` 吐残尾。
+- WS（`test_streaming_interrupt.py`）：空闲软切让第 1 段 `tts.segment` 在第 2 个 delta（终止符）到达前发出（`IDLE_S` 补丁 0.05s）；4 句慢流第 2 句后 stop → 第 3/4 句无 segment、第 4 句不合成；`run.completed` 后等播完期间 stop → 在途的第 3 句合成被取消（`synth_completed` 不含第三句）、无迟到 segment。
+
+**空闲软切提前量（真实默认 IDLE_S=0.8s，Fake 慢流 + 真实 edge_tts；`/tmp/p2_2_idle_measure*.py`）**
+流：delta1 =「今天天气真的非常非常不错而且阳光也很温暖，」（21 字，逗号结尾）@ t=0 → 睡 2.5s → delta2 =「我们出门去公园走走吧。」（终止符）+ run.completed。
+
+| 指标 | 实测 |
+|---|---|
+| delta1 到达 | 0.000s |
+| **seg0（首段 tts.segment）发出** | **2.335s**（0.8s 空闲窗口 + 真实 edge_tts 合成 1535ms） |
+| 终止符 delta2 到达 | 2.504s |
+| P1 等效首声（等 delta2 后用同一句合成） | 4.039s（2.504 + 1.535） |
+| **P2.2 首声提前量** | **1.703s**（fake synth 版：seg0 0.802s vs delta2 1.502s → 提前 0.700s） |
+
+**浏览器验收（`/tmp/p2_2_accept.py`，真实 Hermes + 真实 edge_tts + 无头 Chromium；截图 `/tmp/p2_2_shots/`）**
+
+| 场景 | 实测结果 |
+|---|---|
+| ① 长回复流式（5 句小故事） | 5 个 `tts.segment` 全部流式下发（每行一句 `\n` 终止）；第 2 段播放中（`head=talk`，回复中…，停止可用） |
+| ① 第 2 段播放中点「停止」 | **点停止 → audio `pause` 事件 13.4ms**（门槛 ≤300ms）；随后 2.0s 内 0 次新 play、`audio.paused=true`、`playingNow=0`；状态条「平静 neutral · 头部 -10°」，连接提示「已连接 · Hermes」，停止按钮禁用（回 idle）✅ |
+| ① run_id 隔离：注入被停止 run 的迟到 `tts.segment`（真实 mp3 url）+ 陌生 run 的段 | 播放次数 2 → 2，均被前端丢弃未播 ✅ |
+| ② 打断后再发「你好」 | 正常起播、播完、回 idle；新气泡「你好呀，主人～我在这儿，想聊点什么吗？」，头部 smile · 状态条「微笑 smile · 动作：点头」✅ |
+| 页面 JS 报错 | 0；服务端日志 0 WARNING/ERROR ✅ |
+
+真实模型长回复补充观测：本轮「5 句小故事」模型 TTFT 8.34s，首个 delta 即含完整短句（<18 字 + 同 delta 带 `\n` 终止符）→ 空闲软切未触发，提交→首声 9.73s 由模型 TTFT 主导（与 P1 同量级）；空闲软切只在「≥18 字长句 + 逗号后停顿 ≥0.8s」时提前首段，连续快流不劣化（上表确定性实验为其实测提前量）。
+
+**结论：P2.2 PASS**（红测 `ef3b05c` → 实现 `fb498d2`）。打断后 13.4ms 静音（门槛 300ms），过期 run 的段一律不播。
