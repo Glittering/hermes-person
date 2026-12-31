@@ -159,3 +159,36 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 **目视确认（`/tmp/p2_3_shots/01_talking.png`）**：播放中角色为张嘴 `talk` 帧、状态条显示底表情「思考 thinking · 头部 -10°」、对话区显示 8 行小故事气泡，右侧停止按钮可用。
 
 **结论：P2.3 PASS**（红测 `e2ba0a9` → 实现 `1f1506b`）。嘴型随真实 TTS 音量开合（18 开 / 18 关，最短间隔 83.3ms、2.28 次/秒），停声后 `--voice/scale/translate` 全部归零、底表情恢复非 talk，说话中眨眼与呼吸动画保留。无新增 D/F 决策。
+
+
+## P2.4 重连与异常兜底（2026-12-31）
+
+**自动化测试**：
+- `node --test app/tests/test_reconnect.js`：**7/7 pass**（退避 500/1000/2000/5000 封顶、reset、自定义 delays；RunSeqTracker：非 run 消息不计数、普通帧逐条 +1、回放帧按 `_seq` 对齐、`tts.segment.seq` 不混作续传序号；resumeMessage 归一）。
+- 非 live pytest：**95 passed**（4.99s，新增 `test_resume.py` 7 条 + `test_reconnect.py` 1 条 node 包装；`conftest.py` 每用例结束 `reset_sessions()` 隔离持久会话）。
+- 全量含 live：**102 passed**（25.04s）。
+
+**服务端单测（`app/tests/test_resume.py`，TestClient + FakeRuns/FakeTTS）**：
+- 断线重连：收到 4 帧（status thinking / rig think / status speaking / delta1）后人工断 WS → 服务端不 stop Hermes run（`stop_calls == []`）、run 继续消费；断线期间 delta2 / assistant.done / tts.segment 进缓冲；新连接 `resume{run_id:"run_res", last_seq:4}` → 回放 seq **5,6,7**（每帧带 `_seq`，seq5 为「第二段。」，无重复「第一段，」）→ `resume.ok{from_seq:5,to_seq:7,last_seq:7,replayed:3,truncated:false,state:"speaking"}` → live `playback.done` → `rig nod` + `status idle`；上游只拉了一次流、TTS 只合成 1 句。
+- thinking 阶段断线（run_id 尚为 null）：`resume{run_id:null,last_seq:2}` 用当前缓冲回放 seq 3 起，`resume.ok.run_id=="run_n"`。
+- 未知名/无缓冲 `resume` → `resume.miss{run_id}`；缺 `last_seq` 按 0。
+- 上游 SSE 断流：首次 yield delta `_seq=10` 后抛 `httpx.ReadError` → 服务端自动以 `stream_events(..., last_seq=10)` 续传（调用序列 `[("run_up",-1),("run_up",10)]`），对回放里重复的 seq=10 去重，最终文本「上半下半。」不重不漏、无 `run.error`；重试耗尽（`UPSTREAM_RETRY_DELAYS=(0.01,)`）则回退 `run.error` 收尾（共 2 次调用）。
+- `RunBuffer`：MAX_FRAMES=200，append 250 帧 → 保留 seq 51..250；`since(0)` 200 帧且 `truncated=True`，`since(50)` 不截断，`since(248)` → [249,250]，`since(250)` 空。
+
+**浏览器验收（`/tmp/p2_4_accept.py`，真实 Hermes + 真实 8790 进程 kill -9/重启 + 无头 Chromium，`--autoplay-policy=no-user-gesture-required`；截图 `/tmp/p2_4_shots/`；注入 WebSocket wrapper 记录 open/close/send）**
+
+| 步骤 | 实测结果 |
+|---|---|
+| ① 首次连接 | `已连接 · Hermes`；`hello.ok` 后 localStorage `hermes-person.session.v1 = hermes-person-web`；首次 hello 为 `{"type":"hello"}` |
+| ② 真实对话一轮「记住暗号：蓝色海豚。请只回复：好的，记住了。」 | 角色气泡「好的，记住了。」，播完回 idle，localStorage 历史 2 条（user+char）；打标记 `window.__hpMarker='keep-same-page'` |
+| ③ kill -9 8790 后 1.7s 内的状态条文字 | `已连接 · Hermes` → `连接已断开，0.5 秒后重连…` → `连接已断开，1 秒后重连…` → `连接已断开，2 秒后重连…`（退避 0.5→1→2s 实测滚动；期间发送/停止按钮禁用，截图 `02_reconnecting.png`） |
+| ③ 重启 8790 后自动重连 | **重启→重连成功 1865.7ms**（无需刷新：`__hpMarker` 仍为 `keep-same-page`）；新连接 open 1 次、发送 `{"type":"hello","session_id":"hermes-person-web"}`；空闲断线不发送 `resume`；无 `resume` 时也回 `已连接 · Hermes` |
+| ④ 刷新页面 | 2 条气泡从 localStorage 原样恢复（user 提示词 + char「好的，记住了。」），历史 2 条、session_id 仍在；刷新后的 hello 携带 `session_id:"hermes-person-web"`（截图 `04_after_reload.png`） |
+| ⑤ 续聊「我刚才让你记住的暗号是什么？只回答暗号本身。」 | 角色回答 **「蓝色海豚」**（同一 Hermes session 上下文延续，截图 `05_memory_answer.png`） |
+| 稳定性 | 页面 JS 报错 0；重启后的服务端日志 0 WARNING/ERROR/Traceback |
+
+**前端实现要点**：重连退避常量在 `reconnect.js`（`DELAYS=[500,1000,2000,5000]`，连上即 `reset()`）；断线时不取消本地正在播放的音频队列（本地文件继续播），仅摘连接；断线时在回复中（`runActive||busy`）记 `pendingResume`，重连收到 `hello.ok` 后发 `resume{run_id:curRunId,last_seq:seqTracker.get()}`（thinking 阶段 `curRunId=null` → 服务端用当前缓冲）；回放帧/后续 live 帧把 `seqTracker` 对齐到服务端序号；`resume.miss`（如服务整进程重启丢内存缓冲）→ 复位按钮/角色回 neutral/归档气泡并提示「连接已恢复，但上一轮回复中断了」。
+
+**已知边界**：服务进程被 kill -9 重启后内存里的 run 缓冲丢失，进行中的 run 只能 `resume.miss` 降级（Hermes 侧 run 仍在网关继续，但本服务无法定位 last_seq）——验收场景（idle 时重启）不受影响；空闲时断线无需 resume，仅重连 + hello；超过 200 帧的长回复若丢失窗口超过上限会以 `truncated=true` 回放剩余部分（当前正常回复远小于 200 帧）。
+
+**结论：P2.4 PASS**（红测 `44c9dd7` → 实现 `0d50460`）。无新增 D/F 决策（协议表已同步 docs/开发计划.md §3.2）。
