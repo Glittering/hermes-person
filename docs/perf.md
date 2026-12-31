@@ -59,3 +59,26 @@ P0.2 的冷启动/命令式 TTS 基准见 `docs/p0-findings.md`（命令式 28 �
 
 页面 JS 报错 0；两场景均以 nod + idle 收尾。结论：P1.6 验收门（模型驱动的表情/动作可见、文本与朗读无 `[...]` 残留）达标；
 D3 无需回退到「状态机 + 关键词情绪规则」。
+
+## Gate P1 整体验收（2026-12-31）
+
+**清单 1–4 核对**
+
+1. `bash app/run.sh` 一条命令起服务：`/api/health` → `{"ok":true,"hermes_api":{"reachable":true,"model":"hermes-agent"}}` ✅
+   测试：非 live `67 passed`（0.42s）；全量含 live `73 passed`（19.92s，其中 live 6 条：Runs 真实对话/停止、edge_tts 合成+缓存、cute 命令降级、标签命中）✅
+2. 浏览器 5 场景（无头 Chromium CDP，真实 Hermes + 真实 edge_tts）—— 全部 PASS，JS 报错 0，服务端日志 0 WARNING/ERROR ✅
+3. `docs/perf.md` 已记 P1 TTFT / TTS 单句 / 首声延迟（见上 P1.5、P1.6 两节）；`docs/decisions.md` 含 D1–D6 ✅
+4. `git log` 每节点红/绿提交齐全：P0.1 `d73f2d3`/`87ab9a1`，P0.2 `9c0b9b2`/`84ba38d`，P1.1 `97e0fa5`/`a00ca9d`，P1.2 `ed59143`/`7af2db0`，
+   P1.3 `f9ace14`/`ab44864`，P1.4 `6b39065`/`1e250ba`，P1.5 `df0a913`/`a69666e`(+`5581f9e`)，P1.6 `d913789`/`44a2f79`(+`093f0da`) ✅
+
+**5 个手测场景实测（`/tmp/gate_p1_accept.py`，截图 `/tmp/gate_p1_shots/`）**
+
+| # | 场景 | 实测结果 |
+|---|---|---|
+| ① | 「你好」→ 思考→说话→点头有声 | 提交→首字符 TTFT 3.68s，提交→首声 5.12s；1 play / 1 ended；talk 采样 57；act 时间线 托腮思考→点头；回 idle，文本干净 ✅ |
+| ② | 「现在几点了？请用终端命令查一下…」工具任务 | 工具行显示「工具运行中：terminal · date "+%H:%M"」；WS `tool started/completed terminal`；`rig act:lean`（状态条「动作：凑近」）；1 play / 1 ended；回 idle ✅ |
+| ③ | 多句长回复（小猫故事 4 句）+ 停止按钮 | 4 句 → `tts.segment seq 0..3`、4 play / 4 ended 按 idx 0→3；播放跨度内 talk 帧 **250/250** 采样；第二轮播放中途点停止 → pause **0.5ms**，之后 0 次 play，head 离开 talk、回 idle ✅ |
+| ④ | 「害羞地夸我一句。」带标签请求 | 标签驱动 rig：`act:tilt` + `emote:shy`；状态条 emote 时间线 思考→**害羞 shy**(3.22s)→微笑 smile(10.45s)；气泡/朗读无 `[` `]` 残留；1 play / 1 ended；回 idle ✅ |
+| ⑤ | 连按两次发送（第一轮思考中 0.9s 后发第二轮） | 第二轮发送时第一轮 `stopEnabled=true`（在跑）；最终新增角色气泡 1 条、`assistant.done` 1 次、tts.segment 全属同一 `run_id`、无「春天」串音；2 play / 2 ended；回 idle ✅ |
+
+**结论：Gate P1 PASS。** P1 阶段（独立小网页 + 文字对话 + 事件驱动表演 + 按句 TTS + 舞台标签协议）全部验收通过，可以进入 P2 语音通道。
