@@ -80,7 +80,7 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 | **模型标签协议** | 模型可输出 `[emote:happy][act:bounce][fx:sparkle]` 主动表演；白名单校验 + 流式剥离，不污染气泡和 TTS |
 | **流式文字对话** | 走 Hermes Gateway Runs API（`/v1/runs` + SSE）；支持停止、连续发消息、会话续聊；聊天记录存 `localStorage`，刷新后还在 |
 | **按住说话** | 浏览器录音（`webm/opus` 分片上传）→ Hermes 本地 `faster-whisper` 转写 + OpenCC 繁转简 → 自动作为消息发给 Hermes；松手到收到转写实测 **376.6ms** |
-| **流式语音播报** | 回复按句切分、空闲软切提前合成；`edge_tts` 合成（默认 `zh-CN-XiaoxuanNeural`，本地缓存）→ 音频队列顺序播放 → 音量驱动嘴型；首声延迟实测 **1.76s**；播报中点停止/发新消息即时静音 |
+| **流式语音播报** | 回复按句切分，≥6 字的逗号子句一到就切；`edge_tts` 边合成边播（`/api/tts/stream`，不等整句落盘）；音频队列顺序播放 → 音量驱动嘴型；**文字→首声实测 1.26s**（比整句合成时代 1.55–2.69s 明显缩短），首声可在文本生成完成前开始；播报中点停止/发新消息即时静音 |
 | **工具细分表演** | `terminal → lean`、`read_file / search_files / web_search → peek`、`write_file / patch → nod`、`browser → thinking`、`image_gen → sparkle`；未命中的工具默认 `lean` |
 | **审批展示** | `approval.request` 弹审批条 + 歪头；`approval.respond` 支持 Hermes session-authority 严格响应体与 legacy 两种格式；允许 / 拒绝 / 停止后状态正确回落 |
 | **断线兜底** | WebSocket 自动重连；刷新后自动续聊；Electron 打开时若 8790 未启动，会显示透明离线页并每 1.5s 探测 `/api/health`，服务起来自动进入 |
@@ -155,16 +155,16 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 
 | 指标 | 实测 |
 | --- | --- |
-| 首句文本出现 → 首声播放 | **1.76s**（验收门槛 ≤ 2.5s） |
+| 首句文本出现 → 首声播放 | **1.26s**（P4.1 真实浏览器实测；整句合成时代实测 1.55–2.69s，验收门槛 ≤ 2.5s） |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
 | 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
 | 模型舞台标签命中率 | **1/1（100%）**，原始输出无 `[...]` 残留 |
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **137 passed**（非 live 129 + live 8）；Node 单测 P3.2 **8/8**、P3.3 **7/7** |
+| 自动化测试 | 全量 **149 passed**（非 live 140 + live 9）；Node 单测 P3.2 **8/8**、P3.3 **7/7** |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D10）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D11）。
 
 ---
 
@@ -265,7 +265,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 
 ## 🧭 已知边界
 
-- **不是全双工实时语音通话**：当前实现是「按住说话 → 转写 → Hermes 回复 → 按句流式 TTS 播报 + 嘴型 + 打断」，不包含厂商级全双工实时语音引擎（不在 P1–P3 范围内）。
+- **不是全双工实时语音通话**：当前实现是「按住说话 → 转写 → Hermes 回复 → 按句/子句流式 TTS 播报 + 嘴型 + 打断」，仍是我说一句她回一句的半双工，不含免按住连续对话、自动 VAD 监听或厂商级全双工实时语音引擎（P4.2 待做，见 `docs/开发计划.md`）。
 - **依赖本机 Hermes**：这是一个本地前端，不是云端托管服务；需要本机 Gateway 与 8790 后端在线。Electron 只是轻壳，服务没起时会先显示离线页并自动探测恢复。
 - **Dashboard 形态**：Hermes v1.1.2 推荐迁移到 Gateway Webapp，Dashboard 顶部有弃用横幅；当前 Dashboard 插件仍正常可用，Webapp 版适配尚未做。
 - **Electron 分发**：当前是开发态 `npm start`，未做安装包打包、签名与公证；不注册系统开机自启。
@@ -275,6 +275,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 ## 🗺 后续可以做什么
 
 - Hermes Gateway Webapp 版插件适配（替代已弃用的 Dashboard 形态）
+- 连续语音对话模式（免按住 + VAD 自动断句 + 播报中开口打断，P4.2）
 - 全双工实时语音流（接入实时语音引擎，支持边说边打断）
 - Electron 安装包打包、签名与公证
 - 角色/素材扩展：多套立绘、动作编排器

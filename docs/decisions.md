@@ -96,3 +96,19 @@
 
 - Runs 事件流首帧没有 `run.started` → 「思考」状态在本地发起 chat 时立即触发。
 - `/stop` 后仍有 delta 到达（约 4–5s 窗口）→ stop/新消息时服务端立刻丢弃该 run 后续文本，只等终态收尾。
+
+## D11（P4.1 定稿，2027-01-01）：即时子句软切 + `StreamJob` 流式边合成边播
+
+- 背景/证据：
+  - 用户反馈「文字出来好久了，声音才响」。改前真实 WS 探针：首个 delta→首个 `tts.segment` 分别 **2.692s**（1.664→4.356）与 **1.553s**（2.634→4.187）；直接测 `synthesize` 单句 1.5–1.76s，edge_tts 流式首块 0.87–1.12s、整段 1.13–1.37s。
+  - 根因：`_RunTTS` 等终止符（或 ≥18 字 + idle 0.8s 才软切），且 `synthesize` 等整段 mp3 落盘才发 `tts.segment`。
+  - 无头 Chromium 实测普通 `<audio src="/api/tts/stream?text=...">` 对 `StreamingResponse` 分块 mp3 无需 MSE 即可渐进播放（P2 前探针：首块 0.958s，`canplay`/`playing` 1.229s，结束 1.291s；`MediaSource.isTypeSupported('audio/mpeg')` 也为 true 但选更简单的普通 `<audio>`）。
+  - 改后真实浏览器：首个 delta 3632.5ms → 首段 4635.0ms → 首声 `playing` 4889.7ms（文字→首声 **1.257s**），`assistant.done` 6275.4ms（首声早于文本完成 1.386s）；WS 探针文字→首段 1.066–1.425s；live `StreamJob` first_chunk 994ms / total 1297ms；HTTP 冷文本首字节 1139ms / 总 1308ms。
+- 决定：
+  - `IncrementalSplitter` 新增 `soft_min_len=SOFT_MIN_LEN=6`：`feed()` 先按终止符切句，再循环按「开头到 `，,、：:` 的前缀去空白 ≥6 字」即时切子句；不依赖 idle tick。需要旧语义时传极大值（测试 `test_streaming_interrupt.py` 的 idle 用例传 `SOFT_MIN_LEN=10**9`）。
+  - `app/tts.py` 新增 `StreamJob` + `start_stream(text)`：按 `(loop_id, cache_key)` 单飞；`_iter_edge_audio` 每块音频到达即 append 到 `job.chunks` 并写临时文件，事件唤醒 `wait_first`/`wait_from`/`wait_done`；整句完成 `os.replace` 落缓存；edge 在**产出任何块之前**失败才降级 `_synth_command`（用独立 cmd 临时文件再分块 append，避免自追加）；已有音频后失败/取消保留已发块但标错结束；取消清理由 `_stream_release` + task done callback 兜底（覆盖刚创建即被取消、runner 未跑到收尾的情况）。
+  - `_RunTTS`：`_dispatch` 立即 `start_stream`；job 非空则跟踪 `job.task` 并创建 `_await_first` waiter，`wait_first()` 成功即把 `tts.segment`（url=`stream_url(text)`）放入 `ready[seq]` 并按 seq `_pump`；缓存命中（start_stream 返回 None）直接放 segment；失败/取消 `ready[seq]=None` 跳过；`finish()` gather 全部 job/waiter/pump 任务，`cancel()` 全部取消。
+  - `GET /api/tts/stream?text=` **必须注册在 `GET /api/tts/{name}` 之前**（否则 FastAPI 会把 `stream` 当 `name` 命中 `_TTS_NAME_RE` 失败 404，本次红测实际踩到）；空/空白/长度 >500 返回 400；缓存命中 `FileResponse`；否则先 `await job.wait_first()` 再返回 `StreamingResponse`（失败且无首块才能正确返回 502）；生成器按**块下标**（不是字节偏移）调 `wait_from`。
+  - 前端保持 `new Audio(seg.url)` + 顺序队列 + AudioContext/analyser 口型图不变；仅在 `stopPlayback()` pause 后 `removeAttribute('src')` + `load()` 中止流式下载（先解绑事件）。
+  - 测试夹具：不再 monkeypatch `server.synthesize`，统一 monkeypatch `app.tts._iter_edge_audio` 与 `_synth_command`，让真实 `StreamJob`、临时文件、缓存落盘和 `/api/tts/stream` 路由参与测试；`test_tts_stream.py` 以 `Event` 等待观测首块先于 done、缓存命中、edge 失败降级、全失败清理、路由校验、live 首块早于整段。
+- 备注：即时子句切分可能使回答被拆成较多短句（6 字门槛 + 逗号），听感上逗号处停顿更明显；后续如需更自然韵律可在 P4.2 记录并调 `SOFT_MIN_LEN`/标点合并策略，本节点不擅自加平滑。

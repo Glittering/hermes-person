@@ -316,3 +316,34 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 截图 `02_plugin_tab.png` 为了同时展示侧栏「陪伴端」做了滚动定位，主内容区顶部存在约 25px 滚动偏移（非布局溢出，`scroll_after_reset=0` 且 iframe 完整在视口内）；`04_deep_link.png` 为无滚动深链视图。
 
 **结论：P3.3 PASS**（红测 `64512c3` → 实现 `b29d18f`；全量 129+8 绿、node 7/7；真实 Hermes Dashboard 插件验收 28/28 PASS）。新增 D10。
+
+## P4.1 首声提速：即时子句软切 + 流式 TTS 边合成边播（2027-01-01）
+
+**问题与根因（修改前真实取证，2027-01-01）**：
+- 用户反馈「文字出来好久了，声音才响」。
+- 真实 WS 探针（`/tmp/hp_latency_probe.py`，8790 + Hermes）：提示「我今天有点累，陪我聊两句吧。」首个 `assistant.delta` 1.664s → 首个 `tts.segment` **4.356s**（文字→段 2.692s），`assistant.done` 5.041s；提示「用轻松一点的语气夸我一句，再说说你今天过得怎么样。」首个 delta 2.634s → 首段 **4.187s**（文字→段 1.553s），`assistant.done` 5.604s。
+- 直接测 `app.tts.synthesize`：单句 1.515–1.763s；edge_tts 流式首块 0.869–1.115s、整段落盘 1.129–1.374s。
+- 根因两点：① `_RunTTS` 等**完整句子**（终止符，或 ≥18 字 + 空闲 0.8s 的软切）才派发合成；② `synthesize()` 等 edge_tts **整段 mp3 落盘**才发 `tts.segment`，浏览器此时才 `new Audio(url)`。首声 = 等句号（约 0.1–0.4s）+ 整段合成（约 1.4–2.3s）。
+
+**实现**：
+- `IncrementalSplitter(..., soft_min_len=6)`：`feed(delta)` 遇终止符照旧切句，同时若缓冲开头到软停顿符（`，,、：:`）的前缀去空白 ≥6 字就**立即切出子句**（不等 idle/句号）；`SOFT_MIN_LEN` 可在 `_RunTTS` 关闭（设极大值保留旧语义）。
+- `StreamJob` + `start_stream(text)`：按 `(loop_id, cache_key)` 单飞注册，`_iter_edge_audio` 每收到一块 mp3 就追加到 `chunks` 并唤醒等待者；整句完成后 `os.replace` 到缓存；edge 在**首块前**失败降级 `_synth_command`；已有部分音频后失败/取消会清 tmp、从注册表摘除并唤醒等待者；取消未启动任务由 task done callback 兜底清理。
+- `_RunTTS`：派发时立即 `start_stream` 预取；waiter 等 `job.wait_first()` 一到就发 `tts.segment{url:"/api/tts/stream?text=…"}`；缓存命中直接发 segment；按 seq 保序；`finish()` 等待 waiter 与 job 任务收尾并返回实际 segment 数；`cancel()` 同时取消 job/waiter/idle ticker。
+- `GET /api/tts/stream?text=`（注册在 `/api/tts/{name}` **之前**）：空/空白/超过 500 字 400；缓存命中 `FileResponse`；否则 `wait_first()` 后 `StreamingResponse` 按块输出 `audio/mpeg`（`Cache-Control: no-store`），任务失败且无首块 502。保留旧 `/api/tts/{sha1}.mp3`。
+- `app/static/app.js`：队列逻辑不变（普通 `<audio>` 对分块 mp3 渐进播放）；`stopPlayback()` pause 后 `removeAttribute('src')` + `load()` 中止未下完的流连接。
+
+**真实延迟复测（8790 新代码 + Hermes + 网络 edge_tts）**：
+- WS 探针 A（「外面刚下完雨，我有点犯困，陪我随便聊两句吧。」）：首个 delta 2.883s → 首个 `tts.segment` **4.308s**（文字→段 **1.425s**），`assistant.done` 5.717s；4 个子句在 done 前陆续下发：`雨后的空气总是特别清新，` 4.308s / `像世界被洗过一样。` 4.581s / `那你泡杯热水，` 5.446s / `坐好就好，我这儿不急着问问题。` 5.860s。
+- WS 探针 B（「用轻松一点的语气夸我一句，再说说明天周末你打算怎么过。」）：首个 delta 3.173s → 首段 **4.239s**（文字→段 **1.066s**），`assistant.done` 6.075s；5 个子句依次下发（`主人你今天状态真好，` / `说话特别自然，` / `听起来很舒服。` / `至于周末，我大概就等你来聊，` / `再顺便帮你想想要不要出门玩一会儿。`）。
+- 真实浏览器端到端（`/tmp/p41_accept.py`，headless Chromium 1280×860 页面 8790 + 真实 Hermes + 真实网络 TTS，注入 `WebSocket`/`Audio` 事件时间线，提示「我泡了杯热茶坐在窗边，你陪我聊两句，顺便夸夸我吧。」；结果 `/tmp/p41_result.json`，截图 `/tmp/p41_shots/01_first_playing.png`）：
+  - 首个 `assistant.delta` **3632.5ms** → 首个 `tts.segment` **4635.0ms**（文字→段 1002.5ms）→ 首个 `<audio>` `playing` **4889.7ms**（文字→首声 **1257.2ms**，段→开播 254.7ms）；`assistant.done` 6275.4ms（首声比文本完成早 1385.7ms）。
+  - 5 段 `tts.segment` 全部有对应 `/api/tts/stream?...` Audio 记录，全部 `playing` + `ended`，无 `error`；页面最终回到 `status idle`；8790 日志 WARNING/ERROR/Traceback 0 行。
+- 流式本身实测：`GET /api/tts/stream?text=窗外的风吹得树叶沙沙响，我把热茶捧在手心里，慢慢听你说。`（冷文本）首字节 **1139ms** / 全量 **1308ms**（首字节早 169ms；httpx 分块 52 块）；live 单测 `test_live_stream_first_chunk_before_complete`：`first_chunk=994ms total=1297ms size=35856B`。
+- 说明：短子句的 edge_tts 音频块数少，浏览器 `playing` 时可能已收到整段（`buffered == duration`），所以「流式首块早于整段完成」的直接证据以 live 单测与 HTTP 首字节/总耗时为准；端到端收益体现在 segment 在**首块**就下发、且子句不等句号/整句落盘。
+
+**自动化测试**：
+- 非 live：`pytest app/tests -q -m "not live"` → **140 passed, 9 deselected**（7.38s；新增 `test_tts_stream.py` 6 条 + `test_tts.py` 即时软切 4 条 + `test_streaming_interrupt.py` 子句软切 1 条；既有 fake TTS 测试统一改为 monkeypatch `app.tts._iter_edge_audio` + `_synth_command`，让真实 `StreamJob`/缓存/路由跑通）。
+- live：`pytest app/tests -q -m "live"` → **9 passed**（32.11s；含 `test_live_stream_first_chunk_before_complete`）。
+- node：`node --test app/tests/test_p32_desktop.js app/tests/test_p33_plugin.js` → **15/15 pass**（8 + 7）。
+
+**结论：P4.1 PASS**（红测 `e14d8a1` → 实现 + 测试夹具修正（随后提交）；全量 140+9 绿、node 15/15；真实浏览器首声文字→播报 1.26s，比改前 1.55–2.69s 明显下降，且首声早于文本完成）。
