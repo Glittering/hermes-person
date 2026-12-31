@@ -119,6 +119,46 @@ def bench_tts(cfg: dict, workdir: Path) -> dict:
     }
 
 
+def bench_tts_direct(runs: int = 3) -> dict:
+    """D5 备选证据：edge_tts 库直连（不经命令子进程）的 TTFA / 总耗时。
+
+    音色与 cute 命令脚本一致：zh-CN-XiaoxuanNeural（见 ~/.hermes/scripts/tts_cute_voice.sh）。
+    注：cute 命令走的是同一个 edge-tts 库，差别只在「是否起子进程 + 等落盘」。
+    """
+    import asyncio
+    try:
+        import edge_tts  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        return {"pass": False, "error": f"edge_tts 不可用: {exc}"}
+    voice = "zh-CN-XiaoxuanNeural"
+    text = SAMPLES["medium_25"]
+
+    async def _one():
+        t0 = time.perf_counter()
+        first, total_bytes = None, 0
+        comm = edge_tts.Communicate(text, voice)
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                if first is None:
+                    first = time.perf_counter() - t0
+                total_bytes += len(chunk["data"])
+        return {"ttfa_ms": round(first * 1000, 1), "total_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "bytes": total_bytes}
+
+    rows = asyncio.run(_runner(_one, runs))
+    ok = all(r["bytes"] > 1024 for r in rows)
+    return {"pass": ok, "voice": voice, "sample": "medium_25", "runs": rows,
+            "ttfa_median_ms": round(statistics.median(r["ttfa_ms"] for r in rows), 1),
+            "total_median_ms": round(statistics.median(r["total_ms"] for r in rows), 1)}
+
+
+async def _runner(fn, n):
+    out = []
+    for _ in range(n):
+        out.append(await fn())
+    return out
+
+
 def clean_text(s: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]", "", s or "")
 
@@ -131,6 +171,13 @@ def bench_stt(workdir: Path) -> dict:
     sys.path.insert(0, str(HERMES_HOME / "hermes-agent"))
     os.environ.setdefault("HERMES_HOME", str(HERMES_HOME))
     from speech.transcription.transcriber import transcribe_audio  # type: ignore
+    # P0.2 实测发现：faster-whisper base 中文转写会混出繁体（如「開心嗎」「其實」）。
+    # 归一方案：用项目内 vendored opencc (Apache-2.0) 做 t2s，再算相似度（与 P2.1 实际链路一致）。
+    vendor = Path(__file__).resolve().parents[1] / "app" / "vendor"
+    if str(vendor) not in sys.path:
+        sys.path.insert(0, str(vendor))
+    from opencc import OpenCC  # type: ignore
+    cc = OpenCC("t2s")
 
     calls = []
     for label, sample in (("cold", "medium_25"), ("warm", "medium_25"),
@@ -142,19 +189,26 @@ def bench_stt(workdir: Path) -> dict:
         t0 = time.perf_counter()
         res = transcribe_audio(str(mp3), source="hermes-person")
         dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+        t1 = time.perf_counter()
+        raw = res.get("transcript") or ""
+        norm = cc.convert(raw) if raw else raw
+        t2s_ms = round((time.perf_counter() - t1) * 1000, 2)
         ref = SAMPLES[sample]
         calls.append({
             "label": label, "sample": sample, "ms": dt_ms,
             "success": bool(res.get("success")),
-            "transcript": res.get("transcript"),
+            "raw_transcript": raw,
+            "transcript": norm,
+            "t2s_changed": bool(raw and raw != norm),
+            "t2s_ms": t2s_ms,
             "error": res.get("error"),
-            "similarity": similarity(ref, res.get("transcript") or ""),
+            "similarity": similarity(ref, norm),
             "provider": res.get("provider"), "model": res.get("model"),
             "result_keys": sorted(res.keys()),
         })
     medium = [c for c in calls if c.get("sample") == "medium_25" and "success" in c]
     all_ok = all(c.get("success") for c in calls) and all(c.get("similarity", 0) >= STT_MIN_SIMILARITY for c in calls)
-    return {"pass": all_ok, "calls": calls,
+    return {"pass": all_ok, "calls": calls, "t2s": "opencc t2s (vendored app/vendor/opencc)",
             "medium_warm_ms": next((c["ms"] for c in medium if c["label"] == "warm"), None),
             "medium_cold_ms": next((c["ms"] for c in medium if c["label"] == "cold"), None)}
 
@@ -180,24 +234,38 @@ def main() -> int:
               f"(D5 阈值 {TTS_D5_THRESHOLD_MS}ms, triggered={t06['d5_triggered']})")
         print(f"  => T0.6 {'PASS' if t06['pass'] else 'FAIL'}")
 
+    print("\n==== T0.6b D5 备选：edge_tts 库直连（同音色 zh-CN-XiaoxuanNeural，28 字样本 x3）====")
+    t06b = bench_tts_direct(3)
+    if "error" in t06b:
+        print("  FAIL:", t06b["error"])
+    else:
+        for i, r in enumerate(t06b["runs"]):
+            print(f"  run{i}: TTFA={r['ttfa_ms']}ms total={r['total_ms']}ms bytes={r['bytes']}")
+        print(f"  => TTFA 中位 {t06b['ttfa_median_ms']}ms, 总耗时中位 {t06b['total_median_ms']}ms")
+        print(f"  => T0.6b {'PASS' if t06b['pass'] else 'FAIL'}")
+
     print("\n==== T0.7 本地 STT（faster-whisper，stt.provider=local）====")
     t07 = bench_stt(workdir)
     for c in t07["calls"]:
         print(f"  [{c.get('label')}] {c.get('sample')}: ms={c.get('ms')} success={c.get('success')} "
               f"sim={c.get('similarity')} provider={c.get('provider')} model={c.get('model')}")
-        print(f"      transcript={c.get('transcript')!r} err={c.get('error')!r}")
+        if c.get("t2s_changed"):
+            print(f"      raw(繁体)={c.get('raw_transcript')!r}")
+        print(f"      transcript(t2s)={c.get('transcript')!r} err={c.get('error')!r}")
     print(f"  => medium cold={t07.get('medium_cold_ms')}ms warm={t07.get('medium_warm_ms')}ms")
     print(f"  => T0.7 {'PASS' if t07['pass'] else 'FAIL'}")
 
     if args.json:
         out = {"t06_tts": {k: v for k, v in t06.items() if k != "runs"} | {"runs": t06.get("runs", [])},
+               "t06b_tts_direct": t06b,
                "t07_stt": t07}
         Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"results -> {args.json}")
 
-    ok = t06.get("pass") and t07.get("pass")
+    ok = t06.get("pass") and t07.get("pass") and t06b.get("pass")
     print("\n==== 汇总 ====")
-    print(f"T0.6 {'PASS' if t06.get('pass') else 'FAIL'}   T0.7 {'PASS' if t07.get('pass') else 'FAIL'}")
+    print(f"T0.6 {'PASS' if t06.get('pass') else 'FAIL'}   T0.6b {'PASS' if t06b.get('pass') else 'FAIL'}   "
+          f"T0.7 {'PASS' if t07.get('pass') else 'FAIL'}")
     return 0 if ok else 1
 
 

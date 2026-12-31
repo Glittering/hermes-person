@@ -1,0 +1,270 @@
+{
+  "t06_tts": {
+    "pass": true,
+    "provider": "cute",
+    "command_template": "/Users/Zhuanz/.hermes/scripts/tts_cute_voice.sh {text_path} {output_path}",
+    "samples": {
+      "short_10": {
+        "chars": 10,
+        "text": "你好呀，今天开心吗？",
+        "times_ms": [
+          1375.5,
+          1386.2,
+          1456.5
+        ],
+        "median_ms": 1386.2,
+        "mean_ms": 1406.1,
+        "min_ms": 1375.5,
+        "max_ms": 1456.5,
+        "median_bytes": 15120,
+        "formats": [
+          "mp3(sync)"
+        ],
+        "all_ok": true
+      },
+      "medium_25": {
+        "chars": 28,
+        "text": "今天天气不错，我想出去走走，顺便买杯咖啡，你觉得怎么样？",
+        "times_ms": [
+          1441.7,
+          1429.2,
+          1448.8
+        ],
+        "median_ms": 1441.7,
+        "mean_ms": 1439.9,
+        "min_ms": 1429.2,
+        "max_ms": 1448.8,
+        "median_bytes": 35424,
+        "formats": [
+          "mp3(sync)"
+        ],
+        "all_ok": true
+      },
+      "long_50": {
+        "chars": 64,
+        "text": "其实我一直觉得，一个好的助手不只是回答问题，更要在你需要的时候陪在身边，听你说说话，帮你把琐碎的小事理清楚，这样才算是真正有用。",
+        "times_ms": [
+          1416.2,
+          1592.8,
+          1452.0
+        ],
+        "median_ms": 1452.0,
+        "mean_ms": 1487.0,
+        "min_ms": 1416.2,
+        "max_ms": 1592.8,
+        "median_bytes": 74736,
+        "formats": [
+          "mp3(sync)"
+        ],
+        "all_ok": true
+      }
+    },
+    "median_25char_ms": 1441.7,
+    "d5_triggered": false,
+    "files": {
+      "short_10": "/var/folders/c2/1hnpdbsx1572pyw4y0b3jssc0000gp/T/p0_tts_nc4srlxc/short_10_0.mp3",
+      "medium_25": "/var/folders/c2/1hnpdbsx1572pyw4y0b3jssc0000gp/T/p0_tts_nc4srlxc/medium_25_0.mp3",
+      "long_50": "/var/folders/c2/1hnpdbsx1572pyw4y0b3jssc0000gp/T/p0_tts_nc4srlxc/long_50_0.mp3"
+    },
+    "runs": [
+      {
+        "sample": "short_10",
+        "i": 0,
+        "ok": true,
+        "rc": 0,
+        "ms": 1375.5,
+        "bytes": 15120,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "short_10",
+        "i": 1,
+        "ok": true,
+        "rc": 0,
+        "ms": 1386.2,
+        "bytes": 15120,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "short_10",
+        "i": 2,
+        "ok": true,
+        "rc": 0,
+        "ms": 1456.5,
+        "bytes": 15120,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "medium_25",
+        "i": 0,
+        "ok": true,
+        "rc": 0,
+        "ms": 1441.7,
+        "bytes": 35424,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "medium_25",
+        "i": 1,
+        "ok": true,
+        "rc": 0,
+        "ms": 1429.2,
+        "bytes": 35424,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "medium_25",
+        "i": 2,
+        "ok": true,
+        "rc": 0,
+        "ms": 1448.8,
+        "bytes": 35424,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "long_50",
+        "i": 0,
+        "ok": true,
+        "rc": 0,
+        "ms": 1416.2,
+        "bytes": 74736,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "long_50",
+        "i": 1,
+        "ok": true,
+        "rc": 0,
+        "ms": 1592.8,
+        "bytes": 74736,
+        "format": "mp3(sync)",
+        "err": ""
+      },
+      {
+        "sample": "long_50",
+        "i": 2,
+        "ok": true,
+        "rc": 0,
+        "ms": 1452.0,
+        "bytes": 74736,
+        "format": "mp3(sync)",
+        "err": ""
+      }
+    ]
+  },
+  "t06b_tts_direct": {
+    "pass": true,
+    "voice": "zh-CN-XiaoxuanNeural",
+    "sample": "medium_25",
+    "runs": [
+      {
+        "ttfa_ms": 1524.9,
+        "total_ms": 1838.9,
+        "bytes": 35424
+      },
+      {
+        "ttfa_ms": 1128.5,
+        "total_ms": 1449.6,
+        "bytes": 35424
+      },
+      {
+        "ttfa_ms": 894.0,
+        "total_ms": 1199.8,
+        "bytes": 35424
+      }
+    ],
+    "ttfa_median_ms": 1128.5,
+    "total_median_ms": 1449.6
+  },
+  "t07_stt": {
+    "pass": true,
+    "calls": [
+      {
+        "label": "cold",
+        "sample": "medium_25",
+        "ms": 1250.6,
+        "success": true,
+        "raw_transcript": "今天天气不错,我想出去走走,顺便买杯咖啡,你觉得怎么样",
+        "transcript": "今天天气不错,我想出去走走,顺便买杯咖啡,你觉得怎么样",
+        "t2s_changed": false,
+        "t2s_ms": 0.08,
+        "error": null,
+        "similarity": 1.0,
+        "provider": "local",
+        "model": null,
+        "result_keys": [
+          "provider",
+          "success",
+          "transcript"
+        ]
+      },
+      {
+        "label": "warm",
+        "sample": "medium_25",
+        "ms": 464.6,
+        "success": true,
+        "raw_transcript": "今天天气不错,我想出去走走,顺便买杯咖啡,你觉得怎么样",
+        "transcript": "今天天气不错,我想出去走走,顺便买杯咖啡,你觉得怎么样",
+        "t2s_changed": false,
+        "t2s_ms": 0.04,
+        "error": null,
+        "similarity": 1.0,
+        "provider": "local",
+        "model": null,
+        "result_keys": [
+          "provider",
+          "success",
+          "transcript"
+        ]
+      },
+      {
+        "label": "warm",
+        "sample": "short_10",
+        "ms": 336.5,
+        "success": true,
+        "raw_transcript": "你好呀,今天開心嗎?",
+        "transcript": "你好呀,今天开心吗?",
+        "t2s_changed": true,
+        "t2s_ms": 0.04,
+        "error": null,
+        "similarity": 1.0,
+        "provider": "local",
+        "model": null,
+        "result_keys": [
+          "provider",
+          "success",
+          "transcript"
+        ]
+      },
+      {
+        "label": "warm",
+        "sample": "long_50",
+        "ms": 654.9,
+        "success": true,
+        "raw_transcript": "其實我一直覺得,一個好的助手,不只是回答問題,更要在你需要的時候陪在身邊,聽你說說話,幫你把所說的小事理清楚,這樣才算是真正有用。",
+        "transcript": "其实我一直觉得,一个好的助手,不只是回答问题,更要在你需要的时候陪在身边,听你说说话,帮你把所说的小事理清楚,这样才算是真正有用。",
+        "t2s_changed": true,
+        "t2s_ms": 0.1,
+        "error": null,
+        "similarity": 0.966,
+        "provider": "local",
+        "model": null,
+        "result_keys": [
+          "provider",
+          "success",
+          "transcript"
+        ]
+      }
+    ],
+    "t2s": "opencc t2s (vendored app/vendor/opencc)",
+    "medium_warm_ms": 464.6,
+    "medium_cold_ms": 1250.6
+  }
+}

@@ -22,9 +22,15 @@
 
 - 计划：`MediaRecorder` webm/opus 优先；Hermes 预处理不认则改 AudioWorklet 采 16k PCM 写 WAV。
 
-## D5（待 P0.2 实测）：TTS 单句耗时超 1.5s 时的回退
+## D5（P0.2 定稿，2026-12-31）：TTS 用 edge_tts 库直连流式，不走命令子进程
 
-- 计划：改用 `edge_tts` 库直连流式合成，或在逗号处细切。
+- 证据：T0.6 命令式（cute 子进程）28 字中位耗时 1685 / 1503 / 1442ms（三轮），在 1500ms 阈值附近抖动；T0.6b 直连 `edge_tts.Communicate(text, "zh-CN-XiaoxuanNeural").stream()` TTFA 中位 ≈ 0.9–1.1s、总耗时中位 ≈ 1.2–1.45s，同库同音色。
+- 决定：P1.5 `app/tts.py` 用 `edge_tts` 库直接收 mp3 chunk 落缓存并通知前端；config 的 `tts.providers.cute.command` 保留为降级备选（edge_tts 不可用时）。
+
+## D6（P0.2 定稿，2026-12-31）：STT 转写后做 opencc `t2s` 繁转简归一
+
+- 证据：T0.7 首次跑 FAIL——faster-whisper base 转写 short_10「你好呀,今天開心嗎?」、long_50「其實…」为繁体（相似度 0.75 / 0.724）；`stt.local.initial_prompt` 提示简体实测无效（输出不变）。用 opencc t2s 归一后相似度 1.0 / 1.0 / 0.966。
+- 决定：vendor `opencc-python-reimplemented 0.1.7`（Apache-2.0）到 `app/vendor/opencc`（1.2MB 纯 python）；P2.1 `stt.py` 在 `transcribe_audio` 返回后 `OpenCC('t2s').convert(transcript)`；不改 Hermes 全局配置。
 
 ## 实现约束（来自 P0.1 实测，非决策但必须遵守）
 
