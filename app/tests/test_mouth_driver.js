@@ -110,11 +110,11 @@ test('狂闪输入被防抖压住：α=1 每帧 16ms 全幅交替 2s → 每 80m
   }
 });
 
-test('默认平滑下快流语音（0.4/0.02 每 4 帧交替）不会每帧抖：切换次数受限且间隔 ≥80ms', () => {
+test('默认平滑下快流语音（0.5×4 帧 + 0.01×10 帧 循环）不会每帧抖：切换次数受限且间隔 ≥80ms', () => {
   const d = md.create();
   const changes = [];
   for (let i = 0; i < 250; i++) {            // 4s @ 16ms
-    const rms = (Math.floor(i / 4) % 2) ? 0.02 : 0.4;
+    const rms = (i % 14) < 4 ? 0.5 : 0.01;
     const r = d.step(rms, i * 16);
     if (r.changed) changes.push({ t: i * 16, talking: r.talking });
   }

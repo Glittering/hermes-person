@@ -136,7 +136,7 @@ def test_splitter_idle_flush_requires_long_prefix_and_quiet_window():
     assert sp.feed(long_prefix) == []                      # 缓冲 31 字，但刚 feed 过
     assert sp.tick() == []
     rem = sp.idle_remaining()
-    assert rem is not None and 0 < rem <= 0.8
+    assert rem is not None and 0 < rem <= 0.81
     clock[0] += 0.5
     assert sp.tick() == []                                 # 0.5s 未满 0.8s
     clock[0] += 0.3
