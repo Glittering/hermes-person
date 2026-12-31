@@ -32,6 +32,13 @@
 - 证据：T0.7 首次跑 FAIL——faster-whisper base 转写 short_10「你好呀,今天開心嗎?」、long_50「其實…」为繁体（相似度 0.75 / 0.724）；`stt.local.initial_prompt` 提示简体实测无效（输出不变）。用 opencc t2s 归一后相似度 1.0 / 1.0 / 0.966。
 - 决定：vendor `opencc-python-reimplemented 0.1.7`（Apache-2.0）到 `app/vendor/opencc`（1.2MB 纯 python）；P2.1 `stt.py` 在 `transcribe_audio` 返回后 `OpenCC('t2s').convert(transcript)`；不改 Hermes 全局配置。
 
+## F1（P1.1，2026-12-31）：pytest 用 `uv run --with pytest` 叠在 Hermes venv python 上跑
+
+- 证据：8 个 Hermes venv python 全都没有 pytest；`uv run --python "$HERMES_PY" --with pytest` 以 overlay 方式工作（实测 pytest 9.2.0 + fastapi 0.133.1 + httpx 0.28.1 + speech.transcription 同时可 import），不改 Hermes venv。
+- 决定：测试统一用
+  `HERMES_PY=<hermes venv python> uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q`
+  （需要 `-m "not live"` 时加在 `-m pytest` 前）；D2 的「不建独立 venv」不变。
+
 ## 实现约束（来自 P0.1 实测，非决策但必须遵守）
 
 - Runs 事件流首帧没有 `run.started` → 「思考」状态在本地发起 chat 时立即触发。
