@@ -1,0 +1,289 @@
+# Hermes Person
+
+### 让 Hermes 从聊天框里走出来——会说话、有表情、会看你眼色的 2D 陪伴端
+
+![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
+![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
+![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
+![测试](https://img.shields.io/badge/tests-137%20passed-brightgreen?style=flat-square)
+
+> 你跟她说话，她不会只回你一行冷冰冰的字：
+> 先托腮想一想，再开口逐句说给你听，嘴型跟着声音开合；开心会蹦一下，被夸会害羞，要动你的文件时会歪着头等你点「允许」。
+
+**Hermes Person 不重造 Agent，只给 Hermes 一张「看得见的脸」。** 对话、工具、技能、记忆、会话、审批全部走 Hermes Gateway 的原生能力；它只负责把 Hermes 的事件流翻译成 2D 表情、动作和声音，并提供三种随手可用的形态：
+
+| 形态 | 怎么打开 | 适合什么时候 |
+| --- | --- | --- |
+| **独立网页** | `http://127.0.0.1:8790` | 第一次体验、全屏聊天 |
+| **Electron 置顶小窗** | `cd desktop && npm start` | 陪在屏幕角落，随时说两句 |
+| **Hermes Dashboard 插件** | 侧栏「陪伴端」 | 本来就用 Dashboard 管 Hermes |
+
+![Hermes Person 界面](docs/assets/hero.png)
+
+**给谁用**：想让 Hermes 从终端里「活过来」的人；喜欢 2D 立绘陪伴感、又不想牺牲 Agent 真实能力的人；想给工具调用过程配一个看得见的交互界面的人。
+
+---
+
+## 🚀 30 秒开始
+
+**前提**：本机已安装并运行 [Hermes Agent](https://github.com/NousResearch/hermes-agent)，Gateway / API Server 在线（默认 `127.0.0.1:8642`，`~/.hermes/.env` 里有 `API_SERVER_KEY`）。
+
+**方式 A：把这句话丢给你的 Hermes Agent**
+
+> 帮我把 https://github.com/Glittering/hermes-person 跑起来：先读 README，在仓库根目录运行 `bash app/run.sh`，确认 `http://127.0.0.1:8790/api/health` 返回 `ok: true`，然后打开 `http://127.0.0.1:8790` 告诉我。
+
+**方式 B：自己敲三行**
+
+```bash
+git clone https://github.com/Glittering/hermes-person.git
+cd hermes-person
+bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
+```
+
+打开 <http://127.0.0.1:8790>。第一次按住说话时，浏览器会询问一次麦克风权限。
+
+> 找不到 Hermes 的 Python？用 `HERMES_PY=/path/to/python bash app/run.sh` 指定一个装有 `fastapi`、`uvicorn`、`yaml`、`edge_tts` 和 Hermes `speech.transcription.transcriber` 的环境。
+
+---
+
+## ✨ 先玩这 3 个，就懂它和普通聊天框的区别
+
+### 1）让她一边说、一边演
+
+- **对她说**：「害羞地夸我一句。」
+- **你会看到**：托腮思考 → 歪头 + 害羞表情 → 气泡逐字出现并朗读，嘴型跟着声音开合 → 播完点头、回微笑。气泡和朗读里不会漏出 `[emote:shy][act:tilt]` 这类控制标签。
+- **这说明**：模型能通过舞台标签主动指挥角色表演，标签在流式输出中被剥离；不是随机切换图片。
+
+### 2）看她把 Hermes 的工具执行「演」出来
+
+- **对她说**：「用终端命令查一下现在几点。」
+- **你会看到**：工具行显示 `terminal · date ...`，角色凑近（`lean`）；结果回来后继续播报并点头。
+- **这说明**：Hermes 的工具事件被实时翻译成细分动作——`terminal → 凑近`、`read_file / web_search → 探头`、`image_gen → 星芒`……
+
+### 3）审批不再藏在黑盒里
+
+- **对她说**：「在桌面建一个 `AGENTS.md`，写入一行 hello。」（受保护文件，会触发 Hermes 审批）
+- **你会看到**：角色歪头，聊天窗弹出审批条，**允许本次 / 拒绝** 两个按钮。允许后继续执行；拒绝后她会告诉你被拦截；等待时点「停止」会关闭审批并回到待机。
+- **这说明**：没有绕过 Hermes 的权限体系，只是把原生 `approval.request` 变成了看得见、点得到的交互。
+
+> 小提示：同一个 Hermes 会话里拒绝过某次写入后，再催她重试，模型可能直接放弃；想重新测试审批，刷新页面/新开一轮对话或换个会话即可。
+
+---
+
+## 🎭 她会什么
+
+| 能力 | 细节 |
+| --- | --- |
+| **2D 分层立绘** | 13 张 webp 素材：身体 + 12 个头部表情帧（含 `talk` 说话帧与 `blink` 眨眼）；12 个动作、9 种特效、头部倾角 `-16° ~ 6°`；纯前端 `rig.js`/`rig.css`，无第三方动画库 |
+| **事件驱动表演** | 思考时托腮、工具调用时凑近/探头、说完点头；失败时无语 + 汗滴；全部映射自 Hermes 事件流，状态机统一管理 |
+| **模型标签协议** | 模型可输出 `[emote:happy][act:bounce][fx:sparkle]` 主动表演；白名单校验 + 流式剥离，不污染气泡和 TTS |
+| **流式文字对话** | 走 Hermes Gateway Runs API（`/v1/runs` + SSE）；支持停止、连续发消息、会话续聊；聊天记录存 `localStorage`，刷新后还在 |
+| **按住说话** | 浏览器录音（`webm/opus` 分片上传）→ Hermes 本地 `faster-whisper` 转写 + OpenCC 繁转简 → 自动作为消息发给 Hermes；松手到收到转写实测 **376.6ms** |
+| **流式语音播报** | 回复按句切分、空闲软切提前合成；`edge_tts` 合成（默认 `zh-CN-XiaoxuanNeural`，本地缓存）→ 音频队列顺序播放 → 音量驱动嘴型；首声延迟实测 **1.76s**；播报中点停止/发新消息即时静音 |
+| **工具细分表演** | `terminal → lean`、`read_file / search_files / web_search → peek`、`write_file / patch → nod`、`browser → thinking`、`image_gen → sparkle`；未命中的工具默认 `lean` |
+| **审批展示** | `approval.request` 弹审批条 + 歪头；`approval.respond` 支持 Hermes session-authority 严格响应体与 legacy 两种格式；允许 / 拒绝 / 停止后状态正确回落 |
+| **断线兜底** | WebSocket 自动重连；刷新后自动续聊；Electron 打开时若 8790 未启动，会显示透明离线页并每 1.5s 探测 `/api/health`，服务起来自动进入 |
+| **不污染全局** | 插件只注册一个 Dashboard 标签页，不改 Hermes 人格、不挂工具/钩子、不注册开机自启 |
+
+---
+
+## 🖥 三种形态，怎么顺手怎么来
+
+### 1）独立网页
+
+```bash
+bash app/run.sh
+# 打开 http://127.0.0.1:8790
+```
+
+最完整、最适合第一次体验：左边立绘，右边聊天窗，底部输入框 + 按住说话按钮 + 停止按钮。
+
+![独立网页](docs/assets/web.png)
+
+### 2）Electron 置顶小窗
+
+```bash
+bash app/run.sh                 # 先起 8790 后端
+cd desktop
+npm install
+npm start
+```
+
+- 420 × 700 无边框、透明圆角、始终置顶（floating 层级）、可拖拽（顶部栏和立绘区域）
+- 可最小化；点右上角 × 即退出应用；不注册开机自启
+- `HERMES_PERSON_URL=http://127.0.0.1:9000/ npm start` 可切后端地址（会自动追加 `?mini=1`）
+- 国内下载 Electron 慢：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npm install`
+
+<p align="left">
+  <img src="docs/assets/mini-window.png" alt="Electron 置顶小窗" width="320" />
+</p>
+
+### 3）Hermes Dashboard 插件
+
+```bash
+bash scripts/install_dashboard_plugin.sh   # 复制到 ~/.hermes/plugins/hermes-person 并启用
+hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
+```
+
+打开 Dashboard 终端里给出的一次性登录链接，左侧栏 **Plugins → 陪伴端**，或直接访问 `http://127.0.0.1:9119/hermes-person`。插件用原生 Dashboard manifest 注册标签页，iframe 直连本机 8790；工具栏支持「刷新」与「新窗口打开」。
+
+![Hermes Dashboard 插件](docs/assets/dashboard.png)
+
+> Hermes v1.1.2 顶部会提示 Dashboard 已弃用、推荐 Gateway Webapp；当前 Dashboard 与插件仍正常工作，Webapp 版适配尚未做（见「已知边界」）。
+>
+> 卸载：`hermes plugins disable hermes-person`，再删除 `~/.hermes/plugins/hermes-person`。
+
+---
+
+## 🆚 和普通聊天套壳有什么不同
+
+| | 普通聊天页面 | Hermes Person |
+| --- | --- | --- |
+| **对话内核** | 自己接 API，工具/记忆/技能另配 | 直接走 Hermes Gateway Runs API，和 CLI 同一个 Agent 内核：工具、技能、记忆、cron、会话原样可用 |
+| **语音** | 打字，或外挂一个 TTS | 按住说话 + 按句流式 TTS + 音量口型 + 即时打断 |
+| **工具调用** | 一行状态，或者看不到 | 工具事件 → 细分表情动作 + 工具行 + 完成/报错反馈 |
+| **审批** | 后台黑盒 / 命令行 | 歪头等待 + 审批条（允许本次 / 拒绝 / 停止关闭） |
+| **角色表演** | 固定头像或没有 | 2D 分层立绘 + 表情/动作/特效 + 模型标签协议 |
+| **桌面存在感** | 浏览器标签页 | 透明置顶小窗 + Dashboard 原生标签页 |
+
+---
+
+## 📊 实测与工程质量
+
+所有数字均来自本机实测（MacBook Air M4 24G / macOS / Hermes v1.1.2），原始记录在 [`docs/perf.md`](docs/perf.md)：
+
+| 指标 | 实测 |
+| --- | --- |
+| 首句文本出现 → 首声播放 | **1.76s**（验收门槛 ≤ 2.5s） |
+| 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
+| 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
+| 模型舞台标签命中率 | **1/1（100%）**，原始输出无 `[...]` 残留 |
+| 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
+| 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
+| 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
+| 自动化测试 | 全量 **137 passed**（非 live 129 + live 8）；Node 单测 P3.2 **8/8**、P3.3 **7/7** |
+
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D10）。
+
+---
+
+## 🛠 运行与配置
+
+### 前置条件
+
+- 本机已安装 Hermes Agent，并运行 Gateway / API Server：
+  - 默认地址 `http://127.0.0.1:8642`
+  - `~/.hermes/.env` 中配置 `API_SERVER_KEY`
+- Python 环境：`bash app/run.sh` 会自动搜索 `~/.hermes/installs/*/environments/*/venv/bin/python`；需要 `fastapi`、`uvicorn`；语音链路还需要 `yaml`、`edge_tts`、`speech.transcription.transcriber`
+- 语音：TTS 默认使用 `edge_tts` 的 `zh-CN-XiaoxuanNeural`（需要联网）；STT 使用 Hermes 本地 `faster-whisper`，启动时后台预热
+- Electron 小窗需要 Node.js / npm（实测 Node v22.23.2、Electron 45.8.3）
+- 浏览器：支持 WebSocket、MediaRecorder、AudioContext（Chrome / Chromium 系实测通过）
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HERMES_PY` | 自动发现 | 指定运行后端的 Python 环境 |
+| `HERMES_HOME` | `~/.hermes` | Hermes 配置目录 |
+| `HERMES_PERSON_HOST` | `127.0.0.1` | 陪伴端监听地址 |
+| `HERMES_PERSON_PORT` | `8790` | 陪伴端端口 |
+| `HERMES_PERSON_STT_WARMUP` | `1` | 设为 `0` 关闭启动时 STT 预热 |
+| `HERMES_TTS_VOICE` | `zh-CN-XiaoxuanNeural` | TTS 音色 |
+| `HERMES_PERSON_URL` | `http://127.0.0.1:8790/` | Electron 壳加载地址（自动追加 `mini=1`） |
+| `HERMES_API_HOST` / `HERMES_API_PORT` / `HERMES_API_KEY` | `127.0.0.1` / `8642` / 读 `API_SERVER_KEY` | 覆盖 Hermes Gateway 连接（也兼容 `API_SERVER_HOST` / `API_SERVER_PORT` / `API_SERVER_KEY`） |
+
+### 健康检查
+
+```bash
+curl -s http://127.0.0.1:8790/api/health
+# {"ok":true,"hermes_api":{"url":"http://127.0.0.1:8642","reachable":true,"model":"hermes-agent"},"session_id":"hermes-person-web",...}
+```
+
+### 项目结构
+
+```text
+hermes-person/
+├── app/                      # FastAPI 后端 + 静态前端 + 测试
+│   ├── server.py             # 静态页、WS /ws、/api/health、/api/tts/<sha1>.mp3
+│   ├── director.py           # 事件/文本 → 表演指令 + 标签剥离 + 状态机
+│   ├── hermes_runs.py        # Runs API 客户端（创建、SSE 解析、stop）
+│   ├── catalog.py            # 表情/动作/特效/工具映射白名单（唯一来源）
+│   ├── tts.py / stt.py       # edge_tts 按句合成缓存 / 本地 faster-whisper
+│   └── static/               # rig.js/rig.css、app.js、assets/rig-*.webp
+├── desktop/                  # Electron 45.8.3 置顶小窗（main.js / preload.js / offline.html）
+├── plugin/                   # Hermes Dashboard 原生插件（零构建 IIFE + manifest）
+├── scripts/                  # 插件幂等安装脚本 + P0 探针/基准
+└── docs/                     # 开发计划、性能实测、决策记录、截图
+```
+
+### 架构
+
+```text
+浏览器 / Electron 小窗 / Dashboard iframe
+        │  WebSocket /ws（JSON 协议）
+        ▼
+app/server.py  FastAPI :8790
+  ├─ director.py       事件 → 表演指令、标签剥离、状态机
+  ├─ hermes_runs.py    Runs API 客户端
+  ├─ tts.py            edge_tts 按句合成 + 本地缓存
+  └─ stt.py            faster-whisper → OpenCC t2s
+        │  HTTP + SSE（Bearer API_SERVER_KEY）
+        ▼
+Hermes Gateway · API Server :8642
+        ▼
+Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
+```
+
+---
+
+## 🧪 测试
+
+**非 live（不需要启动 Hermes / 不联网）**
+
+```bash
+HERMES_PY="/path/to/hermes/venv/bin/python"
+HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
+# 129 passed, 8 deselected
+```
+
+**全量（需要真实 Hermes Gateway 和网络 TTS）**
+
+```bash
+HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
+# 137 passed
+```
+
+**Node 单测**
+
+```bash
+node --test app/tests/test_p32_desktop.js   # Electron 小窗契约 8/8
+node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
+```
+
+---
+
+## 🧭 已知边界
+
+- **不是全双工实时语音通话**：当前实现是「按住说话 → 转写 → Hermes 回复 → 按句流式 TTS 播报 + 嘴型 + 打断」，不包含厂商级全双工实时语音引擎（不在 P1–P3 范围内）。
+- **依赖本机 Hermes**：这是一个本地前端，不是云端托管服务；需要本机 Gateway 与 8790 后端在线。Electron 只是轻壳，服务没起时会先显示离线页并自动探测恢复。
+- **Dashboard 形态**：Hermes v1.1.2 推荐迁移到 Gateway Webapp，Dashboard 顶部有弃用横幅；当前 Dashboard 插件仍正常可用，Webapp 版适配尚未做。
+- **Electron 分发**：当前是开发态 `npm start`，未做安装包打包、签名与公证；不注册系统开机自启。
+- **语音依赖**：TTS 走 `edge_tts` 需要联网；离线时文字聊天与表情动作仍可用，语音合成会失败。STT 依赖 Hermes 本地的 `faster-whisper` 模型。
+- **立绘素材**：仓库自带一套白裙少女 2D 分层素材（`app/static/assets/`）；替换角色需要按现有 `rig-body.webp` + `rig-head-<表情>.webp` 命名与对位关系替换，并同步调整 `rig.js` / `rig.css`。
+
+## 🗺 后续可以做什么
+
+- Hermes Gateway Webapp 版插件适配（替代已弃用的 Dashboard 形态）
+- 全双工实时语音流（接入实时语音引擎，支持边说边打断）
+- Electron 安装包打包、签名与公证
+- 角色/素材扩展：多套立绘、动作编排器
+
+---
+
+## 📚 文档与致谢
+
+- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D10](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
+- [Electron 小窗说明](desktop/README.md) · [Dashboard 插件说明](plugin/README.md)
+- 后端内核：[Hermes Agent](https://github.com/NousResearch/hermes-agent)；TTS：[edge-tts](https://github.com/rany2/edge-tts)；繁转简：内置 vendored [opencc-python-reimplemented](https://github.com/poikilos/opencc-python-reimplemented)（Apache-2.0）
+
+> **她不只是把回答打出来——她在听你说，也在回应你。**
