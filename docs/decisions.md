@@ -18,9 +18,12 @@
 - 证据：T0.5 PASS —— 带 `instructions` 的回复出现口令 ZEBRA、工具轮仍产生 `tool.started/completed` 且同样带口令；不带的不含。
 - 决定：P1.6 每次 `create_run` 传 `instructions = STAGE_INSTRUCTIONS`；不改 `~/.hermes` 全局人格。
 
-## D4（待 P2.1 实测）：浏览器录音格式
+## D4（P2.1 定稿，2026-12-31）：浏览器录音格式 `MediaRecorder` webm/opus
 
-- 计划：`MediaRecorder` webm/opus 优先；Hermes 预处理不认则改 AudioWorklet 采 16k PCM 写 WAV。
+- 原计划：`MediaRecorder` webm/opus 优先；Hermes 预处理不认则改 AudioWorklet 采 16k PCM 写 WAV。
+- 证据：无头 Chromium（headless-shell 1259，macOS）真实录音 → 64KB 切片 → `voice.start{audio/webm;codecs=opus}` → `app.stt.transcribe_bytes` → Hermes faster-whisper base，转写「今天天气怎么样」相似度 1.0；WebM(opus, 48k mono) 共 9 块 / 43,072 base64 字符（≈32KB）/ 2.35s 录音，松手→transcript **376.6ms**（服务进程热转写）。见 `docs/perf.md` P2.1 节。
+- 决定：前端录音走 `pickRecorderMime()` 首选 `audio/webm;codecs=opus`（`audio/webm` → `audio/mp4` 兜底），不做 AudioWorklet PCM 回退。
+- 注记：本机 Chrome 假文件麦克风（`--use-file-for-fake-audio-capture`）在 headless-shell 与 Chrome for Testing 下都输出静音（volumedetect max -91dB）；验收用 `Page.addScriptToEvaluateOnNewDocument` 注入 WebAudio `BufferSource→MediaStreamDestination` 合成含语音的流替换 `getUserMedia` 返回值，其余链路走真实代码。
 
 ## D5（P0.2 定稿，2026-12-31）：TTS 用 edge_tts 库直连流式，不走命令子进程
 

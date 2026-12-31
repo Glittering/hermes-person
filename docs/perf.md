@@ -82,3 +82,24 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 | ⑤ | 连按两次发送（第一轮思考中 0.9s 后发第二轮） | 第二轮发送时第一轮 `stopEnabled=true`（在跑）；最终新增角色气泡 1 条、`assistant.done` 1 次、tts.segment 全属同一 `run_id`、无「春天」串音；2 play / 2 ended；回 idle ✅ |
 
 **结论：Gate P1 PASS。** P1 阶段（独立小网页 + 文字对话 + 事件驱动表演 + 按句 TTS + 舞台标签协议）全部验收通过，可以进入 P2 语音通道。
+
+## P2.1 按住说话 → 本地 STT（2026-12-31）
+
+**自动化测试**：非 live `76 passed`（0.99s）；live `test_live_transcribe_bytes_25char_sample` 1 passed，25 字样本「今天天气不错，我想出去走走，顺便买杯咖啡，你觉得怎么样？」→ 转写相似度 **1.000**，耗时 **2036ms**（进程内首次冷加载 faster-whisper base 模型）。
+
+**浏览器验收（`/tmp/p2_1_accept.py`，截图 `/tmp/p2_1_shots/`）**
+- 环境：headless Chromium（headless-shell 1259）+ 真实 Hermes 网关（:8642）+ `bash app/run.sh`（:8790）。
+- 输入：TTS 合成的语音样本「今天天气怎么样？」（48k mono s16, 2.16s）。因 Chrome 假文件麦克风在本机 headless 下输出静音（max -91dB 实测），用 WebAudio `BufferSource → MediaStreamDestination` 合成同一段语音的 MediaStream 替换 `getUserMedia` 返回（仅替代麦克风硬件）；`MediaRecorder(audio/webm;codecs=opus)` 编码、64KB 分片、WS 上传、`app.stt`、Hermes 转写、自动发消息、TTS 回复全部走真实代码。
+
+| 指标 | 实测 | 门槛 |
+|---|---|---|
+| 按下 🎤 → 按钮录音态可见（`.rec` + 红框 + 「听你说…（松开发送）」+ 状态条 speechless/头部 -10°） | 54.0ms | 即时可见 |
+| 按住时长 / 上传 | 2.35s → 9 个 voice.chunk（43,072 base64 字符 ≈ 32KB）+ voice.start/end (`audio/webm;codecs=opus`) | — |
+| **松手 → 收到 `transcript`** | **376.6ms** | ≤ 2000ms ✅ |
+| 转写文本 | 「今天天气怎么样」 sim **1.0** | 相似度 ≥ 0.8 ✅ |
+| 用户气泡 = 转写文本 | ✅（随后自动起 run，连接提示「思考中…」） | ✅ |
+| 自动跑完一轮回复 | 1 条角色气泡「主人，我这边没法直接看到你所在的天气，先告诉我你在哪个城市吧？」；1 个 `tts.segment`；1 play / 1 ended | ✅ |
+| 收尾 | 头部 smile、状态条「微笑 smile · 动作：点头」、回 idle | ✅ |
+| 页面 JS 报错 | 0 | 0 ✅ |
+
+**结论：P2.1 PASS**（红测 `312875e` → 实现 `a15891b`）。D4 落定：webm/opus 直传可行，无需 PCM 回退。
