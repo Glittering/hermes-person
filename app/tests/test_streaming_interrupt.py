@@ -181,6 +181,50 @@ def test_ws_soft_clause_emits_first_segment_before_sentence_terminator(monkeypat
     assert synth_calls == [prefix, rest]
 
 
+def test_ws_followup_sentence_waits_for_terminator_and_keeps_comma(monkeypatch):
+    """P4.1.2：首段逗号子句仍立即派发；后续句子即使带逗号也等句号整句派发，不再按逗号切碎。"""
+    prefix = "主人你今天状态好好，"      # 首段：10 字逗号子句，立即切
+    mid = "说话声音软软的，"             # 第二句中间逗号，不能拆
+    end = "听着很舒服。"
+    script = {
+        "run_h": [
+            {"event": "message.delta", "run_id": "run_h", "delta": prefix, "_seq": 1},
+            0.10,
+            {"event": "message.delta", "run_id": "run_h", "delta": mid, "_seq": 2},
+            0.25,
+            {"event": "message.delta", "run_id": "run_h", "delta": end, "_seq": 3},
+            {"event": "run.completed", "run_id": "run_h", "output": prefix + mid + end, "_seq": 4},
+        ]
+    }
+    synth_calls = []
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_h"], synth_calls=synth_calls)
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "夸我两句"})
+        timed = []
+        t0 = time.monotonic()
+        for _ in range(80):
+            m = ws.receive_json()
+            timed.append((time.monotonic() - t0, m))
+            if (any(x["type"] == "assistant.done" for _, x in timed)
+                    and sum(1 for _, x in timed if x["type"] == "tts.segment") >= 2):
+                break
+        ws.send_json({"type": "playback.done", "run_id": "run_h"})
+        recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
+
+    deltas = [(t, m["delta"]) for t, m in timed if m["type"] == "assistant.delta"]
+    segs = [(t, m) for t, m in timed if m["type"] == "tts.segment"]
+    assert [d for _, d in deltas] == [prefix, mid, end]
+    assert [m["text"] for _, m in segs] == [prefix, mid + end]
+    assert [m["seq"] for _, m in segs] == [0, 1]
+    t_delta_mid, t_delta_end = deltas[1][0], deltas[2][0]
+    t_seg0, t_seg1 = segs[0][0], segs[1][0]
+    assert t_seg0 < t_delta_mid - 0.05, "首段仍需在第二句 delta 前立即下发"
+    assert t_seg1 >= t_delta_end - 0.06, f"第二句被提前拆了：seg1={t_seg1:.3f} delta_end={t_delta_end:.3f}"
+    assert t_seg1 - t_delta_mid > 0.15, "第二句不应在 mid 逗号处提前下发"
+    assert synth_calls == [prefix, mid + end]
+
+
 def test_ws_stop_mid_playback_four_sentences_no_later_segments(monkeypatch):
     """mock 慢流 4 句：收到第 2 句（播放中）后点 stop → 第 3/4 句不出现、不合成第 4 句。"""
     script = {

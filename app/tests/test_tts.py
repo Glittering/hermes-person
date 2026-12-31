@@ -195,13 +195,48 @@ def test_splitter_idle_long_prefix_respects_max_len():
 # ---------------------------------------------------------------- P4.1 即时子句软切
 
 def test_splitter_immediate_soft_cut_emits_clause_without_idle():
-    """P4.1：≥ soft_min_len 的逗号子句一到就切，不等空闲计时也不等句号。"""
+    """P4.1：≥ soft_min_len 的逗号子句一到就切，不等空闲计时也不等句号。
+    P4.1.2：首段之后改为整句合成，短逗号子句不再拆（避免每段独立收语调）。"""
     clock = [0.0]
     sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6)
     assert sp.feed("主人你今天状态好好，说话声音") == ["主人你今天状态好好，"]
     assert sp.idle_remaining() is None                     # 已切走，不依赖 idle
-    assert sp.feed("软软的，很适合") == ["说话声音软软的，"]
-    assert sp.flush() == ["很适合"]
+    assert sp.feed("软软的，很适合") == []                  # 首段之后：第二句未结束先攒着
+    assert sp.flush() == ["说话声音软软的，很适合"]
+
+
+# ---------------------------------------------------------------- P4.1.2 混合分句（首段快切 + 后续整句）
+
+def test_splitter_followup_keeps_sentence_whole_until_terminator():
+    sp = IncrementalSplitter(clock=lambda: 0.0, soft_min_len=6)
+    assert sp.feed("主人早上好，今天") == ["主人早上好，"]   # 首段 6 字逗号子句立即切
+    assert sp.feed("天气真不错，我们出门") == []            # 第二句未到句号：不在逗号拆
+    assert sp.feed("走走吧。") == ["今天天气真不错，我们出门走走吧。"]
+    assert sp.flush() == []
+
+
+def test_splitter_followup_after_sentence_terminator_does_not_split_short_comma_sentence():
+    sp = IncrementalSplitter(clock=lambda: 0.0, soft_min_len=6)
+    assert sp.feed("你好。") == ["你好。"]                   # 首段是整句也算首段已出
+    assert sp.feed("今天天气不错，") == []
+    assert sp.feed("适合散步。") == ["今天天气不错，适合散步。"]
+
+
+def test_splitter_followup_splits_long_streamed_sentence_at_soft_break():
+    sp = IncrementalSplitter(clock=lambda: 0.0, soft_min_len=6, followup_soft_min_len=16)
+    assert sp.feed("开头先说快一点，") == ["开头先说快一点，"]  # 8 字首段
+    assert sp.feed("这是一段比较长的后续句子，里面") == []     # 15 字 < 16，先攒着
+    assert sp.feed("还有") == ["这是一段比较长的后续句子，"]   # 到 16+ 字才在最近逗号切
+    assert sp.feed("别的内容，最后收尾。") == ["里面还有别的内容，最后收尾。"]
+    assert sp.flush() == []
+
+
+def test_splitter_followup_long_run_without_soft_break_waits_for_terminator():
+    sp = IncrementalSplitter(clock=lambda: 0.0, soft_min_len=6)
+    assert sp.feed("先给一句短的，") == ["先给一句短的，"]
+    s = "后面这一长串完全没有逗号也没有任何可以软切的位置一直写下去超过十六个字"
+    assert sp.feed(s) == []
+    assert sp.flush() == [s]
 
 
 def test_splitter_soft_cut_skips_short_prefix():

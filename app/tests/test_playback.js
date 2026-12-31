@@ -251,3 +251,36 @@ test('PlaybackEngine：play() 抛错时跳过该段继续播下一段', async ()
   assert.equal(origPlay.length, 1);
   assert.equal(origPlay[0].clip.buffer._id, 'Y');
 });
+
+
+test('pauseAfterMs：支持 pauses 覆盖配置，缺省字段沿用默认值', () => {
+  assert.equal(pb.pauseAfterMs('你好，', { commaMs: 180 }), 180);
+  assert.equal(pb.pauseAfterMs('好了。', { commaMs: 180, periodMs: 380 }), 380);
+  assert.equal(pb.pauseAfterMs('嗯', { commaMs: 180, periodMs: 380, defaultMs: 120 }), 120);
+  assert.equal(pb.pauseAfterMs('好了。', { commaMs: 180 }), 460);
+  assert.equal(pb.pauseAfterMs('你好，', {}), 220);
+});
+
+test('PlaybackEngine：pauses 覆盖配置驱动停顿计时器；trim 覆盖配置参与裁剪', async () => {
+  const { engine, loads, plays, timers } = setup({
+    pauses: { commaMs: 180, periodMs: 380, defaultMs: 120 },
+    trim: { threshold: 0.01, padStart: 0.01, padEnd: 0.02 },
+  });
+  engine.enqueue({ seq: 0, text: '你好，', url: '/a' });
+  engine.enqueue({ seq: 1, text: '好了。', url: '/b' });
+  loads[0].d.resolve(speechBuffer({ id: 'A' }));
+  loads[1].d.resolve(speechBuffer({ id: 'B' }));
+  await flush();
+  assert.equal(plays.length, 1);
+  assert.ok(Math.abs(plays[0].clip.start - 0.19) < 1e-9, 'padStart 0.01 -> 0.19, got ' + plays[0].clip.start);
+  assert.ok(Math.abs(plays[0].clip.end - 1.02) < 1e-9, 'padEnd 0.02 -> 1.02, got ' + plays[0].clip.end);
+  plays[0].onEnded();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 180, '逗号覆盖为 180ms');
+  timers[0].fn();
+  await flush();
+  assert.equal(plays.length, 2);
+  plays[1].onEnded();
+  assert.equal(timers.length, 2);
+  assert.equal(timers[1].ms, 380, '句号覆盖为 380ms');
+});

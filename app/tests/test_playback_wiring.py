@@ -26,3 +26,15 @@ def test_app_js_uses_webaudio_clip_engine_and_interrupt_clear():
     # 播放完成收口必须等 assistant.done（避免两段之间提前 playback.done 让服务端误以为本轮结束）
     assert "assistantDone" in js
     assert "pendingLocalDrain" in js
+
+
+def test_app_js_has_interrupt_fade_and_configurable_playback():
+    """P4.1.2：打断用 GainNode 做 25ms 淡出而不是硬切；停顿/裁剪/淡出可通过 window.hpPlaybackConfig 覆盖。"""
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "createGain" in js, "需要 GainNode 淡出防爆音"
+    assert "linearRampToValueAtTime" in js, "打断需要短淡出包络"
+    assert "FADE_OUT_MS" in js and "fadeOutMs" in js
+    assert "hpPlaybackConfig" in js
+    assert "pauses:" in js and "trim:" in js
+    # 停止时不再立即 stop(0)+disconnect，而是排到淡出之后
+    assert "src.stop(now + fadeS" in js or "src.stop(t + fadeS" in js
