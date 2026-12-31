@@ -50,6 +50,8 @@
   let runActive = false;           // 发出 chat/transcript 之后、收到 status idle 之前为 true
   let curState = 'idle';           // 服务端 status.state 镜像（thinking/speaking/idle）
   let pendingApproval = null;      // P3.1：当前待确认的审批 {request_id, choices}
+  let assistantDone = false;       // 本轮 assistant.done 已到（P4.1.1：队列空闲才发 playback.done，避免标点间提前收口）
+  let pendingLocalDrain = false;   // 音频先播完但 assistant.done 未到：等 done 再发 playback.done
 
   /* ---------------- 气泡 ---------------- */
   function removeEmpty() {
@@ -209,12 +211,13 @@
    * 队列空 → setTalking(false) + 发 playback.done{run_id} 让服务端收尾（nod + idle）。
    * P2.2 只播当前 run 的段：curRunId 来自 status；被本地 stop/新消息/按住说话打断的 run 记入
    * bannedRunId，它迟到的 tts.segment 一律丢弃；stopPlayback 同步 pause() 立即静音。 */
-  let audioQueue = [];
+  let audioQueue = [];           // 旧 <audio> 降级队列（无 AudioContext 时使用）
   let currentAudio = null;
+  let playbackEngine = null;    // P4.1.1：WebAudio 解码/裁剪静音/预取/标点停顿调度引擎
   let playRunId = null;         // 当前播放/排队归属的 run
   let curRunId = null;          // 服务端 status 告知的当前 run
   let bannedRunId = null;       // 被用户打断的 run：迟到段一律不播
-  let playCount = 0;            // 本轮已开始播放的段数（含播放失败的）
+  let playCount = 0;            // 本轮已入队的 TTS 段数（含失败跳过，用于是否发 playback.done）
 
   function onTtsSegment(msg) {
     if (!msg || !msg.url) return;
@@ -223,6 +226,12 @@
       return;                     // 过期 / 非当前 run 的段：丢弃，不播
     }
     if (!playRunId) playRunId = rid;
+    playCount += 1;
+    const eng = ensurePlaybackEngine();
+    if (eng) {
+      eng.enqueue(msg);           // 入队即预取解码，按标点停顿顺序播放
+      return;
+    }
     audioQueue.push(msg);
     if (!currentAudio) playNext();
   }
@@ -265,6 +274,85 @@
         if (p && p.catch) p.catch(function () {});
       } catch (e) { /* 忽略 */ }
     }
+    ensurePlaybackEngine();
+  }
+
+  /* P4.1.1 语音流畅播放：
+   * 旧实现给每段都 new Audio()，但 edge_tts 每个短句 mp3 自带 ~0.19s 开头 + ~0.87s 结尾静音，
+   * 按逗号切句后每个标点处会有 ~1.1s 空白；且下一段要等上一段 ended 才开始加载。
+   * 现在：入队即 fetch 整段 → decodeAudioData 解码 → playback.js 裁掉首尾静音 → 当前段播完按
+   * 标点停顿（逗号/顿号/冒号 220ms，句号/问号/叹号等 460ms）再播下一段；AudioBufferSourceNode
+   * 仍接 analyser 驱动口型。stopPlayback 调 engine.clear() 立即停源 + abort 未完成加载并丢弃未播段。 */
+  function ensurePlaybackEngine() {
+    if (playbackEngine) return playbackEngine;
+    if (!audioCtx || !analyser || !window.hpPlayback) return null;
+    playbackEngine = window.hpPlayback.createPlaybackEngine({
+      load: loadAudioClip,
+      play: playAudioClip,
+      prefetchLimit: 3,
+      onPlayStart: function () {
+        if (window.rig) rig.setTalking(true);
+        startMouth();
+      },
+      onPlayEnd: function () {
+        stopMouth();
+      },
+      onSkip: function (seg, err) {
+        if (window.console && console.warn) console.warn('TTS 片段跳过', seg && seg.seq, err);
+      },
+      onIdle: function () { onPlaybackIdle(); }
+    });
+    return playbackEngine;
+  }
+
+  function loadAudioClip(url, signal) {
+    return fetch(url, { signal: signal, cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('TTS HTTP ' + res.status);
+        return res.arrayBuffer();
+      })
+      .then(function (ab) { return decodeAudioBuffer(ab); });
+  }
+
+  function decodeAudioBuffer(ab) {
+    return new Promise(function (resolve, reject) {
+      let settled = false;
+      function ok(buf) { if (!settled) { settled = true; resolve(buf); } }
+      function bad(err) { if (!settled) { settled = true; reject(err || new Error('decode failed')); } }
+      try {
+        const p = audioCtx.decodeAudioData(ab, ok, bad);
+        if (p && typeof p.then === 'function') p.then(ok, bad);
+      } catch (e) { bad(e); }
+    });
+  }
+
+  function playAudioClip(clip, onEnded) {
+    if (audioCtx && audioCtx.state === 'suspended') {
+      try {
+        const p = audioCtx.resume();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) { /* 忽略 */ }
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = clip.buffer;
+    src.connect(analyser);
+    let stopped = false;
+    src.onended = function () {
+      if (stopped) return;
+      try { src.disconnect(); } catch (e) { /* 忽略 */ }
+      onEnded();
+    };
+    const dur = Math.max(0.001, clip.end - clip.start);
+    src.start(audioCtx.currentTime + 0.01, clip.start, dur);
+    return {
+      stop: function () {
+        if (stopped) return;
+        stopped = true;
+        try { src.onended = null; } catch (e) { /* 忽略 */ }
+        try { src.stop(0); } catch (e) { /* 忽略 */ }
+        try { src.disconnect(); } catch (e) { /* 忽略 */ }
+      }
+    };
   }
 
   function mouthLoop() {
@@ -303,7 +391,6 @@
     if (!audioQueue.length) { onQueueDrained(); return; }
     const seg = audioQueue.shift();
     if (!playRunId) playRunId = seg.run_id || null;
-    playCount += 1;
     const audio = new Audio(seg.url);
     currentAudio = audio;
     let routed = false;
@@ -327,15 +414,32 @@
   }
 
   function onQueueDrained() {
+    onPlaybackIdle();
+  }
+
+  function isPlaybackIdle() {
+    if (playbackEngine) return playbackEngine.isIdle() && !currentAudio && !audioQueue.length;
+    return !currentAudio && !audioQueue.length;
+  }
+
+  function flushPlaybackDone() {
+    pendingLocalDrain = false;
+    if (playCount <= 0) return;
+    const rid = playRunId;
+    playCount = 0;
+    playRunId = null;
+    // 断线期间播完：记下来，重连 resume 完成后补发（否则服务端一直等 playback.done）
+    if (!sendJson({ type: 'playback.done', run_id: rid })) pendingPlaybackDone = rid;
+  }
+
+  function onPlaybackIdle() {
     stopMouth();
     if (window.rig) rig.setTalking(false);
-    if (playCount > 0) {
-      const rid = playRunId;
-      playCount = 0;
-      playRunId = null;
-      // 断线期间播完：记下来，重连 resume 完成后补发（否则服务端一直等 playback.done）
-      if (!sendJson({ type: 'playback.done', run_id: rid })) pendingPlaybackDone = rid;
+    if (playCount > 0 && !assistantDone) {
+      pendingLocalDrain = true;   // 下一段随时会来：不能提前让服务端收尾成 idle
+      return;
     }
+    flushPlaybackDone();
   }
 
   function stopPlayback(ban) {
@@ -344,17 +448,21 @@
       if (abandoned) bannedRunId = abandoned;      // 它迟到的 tts.segment 之后一律不播
     }
     stopMouth();
+    // P4.1.1：打断即放弃未播——停当前源、abort 未完成加载、清定时器、丢弃迟到回调
+    if (playbackEngine) playbackEngine.clear();
     audioQueue = [];
     if (currentAudio) {
       const a = currentAudio;
       currentAudio = null;
       a.onplay = null; a.onended = null; a.onerror = null;
       try { a.pause(); } catch (e) { /* 忽略 */ }
-      // P4.1 流式音频：清 src 并 load 以中止还没下完的 /api/tts/stream 连接
+      // 清 src 并 load 以中止还没下完的 /api/tts/stream 连接
       try { a.removeAttribute('src'); a.load(); } catch (e) { /* 忽略 */ }
     }
     playRunId = null;
     playCount = 0;
+    assistantDone = false;
+    pendingLocalDrain = false;
     pendingPlaybackDone = null;
     if (window.rig) rig.setTalking(false);
   }
@@ -522,10 +630,14 @@
           setBusy(true);
           setConn(msg.state === 'thinking' ? '思考中…' : '回复中…');
         }
-        if (pendingPlaybackDone && !currentAudio && !audioQueue.length) {
+        if (pendingPlaybackDone && isPlaybackIdle()) {
           const ridDone = pendingPlaybackDone;
           pendingPlaybackDone = null;
           sendJson({ type: 'playback.done', run_id: ridDone });
+        }
+        if (msg.state === 'idle') {
+          assistantDone = true;
+          if (pendingLocalDrain && isPlaybackIdle()) flushPlaybackDone();
         }
         break;
       case 'resume.miss':
@@ -552,8 +664,11 @@
           if (pendingApproval) hideApproval();
         } else runActive = true;
         setBusy(msg.state !== 'idle');
-        if (msg.state === 'thinking') setConn('思考中…');
-        else if (msg.state === 'speaking') setConn('回复中…');
+        if (msg.state === 'thinking') {
+          assistantDone = false;
+          pendingLocalDrain = false;
+          setConn('思考中…');
+        } else if (msg.state === 'speaking') setConn('回复中…');
         else if (voice.recording) {
           setConn('听你说…（松开发送）');
           if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
@@ -582,6 +697,8 @@
         }
         scrollBottom();
         finishCharBubble();
+        assistantDone = true;
+        if (pendingLocalDrain && isPlaybackIdle()) flushPlaybackDone();
         break;
       case 'tool':
         showTool(msg);
@@ -618,6 +735,8 @@
           saveHistory('user', msg.text);
           seqTracker.reset();
           curRunId = null;
+          assistantDone = false;
+          pendingLocalDrain = false;
           runActive = true;           // 服务端随后自动 submit_chat（buffer 从 status thinking 重新编号）
         }
         break;

@@ -22,7 +22,7 @@ def test_app_js_uses_webaudio_clip_engine_and_interrupt_clear():
     assert "decodeAudioData" in js
     assert "fetch(url" in js or "fetch(seg.url" in js
     assert "playbackEngine.clear()" in js
-    assert "playbackEngine.enqueue" in js
+    assert "eng.enqueue(msg)" in js or "playbackEngine.enqueue" in js
     # 播放完成收口必须等 assistant.done（避免两段之间提前 playback.done 让服务端误以为本轮结束）
     assert "assistantDone" in js
     assert "pendingLocalDrain" in js
