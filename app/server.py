@@ -5,7 +5,7 @@
 - GET /api/health         Hermes 可达性（带 key 探 /v1/models）
 - GET /api/catalog        表演白名单（app/catalog.py）
 - WS  /ws                 聊天/表演唯一交互通道（docs/开发计划.md §3.2 的 JSON 协议）
-（P1.5 增：GET /api/tts/{sha1}.mp3）
+- GET /api/tts/{sha1}.mp3  TTS 缓存音频（P1.5，未命中 404）
 """
 from __future__ import annotations
 
@@ -13,11 +13,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.catalog import catalog_dict
@@ -30,10 +32,12 @@ from app.hermes_runs import (
     stop_run,
     stream_events,
 )
+from app.tts import SentenceStream, synthesize
 
 log = logging.getLogger("hermes_person.server")
 
 STATIC_DIR = APP_DIR / "static"
+_TTS_NAME_RE = re.compile(r"^[0-9a-f]{40}\.mp3$")
 
 app = FastAPI(title="hermes-person", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -84,7 +88,102 @@ async def catalog() -> dict:
     return catalog_dict()
 
 
+@app.get("/api/tts/{name}")
+async def get_tts(name: str):
+    """返回 app/cache/tts/<sha1>.mp3 缓存音频；非法名/未命中 404。"""
+    if not _TTS_NAME_RE.match(name):
+        raise HTTPException(status_code=404, detail="not found")
+    path = get_settings().tts_cache_dir / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 # ====================================================================== WS 会话
+
+class _RunTTS:
+    """一轮 run 的按句 TTS 流水线：增量断句 → 并发合成（≤2）→ 按 seq 有序发 tts.segment。
+
+    - seq 在句子派发时分配；合成完成可能乱序，必须等下一个待发 seq 就绪才往前发。
+    - 失败的句子记 None 占位（跳过但不堵后面的 seq）。
+    - 生成代号 gen 与 ChatSession._gen 不一致时（stop/新消息）结果一律丢弃，不再发给前端。
+    """
+
+    def __init__(self, session: "ChatSession", run_id: str | None, gen: int):
+        self.session = session
+        self.run_id = run_id
+        self.gen = gen
+        self.stream = SentenceStream()
+        self.next_seq = 0
+        self.next_send = 0
+        self.ready: dict[int, dict | None] = {}
+        self.tasks: set[asyncio.Task] = set()
+        self.sent = 0
+        self._pump_lock = asyncio.Lock()
+
+    def feed(self, delta: str) -> None:
+        self._dispatch(self.stream.feed(delta))
+
+    def flush(self) -> None:
+        self._dispatch(self.stream.flush())
+
+    def _dispatch(self, sentences: list[str]) -> None:
+        for sentence in sentences:
+            seq = self.next_seq
+            self.next_seq += 1
+            if self.gen != self.session._gen:
+                self.ready[seq] = None
+                continue
+            self.session.director.note_tts_segment()
+            task = asyncio.create_task(self._synth(seq, sentence), name=f"hermes-person-tts-{self.gen}-{seq}")
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def _synth(self, seq: int, text: str) -> None:
+        segment: dict | None
+        try:
+            key, _path = await synthesize(text, settings=self.session.settings)
+            segment = {
+                "type": "tts.segment",
+                "seq": seq,
+                "text": text,
+                "url": f"/api/tts/{key}.mp3",
+                "run_id": self.run_id,
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("TTS 合成失败（seq=%s）: %s: %s", seq, type(exc).__name__, exc)
+            segment = None
+        if self.gen != self.session._gen:
+            return
+        self.ready[seq] = segment
+        await self._pump()
+
+    async def _pump(self) -> None:
+        async with self._pump_lock:
+            while self.next_send in self.ready:
+                segment = self.ready.pop(self.next_send)
+                self.next_send += 1
+                if segment is None:
+                    continue
+                if self.gen != self.session._gen:
+                    return
+                self.sent += 1
+                await self.session.send(segment)
+
+    async def finish(self) -> int:
+        """等全部合成任务收尾并返回实际发出的段数（用于判断是否需要等前端 playback.done）。"""
+        tasks = list(self.tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._pump()
+        return self.sent
+
 
 class ChatSession:
     """一条 WebSocket 连接的会话：串行化发送、维护当前 run、处理 stop/新消息打断。
@@ -98,10 +197,12 @@ class ChatSession:
     def __init__(self, websocket: WebSocket, settings: Settings | None = None):
         self.ws = websocket
         self.settings = settings or get_settings()
-        self.director = Director(tts_enabled=False)
+        self.tts_enabled = True
+        self.director = Director(tts_enabled=self.tts_enabled)
         self.client: httpx.AsyncClient | None = None
         self.run_task: asyncio.Task | None = None
         self.run_id: str | None = None
+        self._tts: _RunTTS | None = None
         self._gen = 0
         self._send_lock = asyncio.Lock()
         self._closed = False
@@ -112,6 +213,7 @@ class ChatSession:
     async def close(self) -> None:
         self._closed = True
         self._gen += 1
+        self._cancel_tts()
         if self.run_task and not self.run_task.done():
             self.run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -157,6 +259,13 @@ class ChatSession:
             with contextlib.suppress(Exception):
                 await stop_run(self.client, run_id)
 
+    def _cancel_tts(self) -> None:
+        """取消当前轮还没完成的合成任务（stop / 新消息打断时调）。"""
+        tts, self._tts = self._tts, None
+        if tts is not None:
+            for task in list(tts.tasks):
+                task.cancel()
+
     # ---------------------------------------------------------- 用户动作
 
     async def on_chat(self, text: str) -> None:
@@ -167,6 +276,7 @@ class ChatSession:
         self.run_id = None
         self._gen += 1                      # 旧 run 作废：后续帧全部丢弃
         gen = self._gen
+        self._cancel_tts()
         await self._stop_run_quietly(old_run)
         await self.send_many(self.director.on_chat(text))
         self.run_task = asyncio.create_task(self._run(text, gen), name=f"hermes-person-run-{gen}")
@@ -175,6 +285,7 @@ class ChatSession:
         run = self.run_id
         self.run_id = None
         self._gen += 1
+        self._cancel_tts()
         await self._stop_run_quietly(run)
         await self.send_many(self.director.on_stop())
 
@@ -193,23 +304,38 @@ class ChatSession:
                 return
             self.run_id = run_id
             self.director.set_run_id(run_id)
+            tts = _RunTTS(self, run_id, gen) if self.tts_enabled else None
+            self._tts = tts
             async for frame in stream_events(self.client, run_id):
                 name = frame.get("event")
                 if gen != self._gen:
                     if name in TERMINAL_EVENTS:
                         break
                     continue                # 过期 run：丢弃文本/事件，只等终态
-                await self.send_many(self.director.on_frame(frame))
+                if tts is not None and name == "run.completed":
+                    # 残尾必须在 director 判断「本轮有没有 TTS 段」之前派发并计数
+                    tts.flush()
+                for msg in self.director.on_frame(frame):
+                    if tts is not None and msg.get("type") == "assistant.delta":
+                        tts.feed(msg["delta"])
+                    await self.send(msg)
                 if name in TERMINAL_EVENTS:
                     break
             if gen == self._gen:
                 self.run_id = None
+                if tts is not None:
+                    self._tts = None
+                    delivered = await tts.finish()
+                    # 一条都没合成出来（全失败/空回复）：不等前端 playback.done，直接收尾
+                    if delivered == 0 and self.director.state == "speaking":
+                        await self.send_many(self.director.on_playback_done(run_id))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("run 失败: %s: %s", type(exc).__name__, exc)
             if gen == self._gen:
                 self.run_id = None
+                self._cancel_tts()
                 await self.send_many(self.director.on_error(f"{type(exc).__name__}: {str(exc)[:200]}"))
 
 
