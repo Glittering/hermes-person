@@ -6,6 +6,7 @@
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
 ![测试](https://img.shields.io/badge/tests-137%20passed-brightgreen?style=flat-square)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
 > 先托腮想一想，再开口逐句说给你听，嘴型跟着声音开合；开心会蹦一下，被夸会害羞，要动你的文件时会歪着头等你点「允许」。
@@ -279,6 +280,12 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 - 角色/素材扩展：多套立绘、动作编排器
 
 ---
+
+## 📄 License
+
+- 本项目代码以 **[Apache License 2.0](LICENSE)** 开源：可自由使用、修改、分发与商用，保留版权与 NOTICE 声明即可。第三方组件说明见 [`NOTICE`](NOTICE)。
+- 主要第三方组件：OpenCC-Python（Apache-2.0，vendored 在 `app/vendor/opencc/`）、Hermes Agent（MIT，作为外部本地服务使用）、Electron（MIT，npm 依赖）、faster-whisper（MIT）、FastAPI（MIT）、uvicorn（BSD-3-Clause）、edge-tts（LGPL-3.0，外部 Python 依赖，未随仓库分发）。
+- **立绘素材例外**：`app/static/assets/` 下的 2D 白裙少女素材（`rig-body.webp`、`rig-head-*.webp`）版权保留，**不随 Apache-2.0 授予商用或再分发权**，仅随本项目用于默认角色展示与演示；详见 [`app/static/assets/README.md`](app/static/assets/README.md)。替换成你自己的角色素材后，即可用于其他项目。
 
 ## 📚 文档与致谢
 

@@ -1,0 +1,43 @@
+Hermes Person
+Copyright 2026 Zhuanz
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components and attributions
+---------------------------------------
+
+This repository includes or depends on the following third-party software:
+
+* OpenCC-Python (vendored under app/vendor/opencc/)
+  Copyright 2016
+  Licensed under the Apache License, Version 2.0.
+  Includes dictionary data and configurations developed by OpenCC
+  (https://github.com/BYVoid/OpenCC).
+  See app/vendor/opencc/NOTICE.txt and app/vendor/opencc/README.md.
+
+* Hermes Agent (https://github.com/NousResearch/hermes-agent)
+  Copyright (c) 2025 Nous Research
+  Licensed under the MIT License.
+  Used as an external local service through Hermes Gateway; not vendored in this repository.
+
+* Electron (https://github.com/electron/electron)
+  Licensed under the MIT License.
+  Installed via npm as a runtime/development dependency; not vendored in this repository.
+
+* faster-whisper and FastAPI — MIT License; uvicorn — BSD-3-Clause License.
+  Used as external Python dependencies through the local Hermes environment.
+
+* edge-tts (https://github.com/rany2/edge-tts)
+  Licensed under the GNU Lesser General Public License v3.0 (LGPL-3.0).
+  Used as an external Python dependency; its source code is not bundled in this repository.
+
+Character artwork
+-----------------
+
+The 2D character artwork under app/static/assets/
+(rig-body.webp and rig-head-*.webp) is NOT licensed under the Apache License, Version 2.0.
+Copyright 2026 Zhuanz. All rights reserved.
+
+It is included solely for the default presentation and demonstration of this project.
+Commercial use, redistribution, or derivative works require prior written permission
+from the copyright holder. See app/static/assets/README.md.
