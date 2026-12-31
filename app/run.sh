@@ -44,4 +44,5 @@ fi
 
 echo "[hermes-person] python=$HERMES_PY_BIN"
 echo "[hermes-person] http://$HOST:$PORT"
+export HERMES_PERSON_DIAG="${HERMES_PERSON_DIAG:-1}"   # P4.3：语音/播放诊断日志（INFO）
 exec "$HERMES_PY_BIN" -m uvicorn app.server:app --host "$HOST" --port "$PORT"

@@ -134,6 +134,8 @@
   button.btn.ghost.on{background:#e8f4ec;border-color:#9bc7ae;color:#2f6b4f}
   button.btn.ghost.on.hearing{background:#fff0da;border-color:#e0a458;color:#a05d1c}
   button.btn.ghost.hearing{background:#fff0da;border-color:#e0a458;color:#a05d1c}
+  button.btn.ghost.cont-btn{position:relative;overflow:hidden}
+  button.btn.ghost.cont-btn .cont-meter{position:absolute;left:0;right:0;bottom:0;height:3px;background:currentColor;opacity:.9;transform:scaleX(var(--contLvl,0));transform-origin:left center;transition:transform .08s linear;pointer-events:none}
   button.btn:disabled{opacity:.45;cursor:not-allowed;filter:none;transform:none}
 
   @media (max-width:860px){
@@ -272,7 +274,7 @@
     <form class="chat-input" id="chatForm" autocomplete="off">
       <input id="chatInput" type="text" placeholder="和她说点什么…" maxlength="2000" autocomplete="off">
       <button type="button" class="btn ghost" id="voiceBtn" disabled title="按住说话（松开发送）">🎤</button>
-      <button type="button" class="btn ghost cont-btn" id="contBtn" disabled aria-pressed="false" title="连续对话（免按住，自动断句；她说话时开口即可打断）">连续</button>
+      <button type="button" class="btn ghost cont-btn" id="contBtn" disabled aria-pressed="false" title="连续对话（免按住，自动断句；她说话时开口即可打断）">连续<span class="cont-meter" aria-hidden="true"></span></button>
       <button type="submit" class="btn" id="sendBtn">发送</button>
       <button type="button" class="btn ghost" id="stopBtn" disabled title="停止当前回复">停止</button>
     </form>

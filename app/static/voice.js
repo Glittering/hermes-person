@@ -21,12 +21,12 @@
     threshold: 0.025,       // 基础语音 RMS 门限
     startMs: 160,           // 连续超过门限多久确认开口
     endSilenceMs: 700,      // 静音多久断句
-    minSpeechMs: 800,       // 单段累计语音至少多久才提交（短杂音丢弃）
+    minSpeechMs: 400,       // 单段累计语音至少多久才提交（短杂音丢弃；400ms 覆盖「你好」等短句）
     maxSegmentMs: 15000,    // 单段最长兜底
     lowFactor: 0.55,        // 说话段内判定“有声”的门限 = threshold * lowFactor
     echoFactor: 2.2,        // 播报/思考中起始门限倍数（防回声自打断）
   };
-  var DEFAULTS = { vad: VAD_DEFAULTS, prerollMs: 300 };
+  var DEFAULTS = { vad: VAD_DEFAULTS, prerollMs: 300, echoTailMs: 400 };
 
   function _num(v, fallback, min) {
     var n = Number(v);
@@ -162,6 +162,8 @@
     var vadOpts = o.vad || {};
     var prerollMs = _num(o.prerollMs, DEFAULTS.prerollMs, 0);
     var isAssistantBusy = (typeof o.isAssistantBusy === 'function') ? o.isAssistantBusy : function () { return false; };
+    var isEchoActive = (typeof o.isEchoActive === 'function') ? o.isEchoActive : isAssistantBusy;
+    var echoTailMs = _num(o.echoTailMs, DEFAULTS.echoTailMs, 0);
     var onInterrupt = (typeof o.onInterrupt === 'function') ? o.onInterrupt : function () {};
     var onStateChange = (typeof o.onStateChange === 'function') ? o.onStateChange : function () {};
     var onUtterance = (typeof o.onUtterance === 'function') ? o.onUtterance : function () {};
@@ -169,8 +171,9 @@
 
     var ring = [];        // 空闲时的滚动 pre-roll 帧
     var ringMs = 0;
-    var utter = null;     // { chunks: [Float32Array], frames: [...] }
+    var utter = null;     // { chunks: [Float32Array], peakRms: number }
     var speaking = false;
+    var echoHoldMs = 0;   // P4.3：TTS 播放停止后的回声尾保持（期间起始门限仍按回声门限）
 
     function safe(fn, a, b) {
       try { fn(a, b); } catch (e) { /* 回调异常不影响采集状态机 */ }
@@ -189,24 +192,40 @@
       return total / sampleRate * 1000;
     }
 
+    function _peakOf(chunks) {
+      var peak = 0;
+      for (var i = 0; i < chunks.length; i++) {
+        var r = frameRms(chunks[i]);
+        if (r > peak) peak = r;
+      }
+      return peak;
+    }
+
     function pushFrame(samples) {
       if (!samples || !samples.length) return;
       var dtMs = samples.length / sampleRate * 1000;
       var rms = frameRms(samples);
-      var busy = !!isAssistantBusy();
+      var busy = !!isAssistantBusy();           // 是否在忙（需要打断）
+      var echo = !!isEchoActive();              // 当前是否真有播放回声（决定是否抬高门限）
+      if (echo) echoHoldMs = echoTailMs;
+      else if (echoHoldMs > 0) {
+        echo = true;
+        echoHoldMs = Math.max(0, echoHoldMs - dtMs);
+      }
       var events, i, ev;
       if (!speaking) {
         ring.push(samples);
         ringMs += dtMs;
         _trimRing();
-        events = vad.push(rms, dtMs, busy);
+        events = vad.push(rms, dtMs, echo);
         for (i = 0; i < events.length; i++) {
           ev = events[i];
           if (ev.type !== 'start') continue;
           speaking = true;
-          utter = { chunks: ring.slice() };
+          utter = { chunks: ring.slice(), peakRms: _peakOf(ring) };
           ring = [];
           ringMs = 0;
+          // 回声尾只影响起始门限；是否打断仍看 busy（思考/识别中也会停掉当前 run）
           if (busy) safe(onInterrupt, { reason: 'barge_in' });
           safe(onStateChange, 'speaking', { interrupted: busy });
         }
@@ -215,6 +234,7 @@
       // speaking：当前帧属于本段录音（含尾部静音）
       var evs = vad.push(rms, dtMs, false);
       utter.chunks.push(samples);
+      if (rms > utter.peakRms) utter.peakRms = rms;
       for (i = 0; i < evs.length; i++) {
         ev = evs[i];
         if (ev.type === 'end' && speaking) {
@@ -230,9 +250,15 @@
           safe(onUtterance, wav, meta);
           safe(onStateChange, 'listening', { reason: ev.reason, discarded: false });
         } else if (ev.type === 'discard' && speaking) {
+          var discardInfo = {
+            reason: ev.reason,
+            discarded: true,
+            durationMs: Math.round(_utterDurationMs() * 10) / 10,
+            peakRms: Math.round(utter.peakRms * 10000) / 10000,
+          };
           utter = null;
           speaking = false;
-          safe(onStateChange, 'listening', { reason: ev.reason, discarded: true });
+          safe(onStateChange, 'listening', discardInfo);
         }
       }
     }
@@ -243,6 +269,7 @@
       ringMs = 0;
       utter = null;
       speaking = false;
+      echoHoldMs = 0;
     }
 
     return {

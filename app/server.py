@@ -43,6 +43,23 @@ from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, Increment
 
 log = logging.getLogger("hermes_person.server")
 
+
+def _configure_diag_logging() -> None:
+    """P4.3：HERMES_PERSON_DIAG=1 时把语音/播放诊断日志（INFO）输出到 stderr，便于排查真实设备问题。"""
+    if os.environ.get("HERMES_PERSON_DIAG", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
+    if any(getattr(h, "_hp_diag", False) for h in log.handlers):
+        return
+    handler = logging.StreamHandler()
+    handler._hp_diag = True
+    handler.setFormatter(logging.Formatter("[hermes-person] %(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
+_configure_diag_logging()
+
 STATIC_DIR = APP_DIR / "static"
 _TTS_NAME_RE = re.compile(r"^[0-9a-f]{40}\.mp3$")
 
@@ -503,14 +520,18 @@ class ChatSession:
         elif mtype == "resume":
             await self.on_resume(msg.get("run_id"), msg.get("last_seq"))
         elif mtype == "chat":
+            log.info("ws chat len=%d", len(str(msg.get("text") or "")))
             await self.on_chat(str(msg.get("text") or ""))
         elif mtype == "stop":
+            log.info("ws stop")
             await self.on_stop()
         elif mtype == "playback.done":
+            log.info("ws playback.done run_id=%s", msg.get("run_id"))
             await self.send_many(self.director.on_playback_done(msg.get("run_id")))
         elif mtype == "approval.respond":
             await self.on_approval_respond(msg.get("request_id"), msg.get("choice"))
         elif mtype == "voice.start":
+            log.info("ws voice.start mime=%s", msg.get("mime"))
             await self.on_voice_start(msg.get("mime"))
         elif mtype == "voice.chunk":
             await self.on_voice_chunk(msg.get("data"))
@@ -696,9 +717,11 @@ class ChatSession:
     async def on_voice_end(self, mime: Any) -> None:
         v, self._voice = self._voice, None
         if not v or not v["buf"]:
+            log.warning("voice.end 无录音数据 mime=%s", mime)
             self._cancel_voice_task()
             await self.send_many(self.director.on_error("没有收到录音数据"), record=False)
             return
+        log.info("voice.end mime=%s bytes=%d", str(mime or v["mime"] or ""), len(v["buf"]))
         self._cancel_voice_task()
         gen = self._gen
         self._voice_task = asyncio.create_task(
@@ -708,19 +731,22 @@ class ChatSession:
 
     async def _voice_recognize(self, data: bytes, mime: str, gen: int) -> None:
         """后台转写：成功后发 transcript 并自动起 run；失败/空转写回 run.error + speechless。"""
+        t0 = time.monotonic()
         try:
             text = await asyncio.to_thread(transcribe_bytes, data, mime, settings=self.settings)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            log.warning("STT 失败: %s: %s", type(exc).__name__, exc)
+            log.warning("STT 失败 %.0fms: %s: %s", (time.monotonic() - t0) * 1000, type(exc).__name__, exc)
             if gen == self._gen and self.ws is not None:
                 await self.send_many(self.director.on_error(f"STT 失败: {type(exc).__name__}: {str(exc)[:150]}"),
                                      record=False)
             return
-        if gen != self._gen or self.ws is None:
-            return
         text = (text or "").strip()
+        log.info("STT ok %.0fms chars=%d", (time.monotonic() - t0) * 1000, len(text))
+        if gen != self._gen or self.ws is None:
+            log.info("STT 结果已过期（gen %s→%s），丢弃", gen, self._gen)
+            return
         await self.send({"type": "transcript", "text": text, "final": True}, record=False)
         if not text:
             await self.send_many(self.director.on_error("没有听清，请再说一次"), record=False)

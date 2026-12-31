@@ -31,6 +31,7 @@
   const approvalCmd = $('approvalCmd');
   const approvalBtns = $('approvalBtns');
   const approvalErr = $('approvalErr');
+  const baseTitle = document.title;     // P4.3：连续监听时在标题前加状态前缀，关闭后恢复
 
   const HISTORY_KEY = 'hermes-person.history.v1';
   const HISTORY_MAX = 50;
@@ -551,8 +552,9 @@
   function sendVoiceBytes(u8) {
     for (let off = 0; off < u8.length; off += VOICE_CHUNK) {
       const slice = u8.subarray(off, Math.min(off + VOICE_CHUNK, u8.length));
-      sendJson({ type: 'voice.chunk', data: b64Bytes(slice) });
+      if (!sendJson({ type: 'voice.chunk', data: b64Bytes(slice) })) return false;
     }
+    return true;
   }
 
   function abortVoice() {
@@ -566,6 +568,7 @@
     }
     if (voice.stream) voice.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
     voice.recording = false; voice.mr = null; voice.stream = null; voice.transcribing = false;
+    clearSttWatchdog();
     setVoiceUI('idle');
   }
 
@@ -577,6 +580,7 @@
     voice.pressed = true;
     voice.pending = true;
     voice.transcribing = false;
+    clearSttWatchdog();
     if (busy) sendJson({ type: 'stop' });   // 按住说话即打断当前回复
     hideApproval();
     stopPlayback();
@@ -647,6 +651,7 @@
       voice.transcribing = true;
       setVoiceUI('transcribing');
       setConn('识别中…');
+      armSttWatchdog();
     });
   }
 
@@ -666,15 +671,62 @@
     enabled: false, pending: false, token: 0,
     stream: null, source: null, processor: null, sink: null,
     voice: null, speaking: false, sampleRate: 0, hintShown: false,
+    lastLvlAt: 0, noteTimer: null, sttTimer: null,
   };
+  const STT_TIMEOUT_DEFAULT = 20000;          // P4.3：提交后等转写的上限，超时给提示并恢复状态
+
+  function clearSttWatchdog() {
+    if (cont.sttTimer) { clearTimeout(cont.sttTimer); cont.sttTimer = null; }
+  }
+
+  function sttTimeoutMs() {
+    const v = Number(voiceConfig().sttTimeoutMs);
+    return (isFinite(v) && v >= 1000) ? v : STT_TIMEOUT_DEFAULT;
+  }
+
+  function armSttWatchdog() {
+    clearSttWatchdog();
+    cont.sttTimer = setTimeout(function () {
+      cont.sttTimer = null;
+      if (!voice.transcribing) return;
+      voice.transcribing = false;
+      setVoiceUI('idle');
+      addSys('识别超时了，请再说一次');
+      restoreConn();
+    }, sttTimeoutMs());
+  }
+
+  function clearContNote() {
+    if (cont.noteTimer) { clearTimeout(cont.noteTimer); cont.noteTimer = null; }
+  }
+
+  function showContNote(text, ms) {
+    clearContNote();
+    setConn(text);
+    cont.noteTimer = setTimeout(function () {
+      cont.noteTimer = null;
+      if (cont.enabled && !cont.speaking && !voice.transcribing) restoreConn();
+    }, ms || 1500);
+  }
+
+  function setContLevel(rms) {
+    if (!contBtn) return;
+    const now = (window.performance && window.performance.now) ? window.performance.now() : Date.now();
+    if (now - cont.lastLvlAt < 80) return;
+    cont.lastLvlAt = now;
+    const lvl = Math.max(0, Math.min(1, (Number(rms) || 0) / 0.15));
+    contBtn.style.setProperty('--contLvl', lvl.toFixed(2));
+  }
 
   function setContUI() {
-    if (!contBtn) return;
     const on = !!cont.enabled;
-    contBtn.classList.toggle('on', on);
-    contBtn.classList.toggle('hearing', !!(on && cont.speaking));
-    contBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    contBtn.title = on ? '关闭连续对话' : '连续对话（免按住，自动断句；她说话时开口即可打断）';
+    if (contBtn) {
+      contBtn.classList.toggle('on', on);
+      contBtn.classList.toggle('hearing', !!(on && cont.speaking));
+      contBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      contBtn.title = on ? '关闭连续对话' : '连续对话（免按住，自动断句；她说话时开口即可打断）';
+    }
+    document.title = on ? ((cont.speaking ? '[听你说] ' : '[连续] ') + baseTitle) : baseTitle;
   }
 
   function isAssistantActive() {
@@ -683,7 +735,14 @@
               (playbackEngine && !playbackEngine.isIdle()));
   }
 
+  // 只有真的在播放（或队列里马上要播）才有扬声器回声；思考/识别阶段不抬 VAD 门限。
+  function isPlaybackEchoActive() {
+    return !!(playCount > 0 || currentAudio || audioQueue.length ||
+              (playbackEngine && !playbackEngine.isIdle()));
+  }
+
   function cancelContinuousSpeech() {
+    clearContNote();
     if (cont.voice) {
       try { cont.voice.cancel(); } catch (e) { /* 忽略 */ }
     }
@@ -695,6 +754,8 @@
 
   function onContinuousInterrupt() {
     // 播报/思考/识别中用户开口：立即打断服务端 run + 本地淡出静音 + 清掉未播队列
+    clearContNote();
+    clearSttWatchdog();
     sendJson({ type: 'stop' });
     hideApproval();
     stopPlayback();
@@ -705,9 +766,10 @@
     if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
   }
 
-  function onContinuousState(state) {
+  function onContinuousState(state, info) {
     if (!cont.enabled) return;
     if (state === 'speaking') {
+      clearContNote();
       cont.speaking = true;
       setContUI();
       setConn('听你说…');
@@ -715,7 +777,12 @@
     } else {
       cont.speaking = false;
       setContUI();
-      restoreConn();
+      if (info && info.discarded && info.reason === 'too_short' && (info.peakRms || 0) >= 0.04) {
+        // 有明显人声却不足 400ms：明确告诉用户没发出去，而不是静默回到待机
+        showContNote('刚才太短了，请再说一次', 1600);
+      } else {
+        restoreConn();
+      }
     }
   }
 
@@ -727,10 +794,16 @@
       restoreConn();
       return;
     }
-    sendVoiceBytes(wavBytes);
-    sendJson({ type: 'voice.end', mime: 'audio/wav' });
+    if (!sendVoiceBytes(wavBytes) || !sendJson({ type: 'voice.end', mime: 'audio/wav' })) {
+      voice.transcribing = false;
+      setVoiceUI('idle');
+      addSys('这段语音没发完整，请再说一次');
+      restoreConn();
+      return;
+    }
     voice.transcribing = true;
     setConn('识别中…');
+    armSttWatchdog();
     if (window.console && console.debug) {
       console.debug('连续语音提交', meta && meta.reason, meta && meta.durationMs, wavBytes.length);
     }
@@ -769,7 +842,9 @@
             sampleRate: ctx.sampleRate,
             vad: vcfg.vad || {},
             prerollMs: (typeof vcfg.prerollMs === 'number') ? vcfg.prerollMs : undefined,
+            echoTailMs: (typeof vcfg.echoTailMs === 'number') ? vcfg.echoTailMs : undefined,
             isAssistantBusy: isAssistantActive,
+            isEchoActive: isPlaybackEchoActive,
             onInterrupt: onContinuousInterrupt,
             onStateChange: onContinuousState,
             onUtterance: sendContinuousUtterance,
@@ -782,6 +857,7 @@
             let input = null;
             try { input = ev.inputBuffer.getChannelData(0); } catch (e) { return; }
             if (!input || !input.length) return;
+            setContLevel(window.hpVoice.frameRms(input));    // 按钮底部实时电平条
             cont.voice.pushFrame(new Float32Array(input));   // 拷贝当前帧（底层 buffer 会复用）
           };
           src.connect(proc);
@@ -823,6 +899,11 @@
     cont.pending = false;
     const was = cont.enabled || !!cont.stream || !!cont.processor;
     cont.enabled = false;
+    clearContNote();
+    if (contBtn) {
+      contBtn.style.setProperty('--contLvl', '0');
+      cont.lastLvlAt = 0;
+    }
     if (cont.voice) {
       try { cont.voice.cancel(); } catch (e) { /* 忽略 */ }
       cont.voice = null;
@@ -982,10 +1063,13 @@
         }
         break;
       case 'run.error':
+        clearSttWatchdog();
         addSys('出错了：' + (msg.message || '未知错误'));
         if (voice.transcribing) { voice.transcribing = false; setVoiceUI('idle'); }
+        restoreConn();
         break;
       case 'transcript':
+        clearSttWatchdog();
         voice.transcribing = false;
         setVoiceUI('idle');
         if (msg.text) {
@@ -997,6 +1081,8 @@
           assistantDone = false;
           pendingLocalDrain = false;
           runActive = true;           // 服务端随后自动 submit_chat（buffer 从 status thinking 重新编号）
+        } else {
+          restoreConn();              // 空转写：不留在「识别中…」，随后 run.error 会给出提示
         }
         break;
       case 'tts.segment':
@@ -1016,6 +1102,7 @@
     sendBtn.disabled = true;
     voiceBtn.disabled = true;
     if (contBtn) contBtn.disabled = true;
+    clearSttWatchdog();
     abortVoice();
     disableContinuous();                          // 断线释放麦克风，重连后不自动重开
     if (runActive || busy) pendingResume = true;   // 重连后要 resume 续传；本地播放队列保留继续播
@@ -1059,8 +1146,12 @@
 
   function sendJson(obj) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    ws.send(JSON.stringify(obj));
-    return true;
+    try {
+      ws.send(JSON.stringify(obj));
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   /* ---------------- 用户操作 ---------------- */
@@ -1069,6 +1160,7 @@
     if (!text) return;
     unlockAudio();                // 首次用户手势里解锁 AudioContext（自动播放策略）
     cancelContinuousSpeech();     // 正在收录的连续语音作废（已提交的转写由服务端新消息作废）
+    clearSttWatchdog();
     if (voice.transcribing) { voice.transcribing = false; setVoiceUI('idle'); }
     if (!sendJson({ type: 'chat', text: text })) {
       addSys('还没连上服务，请稍候再试…');
@@ -1099,6 +1191,7 @@
     stopPlayback();               // 立即静音 + 清队列 + 收 talk 帧
     finishCharBubble();
     cancelContinuousSpeech();     // 连续模式下丢弃当前半句，麦克风保持监听
+    clearSttWatchdog();
     if (voice.transcribing) { voice.transcribing = false; setVoiceUI('idle'); }
     if (cont.enabled) restoreConn();
   });
