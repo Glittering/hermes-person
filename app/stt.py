@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import logging
 import os
 import sys
 import tempfile
+import wave
 from pathlib import Path
 from typing import Optional
 
@@ -83,6 +85,31 @@ def transcribe_file(path: str | Path, *, settings: Optional[Settings] = None) ->
     if not raw:
         return ""
     return _opencc().convert(raw).strip()
+
+
+def _silent_wav(seconds: float = 0.3, sample_rate: int = 16000) -> bytes:
+    """标准 16k 单声道 16bit PCM 静音 WAV（预热用）。"""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(b"\x00\x00" * int(sample_rate * seconds))
+    return buf.getvalue()
+
+
+def warm_up(*, settings: Optional[Settings] = None) -> bool:
+    """服务启动预热：0.3s 静音 WAV 走一遍 transcribe_bytes 全链路，触发本地 faster-whisper 模型加载（一次性 ~1.5–2.5s）。
+
+    失败只记 warning 并返回 False，不阻塞/不影响服务（首次语音识别时再冷加载）。
+    """
+    try:
+        settings = settings or get_settings()
+        transcribe_bytes(_silent_wav(), "audio/wav", settings=settings)
+        return True
+    except Exception:
+        log.warning("STT warm-up failed; first voice press will cold-load the model", exc_info=True)
+        return False
 
 
 def transcribe_bytes(data: bytes, mime: Optional[str] = None, *, settings: Optional[Settings] = None) -> str:

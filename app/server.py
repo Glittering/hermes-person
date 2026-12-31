@@ -14,6 +14,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import re
 import time
 from collections import OrderedDict, deque
@@ -34,6 +35,7 @@ from app.hermes_runs import (
     stop_run,
     stream_events,
 )
+import app.stt as stt_mod
 from app.stt import transcribe_bytes
 from app.tts import IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, synthesize
 
@@ -42,7 +44,30 @@ log = logging.getLogger("hermes_person.server")
 STATIC_DIR = APP_DIR / "static"
 _TTS_NAME_RE = re.compile(r"^[0-9a-f]{40}\.mp3$")
 
-app = FastAPI(title="hermes-person", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """启动时后台预热本地 STT 模型（Gate P2 补丁）：不阻塞服务就绪，让服务刚起后的第一次按住说话也 ≤2s。
+    HERMES_PERSON_STT_WARMUP=0 可关闭（测试 conftest 默认关）。"""
+    task: asyncio.Task | None = None
+    if os.environ.get("HERMES_PERSON_STT_WARMUP", "1") != "0":
+        async def _warm() -> None:
+            t0 = time.monotonic()
+            ok = await asyncio.to_thread(stt_mod.warm_up)
+            log.info("STT warm-up %s in %.0fms", "done" if ok else "failed", (time.monotonic() - t0) * 1000)
+
+        task = asyncio.create_task(_warm())
+    try:
+        yield
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
+app = FastAPI(title="hermes-person", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 # ====================================================================== HTTP
