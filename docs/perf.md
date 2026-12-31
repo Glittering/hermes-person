@@ -341,8 +341,15 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 流式本身实测：`GET /api/tts/stream?text=窗外的风吹得树叶沙沙响，我把热茶捧在手心里，慢慢听你说。`（冷文本）首字节 **1139ms** / 全量 **1308ms**（首字节早 169ms；httpx 分块 52 块）；live 单测 `test_live_stream_first_chunk_before_complete`：`first_chunk=994ms total=1297ms size=35856B`。
 - 说明：短子句的 edge_tts 音频块数少，浏览器 `playing` 时可能已收到整段（`buffered == duration`），所以「流式首块早于整段完成」的直接证据以 live 单测与 HTTP 首字节/总耗时为准；端到端收益体现在 segment 在**首块**就下发、且子句不等句号/整句落盘。
 
+**Safari 无声修复（2027-01-01 当天补丁）**：
+- 用户反馈「现在完全没有声音啊」。真实 Safari 27.3.1 复现：对 `/api/tts/stream` 的 chunked `StreamingResponse`（200、无 Content-Length、忽略 Range）Safari 先发 `Range: bytes=0-1`，得到 `duration=Infinity`；接 `AudioContext.createMediaElementSource(audio)→analyser→destination`（真实 `app.js` 路径）时 analyser 全程 RMS=0（静音），播到末尾只 `stalled` 且**不触发 `ended`**，队列卡死。
+- 对照探测：同一 mp3 走 `FileResponse`（有限 Content-Length、206 Range 支持）时 `duration=3.264`、`ended` 正常；经 AudioContext 路由 `maxRms≈0.234`（有真实音频信号）。
+- 修复：`GET /api/tts/stream` 新增 `_needs_full_file(request)`——UA 含 `Safari` 且不含 `Chrome/Chromium/Edg/OPR`，或带 `Range` 头 → `await job.wait_done()` 等整句落盘后返回 `FileResponse`（`audio/mpeg`，`Cache-Control: no-cache`），由框架回 200/206 有限长度；其他浏览器（Chrome/Electron）保持首块即回 `StreamingResponse`。缓存命中原本就是 `FileResponse`。
+- 真实 Safari 实机验收（8790 修复后，新文本，`AudioContext→analyser→destination` 与 `app.js` 相同路由）：两次请求均 `206 Partial Content`，`duration=6.36`（有限），`playing`→`ended ct=6.36`，`ended=true`、`maxRms=0.3219`（有音频信号）；临时探测页已删除。
+- 代价：Safari 放弃首块渐进（等整句合成完成，约多 0.2–0.3s edge 尾段；保留软切句让首句更早开始合成的收益）；Chrome/Electron 路径不变。
+
 **自动化测试**：
-- 非 live：`pytest app/tests -q -m "not live"` → **140 passed, 9 deselected**（7.38s；新增 `test_tts_stream.py` 6 条 + `test_tts.py` 即时软切 4 条 + `test_streaming_interrupt.py` 子句软切 1 条；既有 fake TTS 测试统一改为 monkeypatch `app.tts._iter_edge_audio` + `_synth_command`，让真实 `StreamJob`/缓存/路由跑通）。
+- 非 live：`pytest app/tests -q -m "not live"` → **141 passed, 9 deselected**（7.81s；Safari 修复后 141 条，含新增 Safari 完整文件用例；`test_tts_stream.py` 7 条 + `test_tts.py` 即时软切 4 条 + `test_streaming_interrupt.py` 子句软切 1 条；既有 fake TTS 测试统一改为 monkeypatch `app.tts._iter_edge_audio` + `_synth_command`，让真实 `StreamJob`/缓存/路由跑通）。
 - live：`pytest app/tests -q -m "live"` → **9 passed**（32.11s；含 `test_live_stream_first_chunk_before_complete`）。
 - node：`node --test app/tests/test_p32_desktop.js app/tests/test_p33_plugin.js` → **15/15 pass**（8 + 7）。
 

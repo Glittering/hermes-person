@@ -112,3 +112,9 @@
   - 前端保持 `new Audio(seg.url)` + 顺序队列 + AudioContext/analyser 口型图不变；仅在 `stopPlayback()` pause 后 `removeAttribute('src')` + `load()` 中止流式下载（先解绑事件）。
   - 测试夹具：不再 monkeypatch `server.synthesize`，统一 monkeypatch `app.tts._iter_edge_audio` 与 `_synth_command`，让真实 `StreamJob`、临时文件、缓存落盘和 `/api/tts/stream` 路由参与测试；`test_tts_stream.py` 以 `Event` 等待观测首块先于 done、缓存命中、edge 失败降级、全失败清理、路由校验、live 首块早于整段。
 - 备注：即时子句切分可能使回答被拆成较多短句（6 字门槛 + 逗号），听感上逗号处停顿更明显；后续如需更自然韵律可在 P4.2 记录并调 `SOFT_MIN_LEN`/标点合并策略，本节点不擅自加平滑。
+
+## D12（P4.1 Safari 兼容修复，2027-01-01）：Safari/Range 请求整句落盘后 `FileResponse`，不再走 chunked 流
+
+- 证据：真实 Safari 27.3.1 探测（`/tmp/safari_probe.log`）——`StreamingResponse` 分块 mp3 无论是否接 AudioContext：`duration=Infinity`、播到末尾 `stalled`、`ended=false`；接 `MediaElementSource→analyser` 时 `maxRms=0.0000`（静音）。同一 mp3 走 `FileResponse`：`duration=3.264`、`ended=true`、经 AudioContext `maxRms≈0.234`（有信号）；未路由直放有 ended 但无 analyser。修复后在 8790 实测新文本：两次 `206 Partial Content`、`duration=6.36`、`ended=true ct=6.36`、`maxRms=0.3219`。
+- 决定：`GET /api/tts/stream?text=` 新增 `_needs_full_file(request)`：请求带 `Range` 头，或 UA 含 `Safari` 且不含 `Chrome/Chromium/Edg/OPR` → `await job.wait_done()` 等整句落盘，确认缓存文件非空且 `job.error is None` 后返回 `FileResponse(audio/mpeg, Cache-Control: no-cache)`（框架自动支持 200/206 与有限 Content-Length），失败/空文件 502；缓存命中路径本来就是 `FileResponse`。其他浏览器保持 `wait_first()` + `StreamingResponse` 首块渐进。
+- 原因/取舍：只靠前端结束兜底无法解决 AudioContext 路由下静音与 `duration=Infinity`；等待整句牺牲 Safari 的流式首块（edge 尾段约 0.2–0.3s），但保留 P4.1 软切句（首句更早开始合成）的收益，且 Safari 的首个探测请求 `Range: bytes=0-1` 与后续完整请求都统一拿有限长度文件，`ended` 正常触发、队列可推进。

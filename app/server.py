@@ -22,7 +22,7 @@ from collections import OrderedDict, deque
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -118,9 +118,20 @@ async def catalog() -> dict:
     return catalog_dict()
 
 
+def _needs_full_file(request: Request) -> bool:
+    """Safari/WebKit 或任何带 Range 的请求不能收 chunked 流式 mp3：
+    Safari 会得到 duration=Infinity、MediaElementSource 无信号（无声）且不触发 ended（队列卡死）；
+    需等整句落盘后用 FileResponse 返回（有限 Content-Length、支持 Range 206）。"""
+    if request.headers.get("range"):
+        return True
+    ua = request.headers.get("user-agent", "")
+    return ("Safari" in ua and "Chrome" not in ua and "Chromium" not in ua
+            and "Edg" not in ua and "OPR" not in ua)
+
+
 @app.get("/api/tts/stream")
-async def stream_tts(text: str = ""):
-    """P4.1 流式 TTS：缓存命中直接回文件；否则边合成边流式回 mp3（整句完成后落缓存）。"""
+async def stream_tts(request: Request, text: str = ""):
+    """P4.1 流式 TTS：缓存命中直接回文件；Safari/Range 等整句落盘回 FileResponse；其余浏览器边合成边流式回 mp3。"""
     if not text or not text.strip():
         raise HTTPException(status_code=400, detail="text is required")
     if len(text) > 500:
@@ -145,6 +156,16 @@ async def stream_tts(text: str = ""):
         except OSError:
             pass
         raise HTTPException(status_code=503, detail="TTS unavailable")
+
+    if _needs_full_file(request):
+        await job.wait_done()
+        try:
+            ok_file = path.is_file() and path.stat().st_size > 0
+        except OSError:
+            ok_file = False
+        if job.error is not None or not ok_file:
+            raise HTTPException(status_code=502, detail=job.error or "TTS failed")
+        return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
 
     ok = await job.wait_first()
     if not ok:
