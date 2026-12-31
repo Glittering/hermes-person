@@ -136,3 +136,12 @@
   - 打断淡出：播放链路改为 `AudioBufferSource → GainNode → analyser → destination`；`stop()` 先 25ms 线性淡出到 0.0001，再 `src.stop(now+fadeS+0.005)`，淡出后延迟清理节点；`fadeOutMs` 可通过 `window.hpPlaybackConfig` 覆盖（0–200ms，0 回退立即停源）。
   - 配置：`window.hpPlaybackConfig = { pauses:{commaMs,periodMs,defaultMs}, trim:{threshold,padStart,padEnd}, fadeOutMs }` 可选覆盖；`pauseAfterMs(text, pauses)` 与 `createPlaybackEngine({pauses, trim})` 逐字段校验回退默认；默认值保持 220/460/200ms、0.01/0.02/0.04、25ms 不变。
 - 原因/取舍：首段短切保证首声，后续整句让问句/语气词有完整语调并减少请求与句内人工停顿；16 字保底阈值只在流式长句尚未结束时触发，短句不拆；淡出只作用于打断（自然播完不淡出），避免字中硬切爆音；参数配置默认不改变听感，用于按设备/音色微调。代价：首段后若首段命中缓存立即播完而第二整句 LLM/合成未就绪，可能出现一次约 300–500ms 等待（实测 335ms，含 150ms 配置停顿 + 加载等待；默认配置常态 221ms 衔接），仍远低于旧版每逗号约 1.1s 死静音；WebCodecs 流式解码与 edge_tts 连接预热评估后不做（仅 Chrome 收益约 0.15–0.25s、复杂度高）。
+
+## D15（P4.2 方案 A 定稿，2027-01-01）：连续语音 = WebAudio 能量 VAD 自动断句 + 开口打断（非全双工）
+
+- 背景/证据：用户要「实时语音聊天」，但方案 B 全双工流式 ASR/LLM/TTS 需新外部依赖与协议层；先用现有本地栈做方案 A。真实 Chromium（假麦克风注入真实中文语音 + 真实 STT/TTS）验收：静默 1.5s 0 次 `voice.start`；hello 样本自动提交 WAV（约 2.9s / 272KB），`voice.end`→transcript 860ms；播报中安静回声（gain 0.18，帧 RMS ≈0.033，低于回声门限 0.055、部分高于基础门限 0.025）持续 1.3s 0 次 stop/0 次新 voice.start；大声插话 391.8ms 发出 stop、播放源 `stopWhen-now=0.030s`、实际 34.6ms ended，随后自动转写「我想换个话题」起新回复；手动停止 29ms ended 并回「连续对话中」；关闭开关 `track.stop` 计数 +1；0 JS 报错。
+- 决定：
+  - 新增 `app/static/voice.js`（UMD 纯逻辑）：`createVad` 默认 threshold 0.025 / startMs 160 / endSilenceMs 700 / minSpeechMs 800 / maxSegmentMs 15000 / lowFactor 0.55 / echoFactor 2.2；静音 ≥700ms 且累计语音 ≥800ms 才提交，否则丢弃；15s 强制提交并复位；`echoFactor` 只抬高起始门限（播报/思考/识别中），开口后按正常门限累计。`createContinuousVoice` 带 300ms pre-roll、WAV 编码、`onInterrupt`（忙时开口先打断）、`onUtterance`、`onStateChange`；`cancel()` 不提交。
+  - 采集用 `getUserMedia`（channelCount 1 + echoCancellation/noiseSuppression/autoGainControl）→ AudioContext `MediaStreamSource → ScriptProcessor(2048,1,1) → zero-gain sink → destination`；每帧拷贝为 `Float32Array` 交 VAD；WAV 以 `audio/wav` 走现有 `voice.start/chunk/end`（64KB base64 分片），服务端与 STT 不改；`voice.start` 前若活跃 run 由前端先发 `stop`（服务端 `on_voice_start` 仍有兜底）。
+  - 交互：麦克风旁「连续」开关；连续中状态文案「连续对话中 · 请说…」/开口「听你说…」/她回复「回复中…（可直接开口打断）」；开口打断执行 stop + 本地 `stopPlayback`（25ms 淡出）+ 清审批/未完成气泡/转写标志；审批等待时帧不送 VAD；停止按钮丢弃当前半句但保持连续监听；关闭开关、WS 断线、按住说话优先时释放麦克风并取消未提交录音；首次开启提示建议戴耳机；`window.hpVoiceConfig` 可覆盖 `vad`/`prerollMs`。
+- 取舍/边界：仍是「说完一段→WAV→STT→LLM→TTS」的半双工轮次，段尾需等 STT（实测 0.8–0.86s）与 Hermes/首声；不是厂商级全双工实时流（方案 B 未做）。外放仍可能被残余回声误触发，已用浏览器 AEC 约束 + 播报期 2.2× 门限缓解，建议戴耳机；门限偏高时播报中轻声插话可能不触发，可用 `hpVoiceConfig` 调低 `threshold/echoFactor`。连续采集仅在 Chromium 实测（Safari 共用 WebAudio/ScriptProcessor 链路，未单独验收；不支持时按钮提示「当前浏览器不支持连续语音」并降级按住说话）。

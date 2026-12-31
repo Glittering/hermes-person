@@ -425,3 +425,48 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - node：`node --test app/tests/test_playback.js app/tests/test_reconnect.js app/tests/test_mouth_driver.js app/tests/test_p32_desktop.js app/tests/test_p33_plugin.js` → **41/41 pass**（播放引擎 11/11）。
 
 **结论：P4.1.2 PASS**（红测 `1963b21` → 实现 `28b2301`；非 live 150 + live 9 绿、node 41/41；真实 Chromium 混合分句 9 段→4 段、句间 221/461/463ms、打断 30ms 排程淡出；真实 Safari 淡出 35ms 内 RMS 归零、冷文本 33 字 1686ms 可播；临时探针页与 9399 已清理）。新增 D14。
+
+## P4.2 连续语音对话（方案 A）：VAD 自动断句 + 播报中开口打断（2027-01-01）
+
+**范围**：方案 A「免按住连续对话」——麦克风旁新增「连续」开关，长驻麦克风 + WebAudio 能量 VAD 自动断句，WAV 走现有 `voice.start/chunk/end` 协议与本地 faster-whisper；播报/思考/识别中持续监听，用户开口即 `stop` 打断当前 run + 本地淡出静音并收录下一轮。**不含**方案 B 的全双工流式 ASR/LLM/TTS 引擎。
+
+**实现**：
+- 新增 `app/static/voice.js`（UMD 纯逻辑，无 DOM 依赖，Node 可 require）：
+  - `frameRms`、`encodeWav(chunks, sampleRate)`（mono 16-bit PCM WAV，按 AudioContext 采样率编码）；
+  - `createVad(opts)`：默认 `threshold=0.025`、`startMs=160`、`endSilenceMs=700`、`minSpeechMs=800`、`maxSegmentMs=15000`、`lowFactor=0.55`、`echoFactor=2.2`。连续超过起始门限 160ms 确认开口 → 静音累计 ≥700ms 且语音累计 ≥800ms 才 end 提交（不足则 discard 短噪声）；单段总时长 ≥15s 强制 end(maxlen) 并复位；回声模式（播报/思考/识别中）起始门限 ×2.2，开口后按正常门限累计；`reset()` 取消。
+  - `createContinuousVoice(opts)`：空闲时维护 300ms pre-roll 帧环；开口时若 `isAssistantBusy()` 为真先回调 `onInterrupt` 再进入 speaking；有效结束编码 WAV 回调 `onUtterance(wav, meta)` 再 `onStateChange('listening')`；`cancel()` 丢弃当前录音且不回调提交。
+- `app/static/index.html`：麦克风按钮右侧新增 `<button id="contBtn">连续</button>`，加载 `voice.js`（在 app.js 之前）；开启 `.on` 变绿、开口收录 `.hearing` 变橙。
+- `app/static/app.js`：
+  - `getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true}})` → 复用 `audioCtx`：`createMediaStreamSource` → `createScriptProcessor(2048,1,1)` → 零增益 `GainNode` → destination（不把麦克风回放出来）；`onaudioprocess` 拷贝当前帧交 `hpVoice.createContinuousVoice.pushFrame`；
+  - 开启提示「连续对话已开启……建议戴耳机，外放可能被回声误打断」；`restoreConn`/`status` 支持 `连续对话中 · 请说…`、`听你说…`、`回复中…（可直接开口打断）`；
+  - `onInterrupt`：`sendJson({type:'stop'})` + `hideApproval()` + `stopPlayback()`（GainNode 25ms 淡出 + 放弃未播）+ `finishCharBubble()` + 清 `voice.transcribing` + 状态「听你说…」；
+  - `onUtterance`：`voice.start{mime:'audio/wav'}` + 64KB base64 分片 `voice.chunk` + `voice.end{mime:'audio/wav'}`，同时继续监听下一轮；
+  - 审批等待（`pendingApproval`）时暂停送入 VAD 帧；关闭开关 / WS 断线 / 按住说话优先时 `disableContinuous()` 断开节点并 `track.stop()`；停止按钮丢弃当前半句但连续监听保持开启；`window.hpVoiceConfig` 可覆盖 `vad`/`prerollMs`。
+- 服务端无需改动（`audio/wav` 已在 STT 后缀表内，WAV 最大 15s ≈1.4MB < `MAX_VOICE_BYTES=15MB`）；新增 WS 用例覆盖「先 stop 再发 audio/wav 语音起新 run」。
+
+**自动化测试**（红测 `e526eaa` → 实现 `6238d21`）：
+- 红测：`test_voice_vad.js`（缺失 voice.js 失败）、`test_voice_wiring.py` 3 条失败；`test_ws_voice.py` 新增用例服务端已支持通过（1 passed）。红测中把两处 maxlen 测试的帧数从会二次重启的 30 帧修正为 12 帧（amend）。
+- 新增 `app/tests/test_voice_vad.js` 12 条：frameRms、encodeWav 头/采样、静音不触发、有效语音 700ms 静音断句、短噪声 discard、maxlen 兜底与复位、回声门限（0.03<0.04 播报期不触发；0.06 触发且开口后按正常门限累计）、reset、ContinuousVoice 静音无输出/自动断句组 WAV（含 preroll）、短噪声不提交+插话 interrupt（每次开口仅一次）+cancel 不补交、maxlen 兜底可续听、默认值。
+- 新增 `app/tests/test_voice_wiring.py` 3 条：index 加载顺序与开关、采集/VAD/audio/wav/打断/麦克风释放接线、连续状态文案与断线关闭连续模式。
+- `test_ws_voice.py` 新增 1 条：`chat → stop → voice.start(audio/wav)/chunk/end → transcript → 新 run`，旧帧无残留、`stop_calls=["run_1"]`、`stt_calls==[(wav,'audio/wav')]`。
+- 结果：非 live **154 passed, 9 deselected**（8.17s）；live **9 passed**（36.02s）；Node 合并（voice_vad/playback/reconnect/mouth_driver/p32_desktop/p33_plugin）**53/53**（新增 12 条）。
+
+**真实浏览器端到端验收**（`/tmp/p42_accept2.py` → `/tmp/p42_result.json`，截图 `/tmp/p42_shots/`，mini 截图 `/tmp/p42_mini.png`）：
+- 环境：Chromium headless-shell（1280×860）+ 8790 真 app.js + 真实 Hermes Gateway + 真实本地 faster-whisper STT + 真实 edge_tts；无 JS 报错、legacyAudio=0。因 headless Chromium 的 `--use-file-for-fake-audio-capture` 输出静音（延续 P2.1 结论），用页面注入 `getUserMedia` 替代：WebAudio `BufferSource→MediaStreamDestination` 合成真实中文语音流（Tingting 合成样本：hello「你好呀，今天过得怎么样？」3.5s；barge「等一下，我想换个话题。」3.59s），仅替代麦克风硬件，采集/VAD/WAV/WS/STT/TTS 全走真实代码。
+- **场景 1（连续开启 → 静默不误触发 → 自动说一轮）**：
+  - 初始 `contBtn` 可用；点击后 `class="btn ghost cont-btn on"`、`aria-pressed=true`、`connHint="连续对话中 · 请说…"`，系统提示含「建议戴耳机」；`getUserMedia` 约束含 `channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true`；采样 ScriptProcessor 2048。
+  - 开启后静置 **1.5s**：`voice.start` 计数 **0**，无消息发出，连接保持连续待机。
+  - 注入 hello：40 个语音帧 / WAV 约 2.9s，`frames: n=439, maxRms=0.1914, speechFrames=40`，首次有声 916.9ms / 首次高能 2914.4ms；自动提交 `voice.start(audio/wav)` + **5 个 `voice.chunk`**（base64 371,440 字符 ≈ WAV 272KB / 2.90s）+ `voice.end(audio/wav)`（发送时刻 5937.1→5940.0ms，同步批量）。
+  - 转写：`voice.end` 后 **860.3ms** 收到 `transcript "你好呀,今天过得怎么样?"`；自动起 run，`assistant.done` 于 16161.9ms「你好呀，主人～我今天一直等着你来聊，挺开心的。你这边过得怎么样？」；**3 个 `tts.segment`**、3 个 TTS `BufferSource`（另有 1 个假麦克风源）全部 `ended`，0 JS 报错；最终 `connHint="连续对话中 · 请说…"`、头像与气泡正常。
+  - 点「连续」关闭：`on` 移除、`aria-pressed=false`、`connHint="已连接 · Hermes"`、`trackStops=1`（麦克风轨道已释放）。
+- **场景 2（播报中回声门限 + 开口插话）**：
+  - 再次开启连续，键入长回复提示「请用五句话说说你今天最想和我分享的一件小事，每句话短一点。」；真实回复 5 句（…；`assistant.done` 于 29784ms）；首个 TTS 源 28434.7ms 开始播放。
+  - **安静回声**：播放中注入同一句 barge 语音但 `gain=0.18`（帧 RMS 峰值 ≈0.033 < 回声门限 0.055，部分帧高于基础门限 0.025）；持续 **1.3s** 后 `stop` 发送数 **0**、`voice.start` 仍为 1、旧 TTS 源继续播放、无新消息 → 回声门限有效，不误打断。
+  - **大声插话**：随后注入 `gain=1.0` 的 barge 语音（真实 RMS ≈0.16），**391.8ms 后**（30417.8ms）发出 `stop`；旧 TTS 源（28434.7ms 起播）被 `stop()`：`stopWhen - ctxNow = 0.030s`（25ms 淡出 + 5ms 余量），实际 `ended` 30452.4ms（停止调用后 **34.6ms**）；GainNode 记录线性淡出到 0.0001；此时 `connHint="听你说…"`、`contBtn` class 含 `on hearing`、旧 run 被服务端停止，无旧段继续播放。
+  - 插话说完自动提交第二段 `audio/wav`：33391.6ms `voice.start`，34191.3ms 收到 `transcript "我想换个话题"`（STT 约 800ms；真实识别省掉了前导「等一下，」，语义保留）；自动起新 run，37891.7ms `assistant.done "好呀，主人想聊什么？"`，新 TTS 源 37213.6→38956.7ms 播完；最终 `connHint="连续对话中 · 请说…"`、`contBtn` 回到 `on` 非 hearing、0 JS 报错。**证明边说边打断 → 自动接下一轮闭环成立**。
+- **场景 3（连续模式手动停止）**：
+  - 键入「再用三句话简短说说你现在的心情，每句都短一点。」，TTS 源 43642.7ms 起播后点「停止」：43902.2ms 发出 `stop`，该源 43902.4ms `stop` 排程 0.030s、43931.6ms `ended`（约 29ms 后）；GainNode ramp 到 0.0001；`connHint` 回到「连续对话中 · 请说…」，`contBtn` 仍 `on`（连续监听保持）。
+  - 最后点关闭：`trackStops=2`（两次开启/关闭各释放一次），`connHint="已连接 · Hermes"`，0 JS 报错。
+- 视觉检查：`/tmp/p42_shots/01_cont_on.png`（连续按钮绿色 + 提示）、`04_tts_playing.png`、`05_barge_stop.png`（开口瞬间按钮橙色 hearing +「听你说…」）、`07_manual_stop_idle.png`；mini `?mini=1` 380×760 截图 `/tmp/p42_mini.png` 输入行 5 控件（输入框 + 麦克风 + 连续 + 发送 + 停止）无溢出。
+
+**结论：P4.2（方案 A）PASS**（红测 `e526eaa` → 实现 `6238d21`；非 live 154 + live 9 绿、Node 53/53；真实 Chromium 假麦克风注入 + 真实 STT/TTS：静默 0 误触发、自动 WAV 提交 STT 0.86s、回声门限安静 1.3s 0 误打断、大声开口 392ms 打断并淡出 30ms、自动转写接新回复、手动停止回连续待机、关闭释放麦克风、0 JS 报错）。新增 D15。
