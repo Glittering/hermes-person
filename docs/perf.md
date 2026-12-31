@@ -134,3 +134,28 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 真实模型长回复补充观测：本轮「5 句小故事」模型 TTFT 8.34s，首个 delta 即含完整短句（<18 字 + 同 delta 带 `\n` 终止符）→ 空闲软切未触发，提交→首声 9.73s 由模型 TTFT 主导（与 P1 同量级）；空闲软切只在「≥18 字长句 + 逗号后停顿 ≥0.8s」时提前首段，连续快流不劣化（上表确定性实验为其实测提前量）。
 
 **结论：P2.2 PASS**（红测 `ef3b05c` → 实现 `fb498d2`）。打断后 13.4ms 静音（门槛 300ms），过期 run 的段一律不播。
+
+## P2.3 音量驱动口型 + 动作强化（2026-12-31）
+
+**自动化测试**：
+- `node --test app/tests/test_mouth_driver.js`：8/8 pass（`mouthDriver` 平滑 α=0.35、迟滞开 0.06 / 关 0.03、冷却 80ms 不狂闪、快流语音 250 帧切换 2–40 次且间隔 ≥80ms、reset/state）。
+- 非 live pytest：`87 passed`（3.22s，新增 `test_mouth_driver.py` node 包装 + `test_catalog_consistency.py` 公开面 5 方法断言 / `mouth.js` 加载顺序 / `--voice` 变量存在）。
+- 全量含 live：`94 passed`（22.97s）。
+
+**浏览器验收（`/tmp/p2_3_accept.py`，真实 Hermes + 真实 edge_tts + 无头 Chromium，`--autoplay-policy=no-user-gesture-required`；提示词：8 句温馨小故事、每句 ≤14 字、分 8 行；页面注入 `mouthDriver.create` wrapper 记录 step/切换、MutationObserver 记录 `#headWrap .head.on` 的 expr 变化、包装 `Audio` 记录 play/pause/ended；截图 `/tmp/p2_3_shots/`）**
+
+| 指标 | 实测 |
+|---|---|
+| 空闲基线（提交前） | 头部 `smile`，`--voice=0`，`#charMotion` scale=1，`breathe:running`；空闲眨眼已出现（t≈3.47s 记录到 `blink`） |
+| 提交 → 首次 `play` | 4285.3ms（模型 TTFT 主导，8 句故事） |
+| 播放段数 | 8 个 `tts.segment` 播放、8 次 `ended`，播放跨度 16887.3ms |
+| Analyser 帧分析 | `mouth_frames_analysed=1014`；`rms_max=0.252`、`rms_mean=0.0405`；`rms>0.06` 的帧 330；开嘴帧 425 |
+| 口型切换统计 | 总切换 **36** 次（全在播放窗口内）：开 18 / 关 18；**最小切换间隔 83.3ms**（≥80ms 冷却）；**2.28 次/秒**（不狂闪；约 1.1 次完整开合循环/秒） |
+| 头部帧交替 | 播放窗口内 expr 序列：`talk / smile / blink …` 交替；`talk_head_switches=46`；播放中共出现 **4 次眨眼**（说话中眨眼保留） |
+| 音量联动 | `--voice` 最大帧间方差 0.168；有 `--voice>0.02` 时 `scale` 实测 1.0004–1.00202（上限 1+0.012×0.168≈1.0020，与理论一致） |
+| 收尾 | `final_voiceVar=0`、`final_scale=1`、`final_translate="0px 0%"`、`final_head=smile`、`breathe:running`、连接提示「已连接 · Hermes」、停止按钮禁用（回 idle） |
+| 页面 JS 报错 | 0；服务端日志 0 WARNING/ERROR |
+
+**目视确认（`/tmp/p2_3_shots/01_talking.png`）**：播放中角色为张嘴 `talk` 帧、状态条显示底表情「思考 thinking · 头部 -10°」、对话区显示 8 行小故事气泡，右侧停止按钮可用。
+
+**结论：P2.3 PASS**（红测 `e2ba0a9` → 实现 `1f1506b`）。嘴型随真实 TTS 音量开合（18 开 / 18 关，最短间隔 83.3ms、2.28 次/秒），停声后 `--voice/scale/translate` 全部归零、底表情恢复非 talk，说话中眨眼与呼吸动画保留。无新增 D/F 决策。
