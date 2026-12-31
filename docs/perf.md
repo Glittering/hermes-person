@@ -224,3 +224,32 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 **Verdict**：语音全链路 16 项全 true + 打断 6 项全 true → `GATE P2 BROWSER ACCEPT: PASS`（结果 JSON `/tmp/gate_p2_result.json`）。
 
 **结论：Gate P2 PASS**（P2.1–P2.4 全部节点 + 全量测试 + 语音全链路端到端 + D4/D5/D6 复核通过，新增 D7）。
+
+
+## P3.1 工具细分表演 + 审批展示（2026-12-31）
+
+**自动化测试**：
+- 非 live：`pytest app/tests -q -m "not live"` → **118 passed, 8 deselected**（5.92s；新增 `test_p31_approval.py` 13 条 + `test_ws_approval.py` 6 条）。
+- live：`pytest app/tests -q -m "live"` → **8 passed**（新增 `test_p31_live.py`：真实 gateway → 写 `tmp_path/AGENTS.md` 触发 `approval.request` → `resolve_approval(deny, prompt_id, execution_generation)` → `tool.completed(error=True)` → `run.completed` → 文件未创建）。
+- node：`test_reconnect.js` **7/7 pass**、`test_mouth_driver.js` **8/8 pass**。
+
+**浏览器端到端验收（`/tmp/p31_accept.py`，真实 8790 新代码进程 + 真实 Hermes Gateway + headless Chromium CDP，注入 WebSocket 记录 `__wslog`/`__wssent`、`#statusAct` 日志 `__actLog`、`#headWrap` 表情日志 `__headLog`；截图 `/tmp/p31_shots/`；结果 `/tmp/p31_result.json`）**
+
+| 场景 | 实测结果 |
+|---|---|
+| 服务健康 | `/api/health` **351.9ms**；`hello.ok.catalog.tool_moves` 10 项 |
+| A. 受保护指令文件写入（`round1/AGENTS.md`）→ 拒绝 | 真实 `approval.request`：`request_id=9155161d4250481890e7018aa9e5e3eb`、`execution_generation=1`、`choices=["once","deny"]`；审批条 desc 含 `AGENTS.md` 警告、cmd 为 `write_file (new file) …/AGENTS.md` diff、中文按钮「允许本次」「拒绝」；同帧 `rig {act:"tilt"}`、状态条「动作：歪头」；点拒绝 → `approval.respond{choice:"deny", request_id=prompt_id}` → resolved **11.6ms**；随后 `tool.completed(error=True)`、系统气泡「已拒绝操作」、角色回复写入被拦截、审批条隐藏、文件未创建、run 回 idle、conn「已连接 · Hermes」（截图 `01_approval_request.png`、`02_denied_result.png`） |
+| B. 再触发 → 允许本次（全新 Hermes 会话） | 审批条可见；点「允许本次」→ `approval.respond{choice:"once"}` → resolved **8.3ms**；工具行短暂显示「工具完成：write_file · 0.0s」；系统气泡「已允许本次操作」、角色回复「完成」；文件 `round2/AGENTS.md` 已写盘且内容含 `p31 probe`；审批条隐藏、idle（截图 `03_allowed_result.png`） |
+| C. `terminal` 工具 → 细分动作 | `tool.started terminal` 同帧 `rig {act:"lean"}`、状态条「动作：凑近」，工具行「工具完成：terminal · 0.0s」（截图 `04_terminal_lean.png`） |
+| D. `read_file` 工具 → 细分动作 | `tool.started read_file` 同帧 `rig {act:"peek"}`、状态条「动作：探头」，工具行「工具运行中：read_file · AGENTS.md」（截图 `05_readfile_peek.png`） |
+| E. 审批等待中点停止（全新 Hermes 会话） | 审批条可见 → 点「停止」→ 收到 `approval{phase:"closed"}`（`resolved` 次数 0）、审批条隐藏、文件 `round3/AGENTS.md` 未创建、run 回 idle、conn「已连接 · Hermes」（截图 `06_approval_pending_before_stop.png`、`07_after_stop.png`） |
+| 稳定性 | 页面 JS 报错 0；拼接三段服务端日志 WARNING/ERROR/Traceback 0 行 |
+
+**Verdict**：`/tmp/p31_result.json` 40 项全 `true` → `P3.1 BROWSER ACCEPT: PASS`。
+
+**验收中发现与处理**：
+- 首两次运行失败均非产品缺陷：同一 Hermes session `hermes-person-web` 中场景 A 拒绝后，模型在场景 B 直接拒绝再写「同类文件」（`assistant.done`：「还是不行，系统不允许写入这个文件」/「这个文件是代理的说明文件，写入被系统保护着」），导致无 `approval.request` 超时。处理：验收脚本对 B/E 用 `P31_SESSION` 独立 `session_id` 重启 8790（`/tmp/p31_serve.py` 包装仅替换 `settings.session_id`），A/C/D 共用会话；产品代码与 Hermes 全局配置未改。
+- 场景 C/D 采用 `tool.started` 同帧抓 `rig` + `#statusAct` 文本日志，避免工具行 2.5s 自动隐藏造成采样遗漏。
+- live 用例 `test_p31_live.py` 原先固定 `session_id="hermes-person-p31-live"`，多次运行后同样被该会话里上次被拒的历史影响而失败（未产生 `approval.request`）；改为每次 `uuid` 独立 session（提交 `9b51916`），复跑 live **8 passed**（28.25s）。
+
+**结论：P3.1 PASS**（红测 `baf4168` → 实现 `bc9f5a9` → live 测试会话隔离修复 `9b51916`；docs 同步提交）。新增 D8。

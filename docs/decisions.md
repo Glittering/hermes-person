@@ -43,6 +43,19 @@
 - 证据：红测 `b91973b`（4 failed）→ 实现 `2622772`（4 passed）；全量 99 non-live + 7 live 全绿；Gate P2 复测**全新 8790 进程第一次按住说话：松手→transcript 462.7ms**（另一次 529.8ms），文本相似度 1.0。
 - 备注：`app/tests/conftest.py` autouse fixture 默认设 `HERMES_PERSON_STT_WARMUP=0`，避免既有 `with TestClient(app)` 用例在测试里真的加载模型；预热用例自行打开并替身 `stt.warm_up`。
 
+## D8（P3.1 定稿，2026-12-31）：审批响应体兼容 session-authority 与 legacy；受保护 AGENTS.md 作为确定性审批触发器
+
+- 背景/证据：
+  - 本机 `approval.context._get_approval_config()` 默认 `mode: "smart"`，`approval/smart.py` 用辅助 LLM 裁决，普通 `rm -rf /tmp/...`、`chmod 777 /tmp/...` 被自动 APPROVE，探针多次无 `approval.request`。
+  - 确定性触发（不改 `~/.hermes` 全局配置）：让 Hermes `write_file` 写受保护指令文件名 `AGENTS.md`（`tools/builtin/files/guards.py` `_PROTECTED_INSTRUCTION_BASENAMES` 的 always-ask 门），只写 `/tmp` 临时路径。
+  - 真实探针 `run_63aa145931564306b4b3924b0040b4c3`：收到 `approval.request`（字段含 `prompt_id`、`execution_generation`、`choices`、`command`、`description`、`file_diff`，**无** `request_id`）；GET run 为 `waiting_for_approval`；legacy body `{choice}` 得 400 `invalid_params`；按 `{"request_id": prompt_id, "execution_generation": 1, "choice": "deny"}` → 200 `{"run_id", "status":"resolved", "prompt_id"}`；authority 模式下之后不再发 `approval.responded`，而是 `tool.completed(error=True)` → delta → `run.completed`。
+  - 源码：`gateway/platforms/api_server_runs.py::_handle_run_approval` 在 `session_authority is not None` 时走 `gateway/platforms/api_server_authority_runs.py::respond_run`，要求 body 键集合严格等于 `{request_id, execution_generation, choice}`；非 authority 走 legacy。
+- 决定：
+  - `app/hermes_runs.py::resolve_approval(client, run_id, *, choice, request_id=None, execution_generation=None)`：`execution_generation` 为 int（非 bool）时发严格 `{"request_id": request_id or "", "execution_generation": gen, "choice": choice}`；否则发 `{"choice": choice}`（可带 `request_id`）。非 2xx 抛 `RunsAPIError(..., status_code)`。
+  - `app/director.py`：`approval.request` 的 WS `request_id` 取事件 `prompt_id || request_id`；同时下发 `rig{act:"tilt"}`。`resolved`/`approval.responded` 去重；`stop`/`error`/终态关闭 pending（`closed`）。
+  - `app/server.py`：`approval.respond` 校验 pending / request_id / 允许选项；校验失败或上游异常发 `approval{phase:"error", message}`，**保留 pending 可重试**（如 409）；成功后清 pending 并广播 `resolved`。
+- 验收隔离备注：同一 Hermes session 内被拒后，模型会带着“同类文件写入被系统拦下”的历史拒绝重试，导致后续场景不触发 `approval.request`；P3.1 浏览器验收脚本对 A/C/D 与 B、E 分别使用全新 Hermes 会话（`/tmp/p31_serve.py` 仅替换 `settings.session_id`，不改产品代码/`app/run.sh`/全局配置）。产品本身仍使用固定 `hermes-person-web` 会话。
+
 ## F1（P1.1，2026-12-31）：pytest 用 `uv run --with pytest` 叠在 Hermes venv python 上跑
 
 - 证据：8 个 Hermes venv python 全都没有 pytest；`uv run --python "$HERMES_PY" --with pytest` 以 overlay 方式工作（实测 pytest 9.2.0 + fastapi 0.133.1 + httpx 0.28.1 + speech.transcription 同时可 import），不改 Hermes venv。
