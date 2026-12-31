@@ -35,6 +35,14 @@
 - 证据：T0.7 首次跑 FAIL——faster-whisper base 转写 short_10「你好呀,今天開心嗎?」、long_50「其實…」为繁体（相似度 0.75 / 0.724）；`stt.local.initial_prompt` 提示简体实测无效（输出不变）。用 opencc t2s 归一后相似度 1.0 / 1.0 / 0.966。
 - 决定：vendor `opencc-python-reimplemented 0.1.7`（Apache-2.0）到 `app/vendor/opencc`（1.2MB 纯 python）；P2.1 `stt.py` 在 `transcribe_audio` 返回后 `OpenCC('t2s').convert(transcript)`；不改 Hermes 全局配置。
 
+## D7（Gate P2 定稿，2026-12-31）：本地 STT 模型在服务启动时后台预热
+
+- 背景：Gate P2 在**全新启动**的 8790 进程上跑语音全链路，第一次按住说话「松手→transcript」实测 **2624.2ms**，超过 P2.1 验收门槛 2s。
+- 根因：Hermes `transcriber.py` 的 faster-whisper 本地模型是懒加载单例（`_get_or_load_local_model`），冷进程首次转写要先加载模型（约 2.2s）；已热进程直连 WS 复测同一样本仅 **393.4ms**（`voice.end`→`transcript`），确认不是 MediaRecorder/上传/转写逻辑慢。Hermes 默认 `unload_after_idle_seconds=0`（不自动卸载），预热一次后本进程常驻。
+- 决定：`app/stt.py` 新增 `warm_up()`（0.3s 16k 静音 WAV 走一遍 `transcribe_bytes` 全链路，失败只记 warning 返回 False）；`app/server.py` FastAPI `lifespan` 启动时 `asyncio.create_task(asyncio.to_thread(stt_mod.warm_up))` 后台预热，不阻塞 HTTP/WS 就绪；环境变量 `HERMES_PERSON_STT_WARMUP=0` 可关。
+- 证据：红测 `b91973b`（4 failed）→ 实现 `2622772`（4 passed）；全量 99 non-live + 7 live 全绿；Gate P2 复测**全新 8790 进程第一次按住说话：松手→transcript 462.7ms**（另一次 529.8ms），文本相似度 1.0。
+- 备注：`app/tests/conftest.py` autouse fixture 默认设 `HERMES_PERSON_STT_WARMUP=0`，避免既有 `with TestClient(app)` 用例在测试里真的加载模型；预热用例自行打开并替身 `stt.warm_up`。
+
 ## F1（P1.1，2026-12-31）：pytest 用 `uv run --with pytest` 叠在 Hermes venv python 上跑
 
 - 证据：8 个 Hermes venv python 全都没有 pytest；`uv run --python "$HERMES_PY" --with pytest` 以 overlay 方式工作（实测 pytest 9.2.0 + fastapi 0.133.1 + httpx 0.28.1 + speech.transcription 同时可 import），不改 Hermes venv。

@@ -192,3 +192,35 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 **已知边界**：服务进程被 kill -9 重启后内存里的 run 缓冲丢失，进行中的 run 只能 `resume.miss` 降级（Hermes 侧 run 仍在网关继续，但本服务无法定位 last_seq）——验收场景（idle 时重启）不受影响；空闲时断线无需 resume，仅重连 + hello；超过 200 帧的长回复若丢失窗口超过上限会以 `truncated=true` 回放剩余部分（当前正常回复远小于 200 帧）。
 
 **结论：P2.4 PASS**（红测 `44c9dd7` → 实现 `0d50460`）。无新增 D/F 决策（协议表已同步 docs/开发计划.md §3.2）。
+
+
+## Gate P2 整体验收（2026-12-31）
+
+**自动化测试（全量）**：
+- `pytest app/tests -q -m "not live"`：**99 passed, 7 deselected**（5.64s；比 P2.4 的 95 多 4 条 = `test_stt_warmup.py`）。
+- `pytest app/tests -q -m "live"`：**7 passed, 99 deselected**（18.52s）。
+- `node --test app/tests/test_reconnect.js`：**7/7 pass**；`node --test app/tests/test_mouth_driver.js`：**8/8 pass**。
+
+**Gate P2 发现并修复的问题（D7）**：
+- 全新启动 8790 后第一次按住说话：松手→transcript **2624.2ms**（>2s 门槛）。根因 = 冷进程首次转写加载 faster-whisper 模型；热进程同路径复测 **393.4ms**。
+- 修复：`stt.warm_up()`（0.3s 静音 WAV 走全链路）+ FastAPI `lifespan` 后台预热（红测 `b91973b` → 实现 `2622772`）。修复后全新进程第一次按住说话：**462.7ms**（复测 529.8ms），相似度 1.0。
+
+**浏览器端到端验收（`/tmp/gate_p2_accept.py`，真实 8790 进程 + 真实 Hermes + 真实 faster-whisper STT + 真实 edge_tts，headless Chromium CDP；样本 = edge_tts 合成「请用三句话描述春天。」2.88s WAV，经注入的 WebAudio `BufferSource→MediaStreamDestination` 顶替麦克风，MediaRecorder/切片/上传/STT/气泡/TTS/口型全走真实代码；截图 `/tmp/gate_p2_shots/`）**
+
+| 指标 | 实测 |
+|---|---|
+| 按住→录音态（`rec` 类 + 听你说… + 动作：凑近 / 无语 speechless） | **42.4ms**；1.45s 时 act 动画结束回「头部 -10°」但 emote 仍 speechless（设计如此：lean 动 1s，emote 保持） |
+| 录音上传 | 3.25s 按住 → 11 个 `voice.chunk`，base64 共 57,304 字符；`voice.end` 后服务端转写 |
+| **STT 延迟（松手→transcript final）** | **462.7ms**（门槛 ≤2000ms）；文本「请用三句话描述春天。」相似度 **1.0** |
+| 用户气泡 = 转写文本 | 是（`请用三句话描述春天。`），随后自动起 run（`思考中… 动作：托腮思考 / 思考 thinking`） |
+| **首声延迟（transcript→首个 tts.segment）** | **3976.7ms**（Hermes LLM 首句输出主导；P2.3 文字链路 submit→首声 4285.3ms 同量级） |
+| **首声延迟（transcript→首个 audio play）** | **3977.7ms**（segment 就绪→开播仅 1.0ms）；松手→首声合计 4440.4ms |
+| 逐句 TTS | 3 句 3 段（`春天温柔地来临，花草先睁开了眼。` / `阳光变得暖和，风带着泥土的清香。` / `整片世界都像刚睡醒，慢慢开始起舞。`），plays=3 / ends=3，播放跨度 12,636.3ms |
+| 口型（音量驱动） | 采样 758 帧；rms max 0.232 / mean 0.0574；嘴开合切换 30 次（15 开 / 15 关）；最小间隔 82.0ms；2.61 次/秒；播放中 talk 头部切换 38 次；眨眼 3 次；`--voice` 峰值 0.183、scale 峰值 1.0022；结束后 `--voice=0 / scale=1 / translate="0px 0%"`、head=smile |
+| 表演/状态 | status 序列 thinking → speaking → idle；rig：`act: think` → `act: nod`；录音时本地 `act: lean` + `emote: speechless` |
+| **打断延迟（长回复第 2 段播放中点停止）** | 8 句故事已出 7 个 segment、已播 2 段时点击停止：**点击→pause 事件 0.2ms**（门槛 ≤300ms）；2.2s 后 `paused=true`、停止后新播放 0 次、head=neutral、`--voice=0 / scale=1`、conn=已连接 · Hermes、停止按钮禁用 |
+| 稳定性 | 页面 JS 报错 0；服务端日志 WARNING/ERROR/Traceback 0 行 |
+
+**Verdict**：语音全链路 16 项全 true + 打断 6 项全 true → `GATE P2 BROWSER ACCEPT: PASS`（结果 JSON `/tmp/gate_p2_result.json`）。
+
+**结论：Gate P2 PASS**（P2.1–P2.4 全部节点 + 全量测试 + 语音全链路端到端 + D4/D5/D6 复核通过，新增 D7）。
