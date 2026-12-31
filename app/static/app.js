@@ -119,22 +119,26 @@
     }
   }
 
-  /* ---------------- 按句 TTS 播放队列（P1.5） ----------------
+  /* ---------------- 按句 TTS 播放队列（P1.5 + P2.2） ----------------
    * tts.segment 按 seq 入队 → new Audio(url) 顺序播放；
    * onplay → rig.setTalking(true)（talk 嘴型帧，跨句保持），onended → 下一句；
-   * 队列空 → setTalking(false) + 发 playback.done{run_id} 让服务端收尾（nod + idle）。 */
+   * 队列空 → setTalking(false) + 发 playback.done{run_id} 让服务端收尾（nod + idle）。
+   * P2.2 只播当前 run 的段：curRunId 来自 status；被本地 stop/新消息/按住说话打断的 run 记入
+   * bannedRunId，它迟到的 tts.segment 一律丢弃；stopPlayback 同步 pause() 立即静音。 */
   let audioQueue = [];
   let currentAudio = null;
-  let playRunId = null;
+  let playRunId = null;         // 当前播放/排队归属的 run
+  let curRunId = null;          // 服务端 status 告知的当前 run
+  let bannedRunId = null;       // 被用户打断的 run：迟到段一律不播
   let playCount = 0;            // 本轮已开始播放的段数（含播放失败的）
 
   function onTtsSegment(msg) {
     if (!msg || !msg.url) return;
-    if (!playRunId) {
-      playRunId = msg.run_id || null;
-    } else if (msg.run_id && msg.run_id !== playRunId && !currentAudio && audioQueue.length === 0) {
-      playRunId = msg.run_id; playCount = 0;   // 迟到的新一轮
+    const rid = msg.run_id || null;
+    if (rid && (rid === bannedRunId || (curRunId && rid !== curRunId) || (playRunId && rid !== playRunId))) {
+      return;                     // 过期 / 非当前 run 的段：丢弃，不播
     }
+    if (!playRunId) playRunId = rid;
     audioQueue.push(msg);
     if (!currentAudio) playNext();
   }
@@ -168,6 +172,8 @@
   }
 
   function stopPlayback() {
+    const abandoned = playRunId || curRunId;
+    if (abandoned) bannedRunId = abandoned;      // 它迟到的 tts.segment 之后一律不播
     audioQueue = [];
     if (currentAudio) {
       const a = currentAudio;
@@ -319,6 +325,7 @@
         setConn('已连接 · Hermes');
         break;
       case 'status':
+        if (msg.run_id) curRunId = msg.run_id;
         setBusy(msg.state !== 'idle');
         if (msg.state === 'thinking') setConn('思考中…');
         else if (msg.state === 'speaking') setConn('回复中…');

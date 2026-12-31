@@ -34,7 +34,7 @@ from app.hermes_runs import (
     stream_events,
 )
 from app.stt import transcribe_bytes
-from app.tts import SentenceStream, synthesize
+from app.tts import IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, synthesize
 
 log = logging.getLogger("hermes_person.server")
 
@@ -108,30 +108,62 @@ async def get_tts(name: str):
 # ====================================================================== WS 会话
 
 class _RunTTS:
-    """一轮 run 的按句 TTS 流水线：增量断句 → 并发合成（≤2）→ 按 seq 有序发 tts.segment。
+    """一轮 run 的按句 TTS 流水线：增量断句（终止符立即吐句 + 空闲软切）→ 并发合成（≤2）→ 按 seq 有序发 tts.segment。
 
+    - P2.2：IncrementalSplitter + 后台空闲定时器：缓冲里最后一个软停顿符之前 ≥ IDLE_MIN_LEN 字、
+      且距上次 delta ≥ IDLE_S 秒没新内容 → 提前切出合成，不等终止符（降低首声延迟）。
     - seq 在句子派发时分配；合成完成可能乱序，必须等下一个待发 seq 就绪才往前发。
     - 失败的句子记 None 占位（跳过但不堵后面的 seq）。
-    - 生成代号 gen 与 ChatSession._gen 不一致时（stop/新消息）结果一律丢弃，不再发给前端。
+    - 生成代号 gen 与 ChatSession._gen 不一致时（stop/新消息/按住说话）结果一律丢弃；
+      cancel() 取消全部在途合成与空闲定时器并清空待发队列。
     """
+
+    IDLE_S = IDLE_FLUSH_S
+    MIN_LEN = IDLE_MIN_LEN
 
     def __init__(self, session: "ChatSession", run_id: str | None, gen: int):
         self.session = session
         self.run_id = run_id
         self.gen = gen
-        self.stream = SentenceStream()
+        self.splitter = IncrementalSplitter(idle_s=self.IDLE_S, min_len=self.MIN_LEN)
         self.next_seq = 0
         self.next_send = 0
         self.ready: dict[int, dict | None] = {}
         self.tasks: set[asyncio.Task] = set()
         self.sent = 0
         self._pump_lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._ticker: asyncio.Task | None = asyncio.create_task(
+            self._idle_loop(), name=f"hermes-person-tts-idle-{gen}-{run_id}"
+        )
 
     def feed(self, delta: str) -> None:
-        self._dispatch(self.stream.feed(delta))
+        self._dispatch(self.splitter.feed(delta))
+        self._wake.set()
 
     def flush(self) -> None:
-        self._dispatch(self.stream.flush())
+        self._dispatch(self.splitter.flush())
+
+    async def _idle_loop(self) -> None:
+        """空闲软切定时器：等 splitter 的空闲窗口到点就 tick 一次并派发。"""
+        try:
+            while True:
+                rem = self.splitter.idle_remaining()
+                if rem is None:
+                    self._wake.clear()
+                    await self._wake.wait()
+                    continue
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=rem)
+                    continue                      # 有新 delta：重新计算空闲窗口
+                except asyncio.TimeoutError:
+                    pass
+                self._dispatch(self.splitter.tick())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("TTS 空闲切句定时器异常: %s: %s", type(exc).__name__, exc)
 
     def _dispatch(self, sentences: list[str]) -> None:
         for sentence in sentences:
@@ -144,6 +176,14 @@ class _RunTTS:
             task = asyncio.create_task(self._synth(seq, sentence), name=f"hermes-person-tts-{self.gen}-{seq}")
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+
+    def cancel(self) -> None:
+        """stop / 新消息 / 按住说话：清空待发队列，取消在途合成与空闲定时器。"""
+        self.ready.clear()
+        for task in list(self.tasks):
+            task.cancel()
+        if self._ticker is not None and not self._ticker.done():
+            self._ticker.cancel()
 
     async def _synth(self, seq: int, text: str) -> None:
         segment: dict | None
@@ -178,8 +218,17 @@ class _RunTTS:
                 self.sent += 1
                 await self.session.send(segment)
 
+    async def _stop_ticker(self) -> None:
+        ticker, self._ticker = self._ticker, None
+        if ticker is not None and not ticker.done():
+            ticker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ticker
+
     async def finish(self) -> int:
         """等全部合成任务收尾并返回实际发出的段数（用于判断是否需要等前端 playback.done）。"""
+        await self._stop_ticker()
+        self.flush()                      # 幂等：_run 已在 run.completed 前 flush 过
         tasks = list(self.tasks)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -271,11 +320,10 @@ class ChatSession:
                 await stop_run(self.client, run_id)
 
     def _cancel_tts(self) -> None:
-        """取消当前轮还没完成的合成任务（stop / 新消息打断时调）。"""
+        """取消当前轮还没完成的合成任务 / 空闲切句定时器，清空待发队列（stop / 新消息打断时调）。"""
         tts, self._tts = self._tts, None
         if tts is not None:
-            for task in list(tts.tasks):
-                task.cancel()
+            tts.cancel()
 
     # ---------------------------------------------------------- 用户动作
 
@@ -402,10 +450,12 @@ class ChatSession:
             if gen == self._gen:
                 self.run_id = None
                 if tts is not None:
-                    self._tts = None
+                    # 保持 self._tts 指向 tts 直到 finish 结束：期间 stop/新消息能取消在途合成
                     delivered = await tts.finish()
+                    if self._tts is tts:
+                        self._tts = None
                     # 一条都没合成出来（全失败/空回复）：不等前端 playback.done，直接收尾
-                    if delivered == 0 and self.director.state == "speaking":
+                    if gen == self._gen and delivered == 0 and self.director.state == "speaking":
                         await self.send_many(self.director.on_playback_done(run_id))
         except asyncio.CancelledError:
             raise

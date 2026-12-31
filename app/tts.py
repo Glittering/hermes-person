@@ -11,9 +11,10 @@ import hashlib
 import logging
 import os
 import shlex
+import time
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from app.config import Settings, get_settings
 
@@ -88,6 +89,77 @@ def split_sentences(text: str) -> list[str]:
         return []
     st = SentenceStream()
     return st.feed(text) + st.flush()
+
+
+# ---------------------------------------------------------------- P2.2 增量切句（空闲软切）
+
+IDLE_FLUSH_S = 0.8
+IDLE_MIN_LEN = 18
+
+
+class IncrementalSplitter:
+    """P2.2 增量切句器（SentenceStream 的超集，供 _RunTTS 流式使用）：
+
+    - feed(delta)：遇终止符立即吐句（与 split_sentences 一次性切分结果一致）；
+    - tick(now=...)：缓冲中最后一个软停顿符（，,、：:）及之前的部分 ≥ min_len 字，且距上次 delta
+      ≥ idle_s 没有新内容 → 在该软停顿符处先切一刀提前合成（减少首声延迟）；
+    - flush()：流终吐残尾；
+    - idle_remaining()：距离下一次可空闲切句还要等多少秒（无候选时 None），供后台定时器用。
+    """
+
+    def __init__(self, *, idle_s: float = IDLE_FLUSH_S, min_len: int = IDLE_MIN_LEN,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.idle_s = idle_s
+        self.min_len = min_len
+        self._clock = clock
+        self._buf = ""
+        self._last_delta = clock()
+
+    def feed(self, delta: str) -> list[str]:
+        if not delta:
+            return []
+        self._buf += delta
+        self._last_delta = self._clock()
+        out: list[str] = []
+        while True:
+            j = _cut_index(self._buf)
+            if j < 0:
+                break
+            piece = self._buf[:j]
+            self._buf = self._buf[j:]
+            out.extend(s for s in _split_long(piece) if s.strip())
+        return out
+
+    def _soft_cut(self) -> int:
+        """缓冲中最后一个软停顿符的下标；没有返回 -1。"""
+        return max(self._buf.rfind(ch) for ch in SOFT_BREAK)
+
+    def idle_remaining(self) -> Optional[float]:
+        if not self._buf:
+            return None
+        idx = self._soft_cut()
+        if idx < 0 or idx + 1 < self.min_len:
+            return None
+        return max(0.0, self._last_delta + self.idle_s - self._clock())
+
+    def tick(self, now: Optional[float] = None) -> list[str]:
+        if not self._buf:
+            return []
+        now = self._clock() if now is None else now
+        if now - self._last_delta + 1e-9 < self.idle_s:
+            return []
+        idx = self._soft_cut()
+        if idx < 0 or idx + 1 < self.min_len:
+            return []
+        prefix, rest = self._buf[: idx + 1], self._buf[idx + 1:]
+        self._buf = rest
+        return [s for s in _split_long(prefix) if s.strip()]
+
+    def flush(self) -> list[str]:
+        rest, self._buf = self._buf, ""
+        if not rest:
+            return []
+        return [s for s in _split_long(rest) if s.strip()]
 
 
 # ---------------------------------------------------------------- 合成缓存
