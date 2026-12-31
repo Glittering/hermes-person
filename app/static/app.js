@@ -22,6 +22,7 @@
   const sendBtn = $('sendBtn');
   const stopBtn = $('stopBtn');
   const voiceBtn = $('voiceBtn');
+  const contBtn = $('contBtn');
   const connHint = $('connHint');
   const toolLine = $('toolLine');
   const toolText = $('toolText');
@@ -161,16 +162,23 @@
     for (let i = 0; i < btns.length; i++) btns[i].disabled = false;
   }
 
+  function speakingConnLabel() {
+    return cont.enabled ? '回复中…（可直接开口打断）' : '回复中…';
+  }
+
   function restoreConn() {
     if (voice.recording) { setConn('听你说…（松开发送）'); return; }
+    if (cont.enabled && cont.speaking) { setConn('听你说…'); return; }
     if (voice.transcribing) { setConn('识别中…'); return; }
     if (pendingApproval) { setConn('等待你确认…'); return; }
+    if (cont.enabled) { setConn('连续对话中 · 请说…'); return; }
     if (curState === 'thinking') setConn('思考中…');
-    else if (curState === 'speaking') setConn('回复中…');
+    else if (curState === 'speaking') setConn(speakingConnLabel());
     else setConn('已连接 · Hermes');
   }
 
   function showApproval(msg) {
+    cancelContinuousSpeech();
     const choices = (Array.isArray(msg.choices) && msg.choices.length) ? msg.choices.slice() : ['once', 'deny'];
     pendingApproval = { request_id: msg.request_id || '', choices: choices };
     approvalDesc.textContent = msg.description || '需要你确认一个操作';
@@ -562,6 +570,7 @@
   }
 
   function beginVoice() {
+    if (cont.enabled || cont.pending) disableContinuous();   // 按住说话优先：先退出连续监听
     if (voice.recording || voice.pending) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) { addSys('还没连上服务，请稍候再试…'); return; }
     unlockAudio();                // 按住说话也是用户手势：顺便解锁 AudioContext
@@ -580,7 +589,7 @@
           stream.getTracks().forEach(function (t) { t.stop(); });
           voice.pending = false;
           setVoiceUI('idle');
-          setConn('已连接 · Hermes');
+          restoreConn();
           return;
         }
         let mr = null;
@@ -615,7 +624,7 @@
         voice.pressed = false;
         addSys('无法使用麦克风：' + (err && err.name ? err.name : String(err)));
         setVoiceUI('idle');
-        setConn('已连接 · Hermes');
+        restoreConn();
       });
   }
 
@@ -641,6 +650,214 @@
     });
   }
 
+  /* ---------------- 连续对话（P4.2） ----------------
+   * 开关 contBtn：长按语音按钮旁的「连续」；开启后长按麦克风常驻（getUserMedia + WebAudio ScriptProcessor
+   * 采 PCM 帧）→ hpVoice.createContinuousVoice 能量 VAD 自动断句：连续开口 160ms 确认开始，静音 700ms
+   * 且累计语音 ≥800ms 自动编码 audio/wav 走现有 voice.start/chunk/end 协议（单段 ≤15s 兜底）。
+   * 播报/思考/识别中持续监听：VAD 起始门限 ×2.2 防回声误触发；真正开口（onInterrupt）立即发 stop +
+   * 本地 stopPlayback() 淡出静音 + 进入本段收录，说完自动提交，实现自然插话。关闭开关/断线/按住说话
+   * 优先时 disableContinuous() 停轨释放麦克风并取消未提交录音。 */
+  function voiceConfig() {
+    const c = (typeof window !== 'undefined' && window.hpVoiceConfig) || null;
+    return (c && typeof c === 'object') ? c : {};
+  }
+
+  const cont = {
+    enabled: false, pending: false, token: 0,
+    stream: null, source: null, processor: null, sink: null,
+    voice: null, speaking: false, sampleRate: 0, hintShown: false,
+  };
+
+  function setContUI() {
+    if (!contBtn) return;
+    const on = !!cont.enabled;
+    contBtn.classList.toggle('on', on);
+    contBtn.classList.toggle('hearing', !!(on && cont.speaking));
+    contBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    contBtn.title = on ? '关闭连续对话' : '连续对话（免按住，自动断句；她说话时开口即可打断）';
+  }
+
+  function isAssistantActive() {
+    return !!(busy || runActive || curState !== 'idle' || voice.transcribing ||
+              playCount > 0 || currentAudio || audioQueue.length ||
+              (playbackEngine && !playbackEngine.isIdle()));
+  }
+
+  function cancelContinuousSpeech() {
+    if (cont.voice) {
+      try { cont.voice.cancel(); } catch (e) { /* 忽略 */ }
+    }
+    if (cont.speaking) {
+      cont.speaking = false;
+      setContUI();
+    }
+  }
+
+  function onContinuousInterrupt() {
+    // 播报/思考/识别中用户开口：立即打断服务端 run + 本地淡出静音 + 清掉未播队列
+    sendJson({ type: 'stop' });
+    hideApproval();
+    stopPlayback();
+    finishCharBubble();
+    voice.transcribing = false;
+    setVoiceUI('idle');
+    setConn('听你说…');
+    if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+  }
+
+  function onContinuousState(state) {
+    if (!cont.enabled) return;
+    if (state === 'speaking') {
+      cont.speaking = true;
+      setContUI();
+      setConn('听你说…');
+      if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+    } else {
+      cont.speaking = false;
+      setContUI();
+      restoreConn();
+    }
+  }
+
+  function sendContinuousUtterance(wavBytes, meta) {
+    if (!cont.enabled) return;
+    if (!sendJson({ type: 'voice.start', mime: 'audio/wav' })) {
+      voice.transcribing = false;
+      addSys('还没连上服务，这段语音没发出去');
+      restoreConn();
+      return;
+    }
+    sendVoiceBytes(wavBytes);
+    sendJson({ type: 'voice.end', mime: 'audio/wav' });
+    voice.transcribing = true;
+    setConn('识别中…');
+    if (window.console && console.debug) {
+      console.debug('连续语音提交', meta && meta.reason, meta && meta.durationMs, wavBytes.length);
+    }
+  }
+
+  function enableContinuous() {
+    if (cont.enabled || cont.pending) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) { addSys('还没连上服务，请稍候再试…'); return; }
+    if (voice.recording || voice.pending) return;
+    unlockAudio();
+    const ctx = ensureAudioGraph();
+    const createProc = ctx && (ctx.createScriptProcessor || ctx.createJavaScriptNode);
+    if (!ctx || !createProc || !window.hpVoice || typeof window.hpVoice.createContinuousVoice !== 'function') {
+      addSys('当前浏览器不支持连续语音');
+      return;
+    }
+    cont.pending = true;
+    const myToken = ++cont.token;
+    setConn('准备麦克风…');
+    navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+      .then(function (stream) {
+        if (!cont.pending || cont.token !== myToken) {
+          stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+          return;
+        }
+        cont.pending = false;
+        cont.stream = stream;
+        cont.enabled = true;
+        const vcfg = voiceConfig();
+        try {
+          const src = ctx.createMediaStreamSource(stream);
+          const proc = createProc.call(ctx, 2048, 1, 1);
+          const sink = ctx.createGain();
+          sink.gain.value = 0;                  // 只借道拉取音频处理，不把麦克风回放到扬声器
+          const engine = window.hpVoice.createContinuousVoice({
+            sampleRate: ctx.sampleRate,
+            vad: vcfg.vad || {},
+            prerollMs: (typeof vcfg.prerollMs === 'number') ? vcfg.prerollMs : undefined,
+            isAssistantBusy: isAssistantActive,
+            onInterrupt: onContinuousInterrupt,
+            onStateChange: onContinuousState,
+            onUtterance: sendContinuousUtterance,
+          });
+          cont.source = src; cont.processor = proc; cont.sink = sink;
+          cont.voice = engine; cont.sampleRate = ctx.sampleRate;
+          proc.onaudioprocess = function (ev) {
+            if (!cont.enabled || !cont.voice) return;
+            if (pendingApproval) return;        // 审批等待期间暂停识别，避免误抢答/打断
+            let input = null;
+            try { input = ev.inputBuffer.getChannelData(0); } catch (e) { return; }
+            if (!input || !input.length) return;
+            cont.voice.pushFrame(new Float32Array(input));   // 拷贝当前帧（底层 buffer 会复用）
+          };
+          src.connect(proc);
+          proc.connect(sink);
+          sink.connect(ctx.destination);
+        } catch (err) {
+          try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+          cont.enabled = false; cont.stream = null;
+          setContUI();
+          addSys('无法启动连续对话：' + (err && err.message ? err.message : String(err)));
+          restoreConn();
+          return;
+        }
+        try {
+          if (ctx.state === 'suspended') {
+            const p = ctx.resume();
+            if (p && p.catch) p.catch(function () {});
+          }
+        } catch (e) { /* 忽略 */ }
+        setContUI();
+        if (!cont.hintShown) {
+          cont.hintShown = true;
+          addSys('连续对话已开启：直接说话会自动发送；她说话时开口即可打断。建议戴耳机，外放可能被回声误打断。');
+        }
+        restoreConn();
+      })
+      .catch(function (err) {
+        if (cont.token !== myToken) return;
+        cont.pending = false;
+        cont.enabled = false;
+        setContUI();
+        addSys('无法使用麦克风：' + (err && err.name ? err.name : String(err)));
+        restoreConn();
+      });
+  }
+
+  function disableContinuous() {
+    cont.token += 1;
+    cont.pending = false;
+    const was = cont.enabled || !!cont.stream || !!cont.processor;
+    cont.enabled = false;
+    if (cont.voice) {
+      try { cont.voice.cancel(); } catch (e) { /* 忽略 */ }
+      cont.voice = null;
+    }
+    if (cont.processor) {
+      try { cont.processor.onaudioprocess = null; } catch (e) { /* 忽略 */ }
+      try { cont.processor.disconnect(); } catch (e) { /* 忽略 */ }
+      cont.processor = null;
+    }
+    if (cont.source) {
+      try { cont.source.disconnect(); } catch (e) { /* 忽略 */ }
+      cont.source = null;
+    }
+    if (cont.sink) {
+      try { cont.sink.disconnect(); } catch (e) { /* 忽略 */ }
+      cont.sink = null;
+    }
+    if (cont.stream) {
+      try { cont.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) { /* 忽略 */ }
+      cont.stream = null;
+    }
+    cont.speaking = false;
+    setContUI();
+    return was;
+  }
+
+  function toggleContinuous() {
+    if (cont.enabled || cont.pending) {
+      disableContinuous();
+      restoreConn();
+      return;
+    }
+    enableContinuous();
+  }
+
   /* ---------------- 收到服务器消息 ---------------- */
   function onServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
@@ -657,7 +874,7 @@
           sendJson(window.hpReconnect.resumeMessage(curRunId, seqTracker.get()));
           setConn('正在续传上一轮回复…');
         } else {
-          setConn('已连接 · Hermes');
+          restoreConn();
         }
         break;
       case 'resume.ok':
@@ -666,11 +883,11 @@
         if (msg.state === 'idle') {
           runActive = false;
           setBusy(false);
-          setConn(voice.recording ? '听你说…（松开发送）' : '已连接 · Hermes');
+          restoreConn();
         } else {
           runActive = true;
           setBusy(true);
-          setConn(msg.state === 'thinking' ? '思考中…' : '回复中…');
+          setConn(msg.state === 'thinking' ? '思考中…' : speakingConnLabel());
         }
         if (pendingPlaybackDone && isPlaybackIdle()) {
           const ridDone = pendingPlaybackDone;
@@ -695,7 +912,7 @@
         seqTracker.reset();
         if (window.rig) rig.apply({ emote: 'neutral' });
         addSys('连接已恢复，但上一轮回复中断了');
-        setConn('已连接 · Hermes');
+        restoreConn();
         break;
       case 'status':
         curState = msg.state || 'idle';
@@ -709,13 +926,13 @@
         if (msg.state === 'thinking') {
           assistantDone = false;
           pendingLocalDrain = false;
-          setConn('思考中…');
-        } else if (msg.state === 'speaking') setConn('回复中…');
-        else if (voice.recording) {
-          setConn('听你说…（松开发送）');
+        }
+        if (cont.enabled && cont.speaking) {
+          setConn('听你说…');
           if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
-        } else if (voice.transcribing) setConn('识别中…');
-        else setConn('已连接 · Hermes');
+        } else if (msg.state === 'thinking') setConn('思考中…');
+        else if (msg.state === 'speaking') setConn(speakingConnLabel());
+        else restoreConn();
         break;
       case 'rig':
         if (window.rig && msg.cmd) rig.apply(msg.cmd);
@@ -798,7 +1015,9 @@
   function onSocketClosed() {
     sendBtn.disabled = true;
     voiceBtn.disabled = true;
+    if (contBtn) contBtn.disabled = true;
     abortVoice();
+    disableContinuous();                          // 断线释放麦克风，重连后不自动重开
     if (runActive || busy) pendingResume = true;   // 重连后要 resume 续传；本地播放队列保留继续播
     const delay = backoff.next();
     setConn('连接已断开，' + fmtDelay(delay) + '后重连…');
@@ -816,6 +1035,7 @@
       backoff.reset();                          // 连上就重置：下次断线重新从 0.5s 起
       sendBtn.disabled = false;
       voiceBtn.disabled = false;
+      if (contBtn) contBtn.disabled = false;
       const hello = { type: 'hello' };
       if (savedSessionId) hello.session_id = savedSessionId;
       sendJson(hello);
@@ -848,6 +1068,8 @@
     const text = (input.value || '').trim();
     if (!text) return;
     unlockAudio();                // 首次用户手势里解锁 AudioContext（自动播放策略）
+    cancelContinuousSpeech();     // 正在收录的连续语音作废（已提交的转写由服务端新消息作废）
+    if (voice.transcribing) { voice.transcribing = false; setVoiceUI('idle'); }
     if (!sendJson({ type: 'chat', text: text })) {
       addSys('还没连上服务，请稍候再试…');
       return;
@@ -876,6 +1098,15 @@
     hideApproval();
     stopPlayback();               // 立即静音 + 清队列 + 收 talk 帧
     finishCharBubble();
+    cancelContinuousSpeech();     // 连续模式下丢弃当前半句，麦克风保持监听
+    if (voice.transcribing) { voice.transcribing = false; setVoiceUI('idle'); }
+    if (cont.enabled) restoreConn();
+  });
+
+  /* 连续对话开关（P4.2）：点击开启/关闭免按住监听 */
+  if (contBtn) contBtn.addEventListener('click', function () {
+    unlockAudio();
+    toggleContinuous();
   });
 
   /* 按住说话：pointerdown 开始录，pointerup/cancel 松手发送 */
@@ -905,6 +1136,7 @@
   try { savedSessionId = localStorage.getItem(SESSION_KEY) || ''; } catch (e) { savedSessionId = ''; }
   sendBtn.disabled = true;
   voiceBtn.disabled = true;
+  if (contBtn) contBtn.disabled = true;
   stopBtn.disabled = true;
   connect();
 })();
