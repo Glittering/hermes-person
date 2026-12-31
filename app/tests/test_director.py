@@ -98,8 +98,10 @@ def test_unclosed_tail_flushed_at_stream_end():
     m1 = d.on_frame({"event": "message.delta", "delta": "前缀 [emo"})
     assert deltas(m1) == "前缀 "
     m2 = d.on_frame({"event": "run.completed", "run_id": "r1"})
-    assert types(m2) == ["rig", "assistant.done", "status"]
-    assert m2[1]["text"] == "前缀 [emo"
+    # 流终 flush 的残尾先作为 delta 吐出，再 nod / done / idle
+    assert types(m2) == ["assistant.delta", "rig", "assistant.done", "status"]
+    assert m2[0]["delta"] == "[emo"
+    assert m2[2]["text"] == "前缀 [emo"
 
 
 def test_long_unclosed_or_long_value_released_as_text():
