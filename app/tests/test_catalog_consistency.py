@@ -60,7 +60,7 @@ def test_rig_js_constants_match_catalog():
 
 def test_rig_js_public_surface():
     src = RIG_JS.read_text(encoding="utf-8")
-    m = re.search(r"window\.rig\s*=\s*\{([^}]*)\}", src)
+    m = re.search(r"^\s*window\.rig\s*=\s*\{([^}]*)\}", src, re.M)
     assert m, "rig.js 必须暴露 window.rig = { ... }"
     names = [n.strip().split(":")[0].strip() for n in m.group(1).split(",") if n.strip()]
     assert names == ["apply", "setTalking", "setCatalog"]

@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>白裙少女 · Hermes 陪伴端</title>
+<link rel="stylesheet" href="rig.css">
+<style>
+  :root{
+    --bg:#f7f1e8; --card:#fffdf9; --ink:#4a3d36; --muted:#9a8a80;
+    --line:#eadfd2; --accent:#c98a6e; --accent-soft:#f8e7dc;
+    --shadow:0 10px 30px rgba(140,110,90,.10);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;height:100%}
+  body{
+    background:
+      radial-gradient(900px 480px at 12% -8%, #fdeee2 0%, transparent 60%),
+      radial-gradient(760px 520px at 100% 0%, #e7f0ea 0%, transparent 55%),
+      var(--bg);
+    color:var(--ink);
+    font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+    min-height:100vh;
+  }
+
+  /* ===== 顶部状态条（emote/act 文本，可关） ===== */
+  .topbar{
+    max-width:1280px;margin:0 auto;padding:12px 20px 10px;
+    display:flex;align-items:center;gap:12px;
+  }
+  .topbar .brand{font-size:15px;font-weight:700;letter-spacing:.3px;color:#5b493e;white-space:nowrap}
+  .status-pill{
+    display:flex;align-items:center;gap:6px;font-size:12px;color:#7a5f50;
+    background:var(--accent-soft);border:1px solid #f0d6c4;border-radius:999px;padding:5px 12px;white-space:nowrap;
+  }
+  .status-pill .sep{opacity:.45}
+  .status-pill.acting{background:#ffe9d6;border-color:#eec3a2}
+  .status-close{
+    margin-left:auto;appearance:none;border:1px solid var(--line);background:#fffaf4;color:var(--muted);
+    width:26px;height:26px;border-radius:50%;cursor:pointer;font-size:14px;line-height:1;padding:0;
+  }
+  .status-close:hover{background:#fff1e4;color:#8a5d47}
+  .topbar.hidden .status-pill,.topbar.hidden .status-close{display:none}
+
+  /* ===== 两栏布局：左舞台（bottom 对齐） + 右聊天面板 ===== */
+  .app{
+    max-width:1280px;margin:0 auto;padding:0 20px 20px;
+    display:grid;grid-template-columns:minmax(320px, 45%) minmax(300px, 1fr);gap:18px;
+    height:calc(100vh - 56px);min-height:460px;
+  }
+  .stage-col{display:flex;align-items:flex-end;justify-content:center;min-height:0;min-width:0}
+  .stage-col .stage{
+    width:min(100%, calc((100vh - 110px) * 0.75));
+  }
+
+  /* ===== 聊天面板 ===== */
+  .chat-col{
+    display:flex;flex-direction:column;min-height:0;min-width:0;
+    background:var(--card);border:1px solid var(--line);border-radius:24px;
+    box-shadow:var(--shadow);padding:16px;
+  }
+  .chat-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:2px 4px 10px}
+  .chat-head h1{font-size:16px;margin:0;font-weight:700}
+  .chat-head .hint{font-size:12px;color:var(--muted)}
+
+  .messages{flex:1;overflow-y:auto;padding:2px 4px 6px;display:flex;flex-direction:column;gap:10px}
+  .messages .empty{margin:auto;color:var(--muted);font-size:13px;text-align:center;line-height:1.7}
+  .msg{display:flex}
+  .msg.user{justify-content:flex-end}
+  .bubble{
+    max-width:82%;padding:10px 14px;border-radius:16px;font-size:14px;line-height:1.6;
+    white-space:pre-wrap;word-break:break-word;
+  }
+  .msg.char .bubble{background:#fff4ea;color:#6b4a3a;border:1px solid #f6e3d4;border-bottom-left-radius:6px}
+  .msg.user .bubble{background:#e9f0ec;color:#39514a;border:1px solid #d9e6df;border-bottom-right-radius:6px}
+  .msg.sys .bubble{background:#f6f1ea;color:#8a7a6e;border:1px dashed #e2d3c2;font-size:12.5px}
+  .bubble.typing{display:inline-flex;gap:4px;align-items:center;color:var(--muted)}
+  .bubble.typing i{width:6px;height:6px;border-radius:50%;background:#c9b6a8;display:inline-block;animation:dot 1.1s infinite ease-in-out}
+  .bubble.typing i:nth-child(2){animation-delay:.15s}
+  .bubble.typing i:nth-child(3){animation-delay:.3s}
+  @keyframes dot{0%,60%,100%{transform:translateY(0);opacity:.5}30%{transform:translateY(-4px);opacity:1}}
+
+  .tool-line{
+    margin:2px 4px 6px;padding:6px 10px;border-radius:10px;background:#f6f1ea;border:1px solid #ecdfd0;
+    font-size:12px;color:#8a786c;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .tool-line .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#d3a37e;margin-right:6px}
+  .tool-line.err .dot{background:#d07a6a}
+
+  .chat-input{display:flex;gap:8px;margin-top:10px}
+  .chat-input input{
+    flex:1;min-width:0;border:1px solid var(--line);background:#fffaf5;border-radius:12px;padding:10px 13px;
+    font-size:14px;color:var(--ink);outline:none;font-family:inherit;transition:border-color .15s;
+  }
+  .chat-input input:focus{border-color:#d8ab8c}
+  button.btn{
+    appearance:none;border:none;border-radius:12px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;
+    background:linear-gradient(180deg,#d59a7a,#c48563);color:#fff;font-family:inherit;white-space:nowrap;
+    box-shadow:0 4px 10px rgba(190,130,95,.25);transition:transform .12s ease,filter .15s;
+  }
+  button.btn:hover{filter:brightness(1.04)}
+  button.btn:active{transform:scale(.97)}
+  button.btn.ghost{background:#fff8f0;color:#8a5d47;border:1px solid #ead9c8;box-shadow:none}
+  button.btn.ghost:hover{background:#ffeedf}
+  button.btn:disabled{opacity:.45;cursor:not-allowed;filter:none;transform:none}
+
+  @media (max-width:860px){
+    body{height:auto}
+    .app{grid-template-columns:1fr;height:auto;min-height:0}
+    .stage-col .stage{width:min(100%, 360px)}
+    .messages{max-height:46vh}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar" id="statusBar">
+  <span class="brand">白裙少女 · Hermes 陪伴端</span>
+  <div class="status-pill" id="statusPill">
+    <span id="statusEmote">微笑 smile</span><span class="sep">·</span><span id="statusAct">待机中</span>
+  </div>
+  <button type="button" class="status-close" id="statusClose" title="收起状态条" aria-label="收起状态条">×</button>
+</header>
+
+<main class="app">
+  <!-- ===== 左：立绘舞台（rig.css / rig.js） ===== -->
+  <section class="stage-col" aria-label="立绘舞台">
+    <div class="stage" id="stage">
+      <div class="stage-blob b1"></div><div class="stage-blob b2"></div><div class="stage-blob b3"></div>
+      <div class="char-float char-breathe" id="charFloat">
+        <div class="char-motion" id="charMotion">
+          <!-- 身体层（完整颈部 + 肩胸 + 白裙；头沿下颌线切走） -->
+          <img class="lyr body" alt="" src="assets/rig-body.webp">
+          <!-- 头部层：绕颈部支点旋转 -->
+          <div class="head-tilt" id="headTilt">
+            <div class="head-wrap" id="headWrap">
+              <img class="lyr head on" data-expr="smile" alt="微笑" src="assets/rig-head-smile.webp">
+              <img class="lyr head" data-expr="neutral" alt="平静" src="assets/rig-head-neutral.webp">
+              <img class="lyr head" data-expr="happy" alt="开心" src="assets/rig-head-happy.webp">
+              <img class="lyr head" data-expr="shy" alt="害羞" src="assets/rig-head-shy.webp">
+              <img class="lyr head" data-expr="surprised" alt="惊讶" src="assets/rig-head-surprised.webp">
+              <img class="lyr head" data-expr="sad" alt="难过" src="assets/rig-head-sad.webp">
+              <img class="lyr head" data-expr="angry" alt="生气" src="assets/rig-head-angry.webp">
+              <img class="lyr head" data-expr="thinking" alt="思考" src="assets/rig-head-thinking.webp">
+              <img class="lyr head" data-expr="speechless" alt="无语" src="assets/rig-head-speechless.webp">
+              <img class="lyr head" data-expr="sleepy" alt="困倦" src="assets/rig-head-sleepy.webp">
+              <img class="lyr head" data-expr="talk" alt="说话" src="assets/rig-head-talk.webp">
+              <img class="lyr head" data-expr="blink" alt="眨眼" src="assets/rig-head-blink.webp">
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fx-layer" id="fxLayer"></div>
+    </div>
+  </section>
+
+  <!-- ===== 右：聊天面板（P1.4 接 WS，P1.5 接语音） ===== -->
+  <section class="chat-col" aria-label="聊天面板">
+    <div class="chat-head">
+      <h1>对话</h1>
+      <span class="hint" id="connHint">本地 · Hermes</span>
+    </div>
+    <div class="messages" id="messages">
+      <div class="empty" id="emptyHint">还没有消息，先和她说句话吧～<br>（对话通道在 P1.4 接入）</div>
+    </div>
+    <div class="tool-line" id="toolLine" hidden><span class="dot"></span><span id="toolText"></span></div>
+    <form class="chat-input" id="chatForm" autocomplete="off">
+      <input id="chatInput" type="text" placeholder="和她说点什么…" maxlength="2000" autocomplete="off">
+      <button type="button" class="btn ghost" id="voiceBtn" disabled title="语音输入（P2 接入）">🎤</button>
+      <button type="submit" class="btn" id="sendBtn">发送</button>
+      <button type="button" class="btn ghost" id="stopBtn" disabled title="停止当前回复">停止</button>
+    </form>
+  </section>
+</main>
+
+<script src="rig.js"></script>
+<script>
+  // 状态条可收起（纯 UI，不参与协议）
+  document.getElementById('statusClose').addEventListener('click', function () {
+    document.getElementById('statusBar').classList.add('hidden');
+  });
+</script>
+</body>
+</html>

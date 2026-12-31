@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from app.catalog import catalog_dict
 from app.config import APP_DIR, Settings, get_settings
 
 STATIC_DIR = APP_DIR / "static"
@@ -56,6 +57,12 @@ async def health() -> dict:
     }
 
 
-# 静态站点放最后挂载，避免 "/" 抢先匹配 /api/*；static/ 目录在 P1.2 出现。
+@app.get("/api/catalog")
+async def catalog() -> dict:
+    """表情/动作/特效/倾角白名单（唯一来源 app/catalog.py）。"""
+    return catalog_dict()
+
+
+# 静态站点放最后挂载，避免 "/" 抢先匹配 /api/*。
 if STATIC_DIR.is_dir():
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
