@@ -1,9 +1,10 @@
-/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放（P1.4/P1.5）
+/* hermes-person 前端：WS 客户端 + 聊天窗 + 按句 TTS 播放 + 按住说话（P1.4/P1.5/P2.1）
  * 协议见 docs/开发计划.md §3.2：
- *   client → server: hello / chat{text} / stop / playback.done{run_id}
+ *   client → server: hello / chat{text} / stop / playback.done{run_id} /
+ *                    voice.start{mime} / voice.chunk{data(base64)} / voice.end{mime}
  *   server → client: hello.ok{catalog,session_id} / status{state,run_id} / assistant.delta{delta} /
  *                    assistant.done{text} / rig{cmd} / tts.segment{seq,text,url,run_id} /
- *                    tool{phase,tool,preview?,error?,duration?} / run.error{message}
+ *                    transcript{text,final} / tool{phase,tool,preview?,error?,duration?} / run.error{message}
  */
 (function () {
   'use strict';
@@ -15,6 +16,7 @@
   const input = $('chatInput');
   const sendBtn = $('sendBtn');
   const stopBtn = $('stopBtn');
+  const voiceBtn = $('voiceBtn');
   const connHint = $('connHint');
   const toolLine = $('toolLine');
   const toolText = $('toolText');
@@ -178,6 +180,136 @@
     if (window.rig) rig.setTalking(false);
   }
 
+  /* ---------------- 按住说话（P2.1） ----------------
+   * pointerdown → getUserMedia + MediaRecorder（webm/opus 优先，退 mp4）→ voice.start{mime}
+   * ondataavailable → 分块（≤64KB）base64 → voice.chunk{data}（按 Promise 链保证顺序）
+   * 松手 → mr.stop() → 链上发完 → voice.end{mime}；服务端回 transcript 后自动起 run。 */
+  const VOICE_CHUNK = 64 * 1024;
+  const voice = { recording: false, pending: false, pressed: false, stream: null, mr: null,
+                  mime: '', chain: Promise.resolve(), bytes: 0, transcribing: false };
+
+  function pickRecorderMime() {
+    if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
+    const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+    for (let i = 0; i < cands.length; i++) {
+      if (MediaRecorder.isTypeSupported(cands[i])) return cands[i];
+    }
+    return '';
+  }
+
+  function setVoiceUI(state) {
+    voiceBtn.classList.toggle('rec', state === 'recording');
+    voiceBtn.classList.toggle('transcribing', state === 'transcribing');
+    voiceBtn.textContent = state === 'recording' ? '🎙️' : (state === 'transcribing' ? '…' : '🎤');
+  }
+
+  function b64Bytes(u8) {
+    let bin = '';
+    for (let i = 0; i < u8.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + 0x8000, u8.length)));
+    }
+    return btoa(bin);
+  }
+
+  function sendVoiceBytes(u8) {
+    for (let off = 0; off < u8.length; off += VOICE_CHUNK) {
+      const slice = u8.subarray(off, Math.min(off + VOICE_CHUNK, u8.length));
+      sendJson({ type: 'voice.chunk', data: b64Bytes(slice) });
+    }
+  }
+
+  function abortVoice() {
+    voice.pressed = false;
+    voice.pending = false;
+    if (voice.mr) {
+      try {
+        voice.mr.ondataavailable = null; voice.mr.onstop = null;
+        if (voice.mr.state !== 'inactive') voice.mr.stop();
+      } catch (e) { /* 忽略 */ }
+    }
+    if (voice.stream) voice.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+    voice.recording = false; voice.mr = null; voice.stream = null; voice.transcribing = false;
+    setVoiceUI('idle');
+  }
+
+  function beginVoice() {
+    if (voice.recording || voice.pending) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) { addSys('还没连上服务，请稍候再试…'); return; }
+    voice.pressed = true;
+    voice.pending = true;
+    voice.transcribing = false;
+    if (busy) sendJson({ type: 'stop' });   // 按住说话即打断当前回复
+    stopPlayback();
+    finishCharBubble();
+    setConn('准备麦克风…');
+    setVoiceUI('transcribing');
+    navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+      .then(function (stream) {
+        if (!voice.pressed) {                 // 等授权时已松手
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          voice.pending = false;
+          setVoiceUI('idle');
+          setConn('已连接 · Hermes');
+          return;
+        }
+        let mr = null;
+        const mime = pickRecorderMime();
+        try { mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+        catch (e) { mr = new MediaRecorder(stream); }
+        voice.stream = stream;
+        voice.mr = mr;
+        voice.mime = mr.mimeType || mime || 'audio/webm';
+        voice.chain = Promise.resolve();
+        voice.bytes = 0;
+        voice.pending = false;
+        voice.recording = true;
+        mr.ondataavailable = function (ev) {
+          if (!ev.data || !ev.data.size) return;
+          voice.chain = voice.chain.then(function () {
+            return ev.data.arrayBuffer().then(function (buf) {
+              voice.bytes += buf.byteLength;
+              sendVoiceBytes(new Uint8Array(buf));
+            });
+          }).catch(function () {});
+        };
+        mr.onstop = function () { finishVoiceRecord(); };
+        mr.start(250);
+        sendJson({ type: 'voice.start', mime: voice.mime });
+        setVoiceUI('recording');
+        setConn('听你说…（松开发送）');
+        if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+      })
+      .catch(function (err) {
+        voice.pending = false;
+        voice.pressed = false;
+        addSys('无法使用麦克风：' + (err && err.name ? err.name : String(err)));
+        setVoiceUI('idle');
+        setConn('已连接 · Hermes');
+      });
+  }
+
+  function endVoice() {
+    voice.pressed = false;
+    if (voice.pending) return;               // 还没拿到麦克风：beginVoice 的 then 会看到 pressed=false 自行收尾
+    if (!voice.recording || !voice.mr) return;
+    try { if (voice.mr.state !== 'inactive') voice.mr.stop(); } catch (e) {}
+  }
+
+  function finishVoiceRecord() {
+    const stream = voice.stream;
+    voice.recording = false;
+    voice.mr = null;
+    voice.stream = null;
+    if (stream) stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+    const mime = voice.mime || 'audio/webm';
+    voice.chain.catch(function () {}).then(function () {
+      sendJson({ type: 'voice.end', mime: mime });
+      voice.transcribing = true;
+      setVoiceUI('transcribing');
+      setConn('识别中…');
+    });
+  }
+
   /* ---------------- 收到服务器消息 ---------------- */
   function onServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
@@ -190,6 +322,10 @@
         setBusy(msg.state !== 'idle');
         if (msg.state === 'thinking') setConn('思考中…');
         else if (msg.state === 'speaking') setConn('回复中…');
+        else if (voice.recording) {
+          setConn('听你说…（松开发送）');
+          if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+        } else if (voice.transcribing) setConn('识别中…');
         else setConn('已连接 · Hermes');
         break;
       case 'rig':
@@ -220,6 +356,16 @@
         break;
       case 'run.error':
         addSys('出错了：' + (msg.message || '未知错误'));
+        if (voice.transcribing) { voice.transcribing = false; setVoiceUI('idle'); }
+        break;
+      case 'transcript':
+        voice.transcribing = false;
+        setVoiceUI('idle');
+        if (msg.text) {
+          finishCharBubble();
+          addBubble('user', msg.text);
+          saveHistory('user', msg.text);
+        }
         break;
       case 'tts.segment':
         onTtsSegment(msg);
@@ -235,6 +381,7 @@
     ws = new WebSocket(proto + '://' + location.host + '/ws');
     ws.onopen = function () {
       sendBtn.disabled = false;
+      voiceBtn.disabled = false;
       ws.send(JSON.stringify({ type: 'hello' }));
     };
     ws.onmessage = function (ev) {
@@ -244,6 +391,8 @@
     };
     ws.onclose = function () {
       sendBtn.disabled = true;
+      voiceBtn.disabled = true;
+      abortVoice();
       stopPlayback();
       setConn('连接已断开（刷新页面重连）');
     };
@@ -285,9 +434,21 @@
     finishCharBubble();
   });
 
+  /* 按住说话：pointerdown 开始录，pointerup/cancel 松手发送 */
+  voiceBtn.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    try { voiceBtn.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+    beginVoice();
+  });
+  voiceBtn.addEventListener('pointerup', function (e) { e.preventDefault(); endVoice(); });
+  voiceBtn.addEventListener('pointercancel', function () { endVoice(); });
+  voiceBtn.addEventListener('lostpointercapture', function () { if (voice.recording || voice.pending) endVoice(); });
+  voiceBtn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
   /* ---------------- 启动 ---------------- */
   loadHistory();
   sendBtn.disabled = true;
+  voiceBtn.disabled = true;
   stopBtn.disabled = true;
   connect();
 })();

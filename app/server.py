@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -32,6 +33,7 @@ from app.hermes_runs import (
     stop_run,
     stream_events,
 )
+from app.stt import transcribe_bytes
 from app.tts import SentenceStream, synthesize
 
 log = logging.getLogger("hermes_person.server")
@@ -203,6 +205,8 @@ class ChatSession:
         self.run_task: asyncio.Task | None = None
         self.run_id: str | None = None
         self._tts: _RunTTS | None = None
+        self._voice: dict | None = None          # P2.1: {"mime": str, "buf": bytearray}
+        self._voice_task: asyncio.Task | None = None
         self._gen = 0
         self._send_lock = asyncio.Lock()
         self._closed = False
@@ -214,6 +218,7 @@ class ChatSession:
         self._closed = True
         self._gen += 1
         self._cancel_tts()
+        self._cancel_voice_task()
         if self.run_task and not self.run_task.done():
             self.run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -252,7 +257,13 @@ class ChatSession:
             await self.on_stop()
         elif mtype == "playback.done":
             await self.send_many(self.director.on_playback_done(msg.get("run_id")))
-        # 未知类型忽略（P2 再加 voice.*）
+        elif mtype == "voice.start":
+            await self.on_voice_start(msg.get("mime"))
+        elif mtype == "voice.chunk":
+            await self.on_voice_chunk(msg.get("data"))
+        elif mtype == "voice.end":
+            await self.on_voice_end(msg.get("mime"))
+        # 未知类型忽略
 
     async def _stop_run_quietly(self, run_id: str | None) -> None:
         if run_id and self.client is not None:
@@ -269,7 +280,10 @@ class ChatSession:
     # ---------------------------------------------------------- 用户动作
 
     async def on_chat(self, text: str) -> None:
-        text = text.strip()
+        await self.submit_chat(text)
+
+    async def submit_chat(self, text: str) -> None:
+        text = (text or "").strip()
         if not text:
             return
         old_run = self.run_id
@@ -288,6 +302,69 @@ class ChatSession:
         self._cancel_tts()
         await self._stop_run_quietly(run)
         await self.send_many(self.director.on_stop())
+
+    # ---------------------------------------------------------- 语音输入（P2.1）
+
+    MAX_VOICE_BYTES = 15 * 1024 * 1024
+
+    def _cancel_voice_task(self) -> None:
+        task, self._voice_task = self._voice_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def on_voice_start(self, mime: Any) -> None:
+        """按住说话开始：兜底打断当前 run（前端通常已先发 stop），重置录音缓冲。"""
+        if self.run_id:
+            await self.on_stop()
+        self._cancel_voice_task()
+        self._voice = {"mime": str(mime or ""), "buf": bytearray()}
+
+    async def on_voice_chunk(self, data: Any) -> None:
+        v = self._voice
+        if v is None or not isinstance(data, str):
+            return
+        try:
+            chunk = base64.b64decode(data)
+        except Exception:  # noqa: BLE001 —— 坏 base64 直接忽略
+            return
+        v["buf"].extend(chunk)
+        if len(v["buf"]) > self.MAX_VOICE_BYTES:
+            self._voice = None
+            self._cancel_voice_task()
+            await self.send_many(self.director.on_error("录音过长（超过 15MB）"))
+
+    async def on_voice_end(self, mime: Any) -> None:
+        v, self._voice = self._voice, None
+        if not v or not v["buf"]:
+            self._cancel_voice_task()
+            await self.send_many(self.director.on_error("没有收到录音数据"))
+            return
+        self._cancel_voice_task()
+        gen = self._gen
+        self._voice_task = asyncio.create_task(
+            self._voice_recognize(bytes(v["buf"]), str(mime or v["mime"] or ""), gen),
+            name=f"hermes-person-stt-{gen}",
+        )
+
+    async def _voice_recognize(self, data: bytes, mime: str, gen: int) -> None:
+        """后台转写：成功后发 transcript 并自动起 run；失败/空转写回 run.error + speechless。"""
+        try:
+            text = await asyncio.to_thread(transcribe_bytes, data, mime, settings=self.settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("STT 失败: %s: %s", type(exc).__name__, exc)
+            if gen == self._gen and not self._closed:
+                await self.send_many(self.director.on_error(f"STT 失败: {type(exc).__name__}: {str(exc)[:150]}"))
+            return
+        if gen != self._gen or self._closed:
+            return
+        text = (text or "").strip()
+        await self.send({"type": "transcript", "text": text, "final": True})
+        if not text:
+            await self.send_many(self.director.on_error("没有听清，请再说一次"))
+            return
+        await self.submit_chat(text)
 
     # ---------------------------------------------------------- run 任务
 

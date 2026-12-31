@@ -102,6 +102,8 @@
   button.btn:active{transform:scale(.97)}
   button.btn.ghost{background:#fff8f0;color:#8a5d47;border:1px solid #ead9c8;box-shadow:none}
   button.btn.ghost:hover{background:#ffeedf}
+  button.btn.ghost.rec{background:#ffe4dc;border-color:#e0907a;color:#b2452c;transform:scale(.94)}
+  button.btn.ghost.transcribing{opacity:.6}
   button.btn:disabled{opacity:.45;cursor:not-allowed;filter:none;transform:none}
 
   @media (max-width:860px){
@@ -166,7 +168,7 @@
     <div class="tool-line" id="toolLine" hidden><span class="dot"></span><span id="toolText"></span></div>
     <form class="chat-input" id="chatForm" autocomplete="off">
       <input id="chatInput" type="text" placeholder="和她说点什么…" maxlength="2000" autocomplete="off">
-      <button type="button" class="btn ghost" id="voiceBtn" disabled title="语音输入（P2 接入）">🎤</button>
+      <button type="button" class="btn ghost" id="voiceBtn" disabled title="按住说话（松开发送）">🎤</button>
       <button type="submit" class="btn" id="sendBtn">发送</button>
       <button type="button" class="btn ghost" id="stopBtn" disabled title="停止当前回复">停止</button>
     </form>
