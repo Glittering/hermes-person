@@ -1,0 +1,14 @@
+{
+  "name": "hermes-person-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hermes 2D 角色陪伴端置顶小窗（Electron 壳：无边框/透明/置顶/可拖拽/无开机自启）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test ../app/tests/test_p32_desktop.js"
+  },
+  "devDependencies": {
+    "electron": "45.8.3"
+  }
+}

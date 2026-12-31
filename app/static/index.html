@@ -4,6 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>白裙少女 · Hermes 陪伴端</title>
+<script>
+  // P3.2 置顶小窗：Electron 壳加载 ?mini=1 时立即给 <html> 加 mini 类（先于首帧渲染，避免闪动）
+  if (new URLSearchParams(location.search).get('mini') === '1') document.documentElement.classList.add('mini');
+</script>
 <link rel="stylesheet" href="rig.css">
 <style>
   :root{
@@ -135,16 +139,83 @@
     .stage-col .stage{width:min(100%, 360px)}
     .messages{max-height:46vh}
   }
+
+  /* ===== P3.2 置顶小窗 mini 模式（Electron 壳加载 ?mini=1；无边框透明窗口） ===== */
+  .win-controls{display:none;align-items:center;gap:4px;margin-left:auto;-webkit-app-region:no-drag}
+  .win-btn{
+    appearance:none;border:1px solid var(--line);background:#fffaf4;color:var(--muted);
+    width:24px;height:24px;border-radius:50%;cursor:pointer;font-size:13px;line-height:1;padding:0;
+  }
+  .win-btn:hover{background:#fff1e4;color:#8a5d47}
+  .win-btn.close:hover{background:#ffe4dc;border-color:#e0907a;color:#b2452c}
+  html.is-electron.mini .win-controls{display:flex}
+  html.mini, html.mini body{height:100%;min-height:0;overflow:hidden}
+  html.mini body{background:transparent}
+  html.mini:not(.is-electron) body{
+    background:
+      radial-gradient(420px 300px at 12% -8%, #fdeee2 0%, transparent 60%),
+      radial-gradient(360px 300px at 100% 0%, #e7f0ea 0%, transparent 55%),
+      var(--bg);
+  }
+  html.mini .topbar{
+    max-width:none;height:40px;margin:0;padding:6px 10px 4px 12px;gap:8px;
+    -webkit-app-region:drag;user-select:none;position:relative;z-index:5;
+  }
+  html.mini .topbar .brand{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
+  html.mini .brand-sub{display:none}
+  html.mini .status-pill{
+    min-width:0;overflow:hidden;text-overflow:ellipsis;font-size:11px;padding:3px 9px;gap:4px;
+    flex:0 1 auto;display:inline-flex;
+  }
+  html.mini .status-pill span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  html.mini .status-close{display:none}
+  html.mini .app{
+    max-width:none;margin:0;padding:0 10px 10px;display:flex;flex-direction:column;gap:8px;
+    height:calc(100vh - 40px);min-height:0;
+  }
+  html.mini .stage-col{
+    flex:0 0 42%;min-height:0;align-items:flex-end;justify-content:center;
+    -webkit-app-region:drag;user-select:none;
+  }
+  html.mini .stage-col .stage{
+    height:100%;width:auto;max-width:100%;border-radius:18px;
+    box-shadow:0 6px 18px rgba(130,100,80,.10);
+  }
+  html.mini .chat-col{
+    flex:1 1 auto;min-height:0;padding:10px 12px;border-radius:20px;
+    background:rgba(255,253,249,.97);box-shadow:0 8px 24px rgba(140,110,90,.18);
+  }
+  html.mini .chat-head{margin:0 2px 5px}
+  html.mini .chat-head h1{font-size:13px}
+  html.mini .chat-head .hint{font-size:11px}
+  html.mini .messages{gap:6px;max-height:none;padding:1px 2px 4px}
+  html.mini .messages .empty{font-size:12px;line-height:1.6}
+  html.mini .msg .bubble{font-size:12.5px;line-height:1.55;padding:7px 10px;border-radius:13px;max-width:88%}
+  html.mini .msg.sys .bubble{font-size:11.5px}
+  html.mini .tool-line{font-size:11px;margin:1px 2px 5px;padding:4px 8px}
+  html.mini .approval-bar{padding:7px 9px;margin:1px 2px 6px;border-radius:11px}
+  html.mini .approval-head{font-size:11.5px;margin-bottom:4px}
+  html.mini .approval-cmd{font-size:10.5px;max-height:54px;padding:5px 7px;margin-bottom:6px}
+  html.mini .approval-btns button{padding:5px 8px;font-size:11.5px;border-radius:8px}
+  html.mini .approval-err{font-size:11px}
+  html.mini .chat-input{margin-top:6px;gap:5px}
+  html.mini .chat-input input{padding:8px 10px;font-size:13px;border-radius:10px}
+  html.mini button.btn{padding:8px 10px;font-size:12.5px;border-radius:10px;box-shadow:0 3px 8px rgba(190,130,95,.18)}
+  html.mini button.btn.ghost{box-shadow:none}
 </style>
 </head>
 <body>
 
 <header class="topbar" id="statusBar">
-  <span class="brand">白裙少女 · Hermes 陪伴端</span>
+  <span class="brand">白裙少女<span class="brand-sub"> · Hermes 陪伴端</span></span>
   <div class="status-pill" id="statusPill">
     <span id="statusEmote">微笑 smile</span><span class="sep">·</span><span id="statusAct">待机中</span>
   </div>
   <button type="button" class="status-close" id="statusClose" title="收起状态条" aria-label="收起状态条">×</button>
+  <div class="win-controls" id="winControls" role="group" aria-label="窗口控制">
+    <button type="button" class="win-btn" id="winMin" title="最小化" aria-label="最小化">–</button>
+    <button type="button" class="win-btn close" id="winClose" title="关闭" aria-label="关闭">×</button>
+  </div>
 </header>
 
 <main class="app">

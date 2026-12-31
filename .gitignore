@@ -6,3 +6,4 @@ app/.venv/
 # 大体积源素材不入库
 2D平面形象/
 白裙美女3D模型/
+desktop/node_modules/

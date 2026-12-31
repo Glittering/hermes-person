@@ -725,6 +725,17 @@
   voiceBtn.addEventListener('lostpointercapture', function () { if (voice.recording || voice.pending) endVoice(); });
   voiceBtn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
+  /* ---------------- P3.2 置顶小窗（Electron preload 暴露 window.hermesDesktop） ---------------- */
+  if (window.hermesDesktop) document.documentElement.classList.add('is-electron');
+  const winMinBtn = $('winMin');
+  const winCloseBtn = $('winClose');
+  if (winMinBtn) winMinBtn.addEventListener('click', function () {
+    if (window.hermesDesktop) window.hermesDesktop.minimize();
+  });
+  if (winCloseBtn) winCloseBtn.addEventListener('click', function () {
+    if (window.hermesDesktop) window.hermesDesktop.close();
+  });
+
   /* ---------------- 启动 ---------------- */
   loadHistory();
   try { savedSessionId = localStorage.getItem(SESSION_KEY) || ''; } catch (e) { savedSessionId = ''; }

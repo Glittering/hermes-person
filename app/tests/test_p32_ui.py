@@ -21,7 +21,8 @@ def test_index_has_early_mini_bootstrap_and_window_controls():
     head = html.split("</head>", 1)[0]
     assert re.search(r"URLSearchParams\(location\.search\)\.get\(['\"]mini['\"]\)", head), "缺少 ?mini=1 解析脚本"
     assert "classList.add('mini')" in head
-    assert head.index("classList.add('mini')") < head.index("<body")
+    # 在整份文档中，mini 类脚本必须先于 <body> 出现
+    assert html.index("classList.add('mini')") < html.index("<body")
     # 窗口控制按钮存在于顶部状态条内（type=button，避免误触发表单）
     m = re.search(r'<div[^>]*class="[^"]*win-controls[^"]*"[^>]*>(.*?)</div>', html, re.S)
     assert m, "缺少 .win-controls 容器"
