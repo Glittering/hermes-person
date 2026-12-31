@@ -179,6 +179,55 @@ def test_api_tts_stream_route_streams_caches_and_validates(tmp_path, monkeypatch
     assert client.get("/api/tts/stream", params={"text": "x" * 501}).status_code == 400
 
 
+SAFARI_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+             "(KHTML, like Gecko) Version/27.3.1 Safari/605.1.15")
+
+
+def test_api_tts_stream_safari_waits_full_file_for_finite_duration_and_range(tmp_path, monkeypatch):
+    """Safari/WebKit 对 chunked 流式 mp3 会 duration=Infinity、MediaElementSource 无信号且不触发 ended：
+    必须等整句落盘后按 FileResponse 返回（有限 Content-Length + 支持 Range）。"""
+    s = replace(get_settings(), cache_dir=tmp_path, tts_command=None)
+    monkeypatch.setattr(server_mod, "get_settings", lambda: s)
+    monkeypatch.setattr(tts_mod, "_synth_command", _fail_cmd)
+
+    async def fake_edge(text, voice):
+        yield b"ID3-part1"
+        await asyncio.sleep(0.12)
+        yield b"part2"
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", fake_edge)
+    client = TestClient(app)
+    full = b"ID3-part1part2"
+
+    # Safari 首个探测请求：Range: bytes=0-1，且必须等整句合成完才回应（耗时 ≥ 0.1s）
+    text = "Safari 探测请求。"
+    t0 = time.monotonic()
+    r = client.get("/api/tts/stream", params={"text": text},
+                   headers={"User-Agent": SAFARI_UA, "Range": "bytes=0-1"})
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.1
+    assert r.status_code == 206
+    assert r.headers["content-range"] == f"bytes 0-1/{len(full)}"
+    assert r.headers["content-length"] == "2"
+    assert r.content == full[:2]
+
+    # Safari 随后的完整 Range 请求：命中缓存，返回全文 206
+    r2 = client.get("/api/tts/stream", params={"text": text},
+                    headers={"User-Agent": SAFARI_UA, "Range": f"bytes=0-{len(full) - 1}"})
+    assert r2.status_code == 206
+    assert r2.headers["content-range"] == f"bytes 0-{len(full) - 1}/{len(full)}"
+    assert r2.content == full
+
+    # 无 Range 的 Safari 请求：同样走完整文件（200 + Content-Length），不能返回 chunked 流
+    text2 = "Safari 无 Range 请求。"
+    t0 = time.monotonic()
+    r3 = client.get("/api/tts/stream", params={"text": text2}, headers={"User-Agent": SAFARI_UA})
+    assert time.monotonic() - t0 >= 0.1
+    assert r3.status_code == 200
+    assert r3.headers["content-length"] == str(len(full))
+    assert r3.content == full
+
+
 @pytest.mark.live
 def test_live_stream_first_chunk_before_complete(tmp_path):
     """真实 edge_tts：流式首块必须早于整句合成完成（记录实测时间）。"""
