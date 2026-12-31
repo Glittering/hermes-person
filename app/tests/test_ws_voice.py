@@ -205,6 +205,62 @@ def test_ws_chat_during_transcription_discards_stale_transcript(monkeypatch):
     ]
 
 
+def test_ws_voice_barge_in_stop_then_wav_utterance_starts_new_run(monkeypatch):
+    """P4.2：连续对话播报中开口——前端先发 stop 打断，再提交一段 audio/wav 自动起新一轮。"""
+    script = {
+        "run_1": [
+            {"event": "message.delta", "run_id": "run_1", "delta": "旧回复", "_seq": 1},
+            0.4,
+            {"event": "message.delta", "run_id": "run_1", "delta": "残帧", "_seq": 2},
+            {"event": "run.cancelled", "run_id": "run_1", "interrupted": True, "_seq": 3},
+        ],
+        "run_2": [
+            {"event": "message.delta", "run_id": "run_2", "delta": "插话后的回复。", "_seq": 1},
+            {"event": "run.completed", "run_id": "run_2", "_seq": 2},
+        ],
+    }
+    create_calls, stop_calls, stt_calls = [], [], []
+
+    def fake_transcribe(data, mime=None, *, settings=None):
+        stt_calls.append((data, mime))
+        return "我插一句"
+
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_1", "run_2"],
+                      create_calls=create_calls, stop_calls=stop_calls)
+    monkeypatch.setattr(server_mod, "transcribe_bytes", fake_transcribe)
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "讲个长故事"})
+        first = [ws.receive_json() for _ in range(4)]
+        assert [m["type"] for m in first] == ["status", "rig", "status", "assistant.delta"]
+        # 播报中开口：前端立即 stop（本地同时停播），随后用户说完才 voice.start(WAV)/chunk/end
+        ws.send_json({"type": "stop"})
+        stopped = [ws.receive_json(), ws.receive_json()]
+        assert stopped == [
+            {"type": "status", "state": "idle", "run_id": "run_1"},
+            {"type": "rig", "cmd": {"emote": "neutral"}},
+        ]
+        wav = b"RIFF" + b"\x00" * 24 + b"WAVEfmt " + b"\x00" * 24 + b"data" + b"\x00" * 16
+        ws.send_json({"type": "voice.start", "mime": "audio/wav"})
+        ws.send_json({"type": "voice.chunk", "data": b64(wav[:20])})
+        ws.send_json({"type": "voice.chunk", "data": b64(wav[20:])})
+        ws.send_json({"type": "voice.end", "mime": "audio/wav"})
+        msgs = recv_until(ws, lambda ms: any(m["type"] == "assistant.done" for m in ms)
+                          and sum(1 for m in ms if m["type"] == "tts.segment") >= 1)
+        assert not any("残帧" in str(m) or "旧回复" in str(m) for m in msgs)
+        ctrl = [m for m in msgs if m["type"] != "tts.segment"]
+        assert ctrl[0] == {"type": "transcript", "text": "我插一句", "final": True}
+        assert [m["type"] for m in ctrl] == ["transcript", "status", "rig", "status",
+                                              "assistant.delta", "assistant.done"]
+        ws.send_json({"type": "playback.done", "run_id": "run_2"})
+        tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
+        assert tail[0] == {"type": "rig", "cmd": {"act": "nod"}}
+
+    assert stt_calls == [(wav, "audio/wav")]
+    assert stop_calls == ["run_1"]
+    assert [c["input"] for c in create_calls] == ["讲个长故事", "我插一句"]
+
+
 def test_ws_voice_start_interrupts_active_run(monkeypatch):
     script = {
         "run_1": [
