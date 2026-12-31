@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 import app.tts as tts_mod
 from app.config import Settings, get_settings
-from app.tts import SentenceStream, cache_key, split_sentences, synthesize
+from app.tts import IncrementalSplitter, SentenceStream, cache_key, split_sentences, synthesize
 from app.server import app
 
 
@@ -86,6 +86,110 @@ def test_cache_key_is_sha1_hex():
     key = cache_key("你好呀")
     assert key == hashlib.sha1("你好呀".encode("utf-8")).hexdigest()
     assert re.fullmatch(r"[0-9a-f]{40}", key)
+
+
+# ---------------------------------------------------------------- IncrementalSplitter（P2.2）
+
+def test_splitter_incremental_matches_split_sentences():
+    text = "第一句。第二句！第三句？最后没有标点"
+    for step in (1, 2, 3, 5, 7):
+        clock = [100.0]
+        sp = IncrementalSplitter(clock=lambda: clock[0])
+        out = []
+        for i in range(0, len(text), step):
+            out += sp.feed(text[i:i + step])
+        out += sp.flush()
+        assert out == split_sentences(text), f"step={step} got {out}"
+    # 英文带前导空格同样与一次性切分一致
+    en = "Hello world! How are you? Fine."
+    sp = IncrementalSplitter(clock=lambda: 0.0)
+    out = []
+    for ch in en:
+        out += sp.feed(ch)
+    out += sp.flush()
+    assert out == split_sentences(en)
+
+
+def test_splitter_incremental_emits_on_terminator_immediately():
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0])
+    assert sp.feed("第一") == []
+    assert sp.feed("句。第") == ["第一句。"]      # 终止符一到立即吐句，不等下一个 delta
+    assert sp.feed("二句！") == ["第二句！"]
+    assert sp.feed("残句") == []
+    assert sp.flush() == ["残句"]
+    assert sp.flush() == []
+
+
+def test_splitter_idle_flush_requires_long_prefix_and_quiet_window():
+    clock = [10.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0])      # 默认 idle_s=0.8, min_len=18
+    short = "一二三四五六七八九，"                         # 10 字 < 18
+    assert len(short) < 18
+    assert sp.feed(short) == []
+    clock[0] = 10.9
+    assert sp.tick() == []                                 # 未满 18 字，不切
+    assert sp.idle_remaining() is None
+
+    long_prefix = "今天天气真的非常非常不错而且阳光也很温暖，"   # 21 字
+    assert len(long_prefix) >= 18
+    assert sp.feed(long_prefix) == []                      # 缓冲 31 字，但刚 feed 过
+    assert sp.tick() == []
+    rem = sp.idle_remaining()
+    assert rem is not None and 0 < rem <= 0.8
+    clock[0] += 0.5
+    assert sp.tick() == []                                 # 0.5s 未满 0.8s
+    clock[0] += 0.3
+    assert sp.tick() == [short + long_prefix]              # 在最后一个逗号处切
+    assert sp.idle_remaining() is None
+    assert sp.flush() == []
+
+
+def test_splitter_idle_resets_on_new_delta_and_only_cuts_at_soft_break():
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0])
+    assert sp.feed("一" * 10 + "，") == []                  # 11 字 < 18
+    clock[0] = 0.5
+    assert sp.feed("二" * 8 + "，") == []                  # 缓冲 20 字，最后 delta 在 t=0.5
+    clock[0] = 1.0
+    assert sp.tick() == []                                 # 距最后 delta 仅 0.5s（计时被重置）
+    clock[0] = 1.3
+    assert sp.tick() == ["一" * 10 + "，" + "二" * 8 + "，"]
+
+    # 没有软停顿符的缓冲永不 idle 切，等终止符 / flush
+    clock[0] = 2.0
+    assert sp.feed("三" * 30) == []
+    clock[0] = 3.0
+    assert sp.tick() == []
+    assert sp.idle_remaining() is None
+    assert sp.flush() == ["三" * 30]
+
+
+def test_splitter_idle_then_terminator_keeps_chars_intact():
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0])
+    part1 = "这是一个比较长的开头部分还没有结束，"
+    assert len(part1) >= 18
+    part2 = "后面是第二段内容。"
+    assert sp.feed(part1) == []
+    clock[0] = 1.0
+    assert sp.tick() == [part1]
+    assert sp.feed(part2) == [part2]                       # 残尾 + 新内容正常按终止符切
+    assert sp.flush() == []
+
+
+def test_splitter_idle_long_prefix_respects_max_len():
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0])
+    text = "一二三四五六七八九，" * 5                       # 50 字，每 10 字一个逗号
+    assert sp.feed(text) == []
+    clock[0] = 1.0
+    out = sp.tick()
+    assert len(out) >= 2
+    assert all(len(p) <= 40 for p in out)
+    assert "".join(out) == text
+    assert out[-1].endswith("，")
+    assert sp.flush() == []
 
 
 # ---------------------------------------------------------------- synthesize（mock 单测）
