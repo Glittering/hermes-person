@@ -284,3 +284,35 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - Electron 透明窗口的 `webContents.sendInputEvent` 与 CDP `Input.dispatchMouseEvent` 无法驱动 `-webkit-app-region: drag` 的真实窗口移动，拖拽/最小化/关闭用 macOS CGEvent（`/tmp/p32_drag`）完成真实 OS 级点击与拖动。
 
 **结论：P3.2 PASS**（红测 `b763df6` → 实现 `b536557`；全量 123+8 绿、node 8/8；真实 Electron 验收 43/43 PASS）。新增 D9。
+
+## P3.3 Hermes Dashboard 插件封装（2026-12-31）
+
+**自动化测试**：
+- 非 live：`pytest app/tests -q -m "not live"` → **129 passed, 8 deselected**（6.19s；新增 `test_p33_plugin.py` 5 条 + `test_p33_node.py` 1 条）。
+- 全量：`pytest app/tests -q` → **137 passed**（29.30s，含 live 8 条）。
+- node：`node --test app/tests/test_p33_plugin.js` → **7/7 pass**（URL 覆盖/回退、工具栏 + iframe 属性、SDK 注册、浏览器全局自动注册、缺 SDK 安全降级、CSS 全高契约）。
+- 真实 Hermes 插件校验：`hermes plugins validate ~/.hermes/plugins/hermes-person` → **Validation passed**（manifest/字段/loadable/capability probe/tools/hooks/middleware/安全扫描等 15 项全 ✓，loadable `__init__.py`，capability probe `register() ran in isolation`，无工具/钩子注册、无 core override）；`hermes plugins list` 显示 `hermes-person | enabled | 0.1.0 | user`。
+
+**真实插件端到端验收（`/tmp/p33_accept.py`，真实 Hermes 1.1.2 Dashboard 9119（PTY 一次性登录链接）+ 真实 `~/.hermes/plugins/hermes-person` 安装与启用 + 真实 8790 陪伴端 + 真实 Hermes Gateway + headless Chromium 1440×900；结果 `/tmp/p33_result.json`；28/28 项全 `true`；截图 `/tmp/p33_shots/`）**
+
+| 项 | 实测结果 |
+|---|---|
+| 安装一致性 / 启用 | `~/.hermes/plugins/hermes-person` 6 个文件与仓库 `plugin/` sha256 全部一致；`~/.hermes/config.yaml` 的 `plugins.enabled` 含 `hermes-person`、`plugins.entries.hermes-person.allow_tool_override=false`；`hermes plugins enable` 由官方 CLI 写入，gateway 热重载提示「nothing of this plugin needs a session or restart」 |
+| Dashboard API | `GET /api/dashboard/plugins` 返回 `hermes-person`：label「陪伴端」、icon `Heart`、version `0.1.0`、tab `{path:'/hermes-person',position:'end'}`、entry `dist/index.js`、css `dist/style.css`、has_api=false、source=user |
+| 资源服务 | `/dashboard-plugins/hermes-person/dist/index.js` 200 `application/javascript`、`style.css` 200 `text/css`，内容与仓库源文件逐字节一致 |
+| 登录与侧栏入口 | 裸访问 `/` 需登录（「Open Hermes from your terminal」）；PTY 取得的一次性链接登录成功 **314.2ms**；侧栏 `Plugins` 分组出现「陪伴端」（图标 Heart，`href=/hermes-person`）；侧栏较长时向下滚动即可见（验收用 `scrollIntoView` 后检查 rect 在视口内） |
+| 标签页路由与组件 | 点击侧栏「陪伴端」→ URL `/hermes-person?profile=default`，耗时 **15.3ms**；渲染 `[data-hermes-person-plugin]` 根容器（`display:flex; flex-direction:column`，1155×796）、工具栏标题「白裙少女 · Hermes 陪伴端」+ 地址标签 `127.0.0.1:8790` + 按钮「刷新」（button）与「新窗口打开」（a，`href=http://127.0.0.1:8790/`、`target=_blank`、`rel=noopener noreferrer`） |
+| iframe 嵌入 | `iframe.hp-plugin-frame`：`src=http://127.0.0.1:8790/`、`title=白裙少女 · Hermes 陪伴端`、`allow="microphone; autoplay; clipboard-read; clipboard-write"`、**无 sandbox**、border `0px`、圆角 16px；1440×900 下 iframe **1155×740**，1280×800 下 **995×640**（bottom 798.25 在视口内），页面无横向/纵向溢出（scroll 1440×900） |
+| iframe 内陪伴端 | frameTree 子 frame URL `http://127.0.0.1:8790/`；内部 `html.className=""`（非 mini）、标题正确、`已连接 · Hermes`、语音/发送可用、停止禁用、`window.rig` 存在、`navigator.mediaDevices.getUserMedia` 可用、内部无滚动溢出、JS 报错 0 |
+| iframe 内真实聊天 | 在 iframe 内输入「请只回复：嵌入正常」→ 角色气泡「嵌入正常」，耗时 **7133.4ms**（发送→回复稳定且停止按钮复位），连接保持 `已连接 · Hermes`，截图 `03_embedded_chat.png` |
+| 工具栏「刷新」 | 点击刷新 → iframe 以新 frame id + 新 execution context 重新加载（旧 window 标记消失），**403.8ms** 重新连上 `已连接 · Hermes`、语音按钮恢复可用；按 P2.4 设计历史消息由 localStorage 恢复（2 条气泡：用户「请只回复：嵌入正常」+ 角色「嵌入正常」） |
+| 深链直达 | 同已登录浏览器直接导航 `http://127.0.0.1:9119/hermes-person` → 插件组件渲染、iframe 加载并连接成功 **157.5ms**，截图 `04_deep_link.png` |
+| 稳定性 | Dashboard 顶层页面 JS 报错 0；iframe 内 JS 报错 0；8790 服务端日志 WARNING/ERROR/Traceback 0 行；Dashboard 日志 ERROR/Traceback 0 行 |
+| 环境提示 | Hermes v1.1.2 在 Dashboard 顶部显示 deprecation 横幅（推荐 `hermes gateway migrate --backends` 迁移到 gateway Webapp）；`hermes dashboard --no-open --skip-build --port 9119` 仍正常提供 9119 并加载本插件；直连 `http://127.0.0.1:8790/` 仍可独立使用 |
+
+**验收口径说明**：
+- 真实 Hermes Dashboard 9119 启用 one-use 登录票据（裸 `/` 只显示登录提示；一次性链接仅写到 TTY stdout，管道/日志不输出，验收用 PTY 取 60s/30s 链接）；侧栏较长时插件分组在下方，滚动后可见属 Hermes 既有侧栏布局。
+- 「刷新」验收最初误设为气泡清空，实测 iframe 重新加载后历史按 P2.4 从 localStorage 恢复，故改判据为：新 frame/context + 旧 window 标记消失 + 重新连接 + 历史消息恢复，并保留原始 `refresh_debug` 于结果 JSON。
+- 截图 `02_plugin_tab.png` 为了同时展示侧栏「陪伴端」做了滚动定位，主内容区顶部存在约 25px 滚动偏移（非布局溢出，`scroll_after_reset=0` 且 iframe 完整在视口内）；`04_deep_link.png` 为无滚动深链视图。
+
+**结论：P3.3 PASS**（红测 `64512c3` → 实现 `b29d18f`；全量 129+8 绿、node 7/7；真实 Hermes Dashboard 插件验收 28/28 PASS）。新增 D10。

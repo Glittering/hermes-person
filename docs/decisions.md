@@ -70,6 +70,21 @@
   - **离线兜底**：`HERMES_PERSON_URL` 目标加载失败（主 frame 且非 `-3` 取消）→ 加载 `desktop/offline.html?url=<appUrl>`（透明、可拖拽、可关窗），每 1500ms `fetch(<origin>/api/health,{mode:'no-cors',cache:'no-store'})`，成功后 `location.replace(appUrl)` 自动恢复，无需手动刷新。
   - **验收方法**：`webContents.sendInputEvent` 与 CDP `Input.dispatchMouseEvent` 无法拖 `-webkit-app-region: drag` 无边框窗口，真实拖拽/点击须用 OS 级 CGEvent（`/tmp/p32_drag`）；`win.getBackgroundColor()` 不体现 alpha，透明用原生 `screencapture -l` 像素 alpha 证明；Quartz 显示动画瞬时可能读到 420x702，需等稳定后测 420x700。
 
+## D10（P3.3 定稿，2026-12-31）：Dashboard 插件用原生 plugin.yaml + 独立 dashboard manifest，前端 iframe 直连 8790（不挂 plugin_api.py）
+
+- 背景/证据：
+  - Hermes 1.1.2 的用户插件目录（`~/.hermes/plugins/<name>/`）需 `plugin.yaml` + `__init__.py:register(ctx)` 才能被 `hermes plugins list/enable/validate` 识别；Dashboard 插件在 `dashboard/manifest.json` 声明 `name/label/icon/tab.path/position/entry/css`（bundled 的 kanban/achievements/hermes-achievements 同格式）。仅放 `dashboard/manifest.json` 的目录不会被 `plugins enable` 识别，且用户插件未进 `plugins.enabled` 时 `/api/dashboard/plugins` 会做 consent 过滤。
+  - `hermes plugins validate ~/.hermes/plugins/hermes-person` 实测 15 项全 ✓（含 capability probe `register() ran in isolation`、无 tools/hooks/middleware 声明与注册、security scan safe、no core override）；`hermes plugins list` 显示 enabled 0.1.0 user。
+  - 真实 Dashboard 9119 验收 28/28 全 PASS（见 `docs/perf.md` P3.3）：侧栏「陪伴端」→ `/hermes-person` 插件页 → 1155×740 iframe 直连 8790 → iframe 内已连接 → 真实聊天「嵌入正常」→ 刷新重载 → 深链直达；0 JS 报错、0 服务端 ERROR。
+- 决定：
+  - **插件包源在仓库 `plugin/`**：`plugin.yaml`（name `hermes-person`、version `0.1.0`、kind `standalone`、无 `provides_tools`/`provides_hooks`）+ `__init__.py` 的 `register(ctx)` 为空实现（仅让插件系统识别/启用，不触碰 agent 工具、钩子、人格与全局配置）+ `dashboard/manifest.json`（label「陪伴端」、icon `Heart`、tab `{path:'/hermes-person',position:'end'}`、entry `dist/index.js`、css `dist/style.css`、version 与 plugin.yaml 一致、无 `api`）+ `dashboard/dist/index.js` + `style.css` + `README.md`。
+  - **直接 iframe 8790，不写 `plugin_api.py` 反代**：8790 本身已是完整应用（静态资源 + WS + 音频/缓存），反代需处理 WebSocket 升级、Dashboard 登录票据/同源会话与静态路径重写，复杂度和故障面都高；iframe 直连保持 8790 独立进程不变、`has_api:false`，调试与 Electron 小窗同源同体验。插件清单 `IFRAME_ALLOW="microphone; autoplay; clipboard-read; clipboard-write"`，**不加 sandbox**（陪伴端需要 localStorage 续聊、WebSocket、麦克风、TTS 播放）；地址默认 `http://127.0.0.1:8790/`，支持宿主 `window.__HERMES_PERSON_URL__` 覆盖但只接受 `http:`/`https:`，非法值回退默认。
+  - **工具栏与样式**：`buildView` 无构建 IIFE + 宿主 `window.__HERMES_PLUGIN_SDK__.React` 的 `createElement`/`useState`/`useCallback`，`window.__HERMES_PLUGINS__.register('hermes-person', Component)`；工具栏显示「白裙少女 · Hermes 陪伴端」+ 端点标签 + 「刷新」（递增 `key` 重挂 iframe）+「新窗口打开」（`target=_blank rel=noopener noreferrer`）；CSS 用 `height:calc(100vh - 104px)` + flex 让 iframe 填满 Dashboard 内容区，颜色用 Hermes 主题变量回退中性色（`02_plugin_tab.png` 实拍嵌入效果与侧栏「陪伴端」）。
+  - **安装脚本** `scripts/install_dashboard_plugin.sh`：从仓库 `plugin/` 用 `rsync -a --delete`（排除 `__pycache__`/`*.pyc`）幂等同步到 `<HERMES_HOME>/plugins/hermes-person`，默认调用 `hermes plugins enable hermes-person --no-allow-tool-override`；支持 `--hermes-home PATH`（测试/多 profile）与 `--no-enable`（只复制）。用户在真实 `~/.hermes` 已安装并启用：唯一全局变更是官方 CLI 在 `config.yaml` 写入 `plugins.enabled: hermes-person` 与 `plugins.entries.hermes-person.allow_tool_override: false`（gateway 热重载提示本插件无需重启），其余插件/配置未动；卸载：`hermes plugins disable hermes-person` + 删除 `~/.hermes/plugins/hermes-person`。
+  - **登录与弃用提示**：Hermes 1.1.2 的 Dashboard 裸 `/` 要求登录（显示「Open Hermes from your terminal」），一次性 URL 只打印到真实 TTY stdout（管道/日志无链接）；验收脚本用 PTY 启动/附着获取 60s（新起）或 30s（附着）票据链接，再用同一个 Chromium profile 完成登录与深链。Hermes 1.1.2 已把 `hermes dashboard` 标为 deprecated（推荐 gateway Webapp / Hermes Desktop），但 9119 仍正常服务、插件系统相同；本节点按计划在 Dashboard 交付，后续迁移 Webapp 可作为可选加分项。
+  - **刷新语义**：点击「刷新」重挂 iframe 得到新 frame id/execution context 并重新建 WS 连接，但聊天记录按 P2.4 由 localStorage 恢复；验收断言据此校验（旧 window 标记消失 + 历史气泡仍在），不要求清空历史。
+  - **测试夹具**：`test_p33_plugin.py` 导入 `plugin/__init__.py` 验证 `register()` 时临时置 `sys.dont_write_bytecode=True`，避免在仓库 `plugin/` 生成 `__pycache__` 污染源码树/安装一致性断言。
+
 ## F1（P1.1，2026-12-31）：pytest 用 `uv run --with pytest` 叠在 Hermes venv python 上跑
 
 - 证据：8 个 Hermes venv python 全都没有 pytest；`uv run --python "$HERMES_PY" --with pytest` 以 overlay 方式工作（实测 pytest 9.2.0 + fastapi 0.133.1 + httpx 0.28.1 + speech.transcription 同时可 import），不改 Hermes venv。
