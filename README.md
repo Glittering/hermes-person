@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-163%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-166%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -72,8 +72,8 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 ### 4）点「连续」，直接开口聊，还能插话
 
 - **操作**：点输入框旁麦克风右边的 **连续**（变绿即开启），不用按住，直接说；说完停一下她会自动识别并回复。她说话时直接开口就能打断，她会停下来听你这段，说完自动接上。再点一次「连续」关闭。
-- **你会看到**：右上角提示变成「连续对话中 · 请说…」→ 你一开口变「听你说…」，按钮变橙色；她回复时提示「回复中…（可直接开口打断）」。
-- **小提示**：建议戴耳机——外放时她的声音可能被麦克风录回去误触发打断（已做浏览器回声消除约束 + 播报期提高门限，但不同设备外放效果不一）。
+- **你会看到**：右上角提示变成「连续对话中 · 请说…」→ 你一开口变「听你说…」，按钮变橙色、底部实时电平条跟着声音跳动；浏览器标签标题前会出现 `[连续]` / `[听你说]`；她回复时提示「回复中…（可直接开口打断）」。短于约 0.4 秒的「嗯」「你好」会提示「刚才太短了，请再说一次」；提交后若转写超过 20 秒还没回来会提示「识别超时了，请再说一次」并自动回到待机，不会卡在「识别中…」。
+- **小提示**：建议戴耳机——外放时她的声音可能被麦克风录回去误触发打断（已做浏览器回声消除约束 + 仅播放期提高门限 + 播完 400ms 回声尾保护，但不同设备外放效果不一）。**环境背景音（电视、影视对白、旁人说话）也会被当成你说的自动提交**，不用时请点一下「连续」关掉；排查问题时可看运行日志里的 `[hermes-person]` 行（`voice.start` / `voice.end bytes` / `STT ok 耗时` / `playback.done`）。
 
 ![连续对话：播报中开口打断后自动接下一轮](docs/assets/continuous.png)
 
@@ -88,7 +88,7 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 | **模型标签协议** | 模型可输出 `[emote:happy][act:bounce][fx:sparkle]` 主动表演；白名单校验 + 流式剥离，不污染气泡和 TTS |
 | **流式文字对话** | 走 Hermes Gateway Runs API（`/v1/runs` + SSE）；支持停止、连续发消息、会话续聊；聊天记录存 `localStorage`，刷新后还在 |
 | **按住说话** | 浏览器录音（`webm/opus` 分片上传）→ Hermes 本地 `faster-whisper` 转写 + OpenCC 繁转简 → 自动作为消息发给 Hermes；松手到收到转写实测 **376.6ms** |
-| **连续对话（P4.2）** | 麦克风右边的「连续」开关：长驻麦克风 + WebAudio 能量 VAD 自动断句（开口 160ms 确认、静音 700ms 且累计语音 ≥800ms 自动提交、单段 ≤15s 兜底），录成 WAV 走现有本地 STT → Hermes → 流式 TTS 闭环；播报/思考中持续监听，开口即发 `stop` 打断并进入下一轮（回声门限 ×2.2）；关闭/断线自动释放麦克风 |
+| **连续对话（P4.3）** | 麦克风右边的「连续」开关：长驻麦克风 + WebAudio 能量 VAD 自动断句（开口 160ms 确认、静音 700ms 且累计语音 ≥400ms 自动提交，覆盖「你好」等短句、单段 ≤15s 兜底），录成 WAV 走现有本地 STT → Hermes → 流式 TTS 闭环；播报期才抬高起始门限 ×2.2 防回声（停播后再守 400ms 回声尾），思考/识别期恢复正常门限可轻声插话；开口即发 `stop` 打断并进入下一轮；按钮底部实时电平条、标签标题 `[连续]`/`[听你说]`、太短/识别超时明确提示并自动恢复；关闭/断线自动释放麦克风 |
 | **流式语音播报** | 首段按 ≥6 字逗号子句即时切出抢首声；后续按整句合成保留自然语调（长句 ≥16 字才保底在逗号切）；WebAudio 整段解码后裁掉首尾静音（每段省约 1.0s），按逗号 220ms / 句号 460ms 自然停顿；嘴型由真实音频驱动，打断先 25ms 淡出再放弃未播；**文字→首声实测 1.26–1.68s**（门槛 ≤2.5s），首声可在文本生成完成前开始 |
 | **工具细分表演** | `terminal → lean`、`read_file / search_files / web_search → peek`、`write_file / patch → nod`、`browser → thinking`、`image_gen → sparkle`；未命中的工具默认 `lean` |
 | **审批展示** | `approval.request` 弹审批条 + 歪头；`approval.respond` 支持 Hermes session-authority 严格响应体与 legacy 两种格式；允许 / 拒绝 / 停止后状态正确回落 |
@@ -171,15 +171,16 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 连续对话自动断句 | 开启后 1.5s 静默 **0 次误触发**；真实中文语音自动提交 WAV（约 2.9s / 272KB）→ 本地 STT **0.86s** 返回转写，全程无需按键；真实回复与 TTS 播报 3 段全部播完，0 JS 报错 |
 | 播报中开口打断 | 假麦克风注入：安静回声 1.3s（RMS 低于回声门限）**0 误打断**；大声开口 **392ms** 发出 `stop`，播放源 30ms 淡出（停止调用到 ended 约 35ms），随后自动转写「我想换个话题」并开启新回复 |
 | 连续模式手动停止 | 播报中点停止：30ms 淡出停源，状态回到「连续对话中 · 请说…」，连续监听保持开启；关闭开关释放麦克风轨道（track.stop 计数 +1） |
+| 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
 | 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
 | 模型舞台标签命中率 | **1/1（100%）**，原始输出无 `[...]` 残留 |
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **163 passed**（非 live 154 + live 9）；Node 单测 **53/53**（含连续语音 VAD 12/12、播放引擎 11/11） |
+| 自动化测试 | 全量 **166 passed**（非 live 157 + live 9）；Node 单测 **57/57**（含连续语音 VAD 16/16、播放引擎 11/11） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D15）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D16）。
 
 ---
 
@@ -204,6 +205,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | `HERMES_PERSON_HOST` | `127.0.0.1` | 陪伴端监听地址 |
 | `HERMES_PERSON_PORT` | `8790` | 陪伴端端口 |
 | `HERMES_PERSON_STT_WARMUP` | `1` | 设为 `0` 关闭启动时 STT 预热 |
+| `HERMES_PERSON_DIAG` | `1`（`run.sh` 默认开启） | 设为 `0` 关闭 `[hermes-person]` 语音/播放诊断日志（`voice.start`、`voice.end bytes`、`STT ok 耗时`、`playback.done`、`ws stop`） |
 | `HERMES_TTS_VOICE` | `zh-CN-XiaoxuanNeural` | TTS 音色 |
 | `HERMES_PERSON_URL` | `http://127.0.0.1:8790/` | Electron 壳加载地址（自动追加 `mini=1`） |
 | `HERMES_API_HOST` / `HERMES_API_PORT` / `HERMES_API_KEY` | `127.0.0.1` / `8642` / 读 `API_SERVER_KEY` | 覆盖 Hermes Gateway 连接（也兼容 `API_SERVER_HOST` / `API_SERVER_PORT` / `API_SERVER_KEY`） |
@@ -227,14 +229,16 @@ window.hpPlaybackConfig = {
 ```js
 window.hpVoiceConfig = {
   prerollMs: 300,            // 开口前保留的预录音（毫秒），避免吃掉第一个字
+  echoTailMs: 400,           // 播报停止后的回声尾保护（毫秒，期间仍按回声门限）
+  sttTimeoutMs: 20000,       // 提交后等转写的最长时限（>=1000ms 生效），超时提示并回待机
   vad: {
     threshold: 0.025,        // 基础语音 RMS 门限
     startMs: 160,            // 连续开口多久确认开始
     endSilenceMs: 700,       // 静音多久自动断句提交
-    minSpeechMs: 800,        // 单段累计语音至少多久才提交（过滤短噪声）
+    minSpeechMs: 400,        // 单段累计语音至少多久才提交（覆盖「你好」等短句，短噪声丢弃并提示）
     maxSegmentMs: 15000,     // 单段最长兜底
     lowFactor: 0.55,         // 说话段内“有声”判定比例
-    echoFactor: 2.2          // 播报/思考中起始门限倍数（防回声误打断）
+    echoFactor: 2.2          // 仅播放期起始门限倍数（防回声误打断；思考/识别期不抬高）
   }
 };
 ```
@@ -290,21 +294,23 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 154 passed, 9 deselected
+# 157 passed, 9 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 163 passed
+# 166 passed
 ```
 
 **Node 单测**
 
 ```bash
 node --test app/tests/test_playback.js      # 播放引擎/静音裁剪/标点停顿/配置覆盖 11/11
-node --test app/tests/test_voice_vad.js     # 连续语音 VAD/自动断句/WAV/回声门限 12/12
+node --test app/tests/test_voice_vad.js     # 连续语音 VAD/自动断句/WAV/回声门限/短句与回声尾 16/16
+node --test app/tests/test_reconnect.js     # 自动重连/续聊 7/7
+node --test app/tests/test_mouth_driver.js  # 音量口型驱动 8/8
 node --test app/tests/test_p32_desktop.js   # Electron 小窗契约 8/8
 node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 ```
@@ -313,7 +319,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 
 ## 🧭 已知边界
 
-- **连续对话不是全双工实时语音流**：P4.2 已提供「连续」开关（VAD 自动断句、免按住多轮、播报中开口打断），但底层仍是「说完一段 → WAV 上传 → 本地 faster-whisper → Hermes → 流式 TTS」，不是边说边流式识别/边生成的全双工实时引擎（方案 B 仍待评估）。外放可能被回声误触发，建议戴耳机；连续对话在 Chromium 实测通过，Safari 仅播放链路实测、连续采集未单独验收。
+- **连续对话不是全双工实时语音流**：P4.3 已把「连续」开关打磨到日常可用（VAD 自动断句、400ms 短句可提交、播报中开口打断、思考/识别期可轻声插话、太短/超时提示并自动恢复、实时电平与标题状态、回声尾 400ms），但底层仍是「说完一段 → WAV 上传 → 本地 faster-whisper → Hermes → 流式 TTS」，不是边说边流式识别/边生成的全双工实时引擎（方案 B 仍待评估）。**电视/影视对白/旁人说话等环境背景音会被 VAD 当成用户语音自动提交**（本轮真实排查就遇到连续提交 5 轮背景影视对白），当前未做声纹或唤醒词过滤，建议戴耳机、不用时关「连续」；Safari 曾真实触发连续采集与回复链路，但自动化验收仅在 Chromium 完成，Safari 连续采集未单独验收。
 - **依赖本机 Hermes**：这是一个本地前端，不是云端托管服务；需要本机 Gateway 与 8790 后端在线。Electron 只是轻壳，服务没起时会先显示离线页并自动探测恢复。
 - **Dashboard 形态**：Hermes v1.1.2 推荐迁移到 Gateway Webapp，Dashboard 顶部有弃用横幅；当前 Dashboard 插件仍正常可用，Webapp 版适配尚未做。
 - **Electron 分发**：当前是开发态 `npm start`，未做安装包打包、签名与公证；不注册系统开机自启。
@@ -337,7 +343,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 
 ## 📚 文档与致谢
 
-- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D15](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
+- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D16](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
 - [Electron 小窗说明](desktop/README.md) · [Dashboard 插件说明](plugin/README.md)
 - 后端内核：[Hermes Agent](https://github.com/NousResearch/hermes-agent)；TTS：[edge-tts](https://github.com/rany2/edge-tts)；繁转简：内置 vendored [opencc-python-reimplemented](https://github.com/poikilos/opencc-python-reimplemented)（Apache-2.0）
 
