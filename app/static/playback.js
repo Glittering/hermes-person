@@ -135,7 +135,7 @@
         (function (e) {
           var p;
           try {
-            p = load(e.seg.url, e.ctrl ? e.ctrl.signal : undefined);
+            p = load(e.seg.url, e.ctrl ? e.ctrl.signal : undefined, e.seg);
           } catch (err) {
             p = Promise.reject(err);
           }

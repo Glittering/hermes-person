@@ -171,8 +171,9 @@ def test_stream_job_collects_words_writes_sidecar_and_meta_endpoint_serves_it(tm
     assert r.status_code == 200
     assert r.json() == {"key": key, "ready": True, "words": want}
 
-    # 缓存命中路径只读 sidecar，不触发合成
-    assert not (tmp_path / "tts" / f"{key}.mp3").exists() or job.cache_path.is_file()
+    # 已落盘的 sidecar 会被重复读取返回一致结果（不依赖内存里的 job 状态）
+    r2 = client.get("/api/tts/meta", params={"text": text})
+    assert r2.status_code == 200 and r2.json() == r.json()
 
 
 def test_stream_retry_drops_boundaries_from_failed_attempt(tmp_path, monkeypatch):

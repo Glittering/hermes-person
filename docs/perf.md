@@ -716,3 +716,28 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 输出：`/tmp/hp_p63_accept.out`、`/tmp/hp_p63_result.json`、`/tmp/hp_p63_accept.png`。
 
 **结论：P6.3 PASS**（多拍分镜、cheer/peek、否定式安慰边界、micro 让位、并发 TTS 分镜顺序竞态修复；Python 277/Node 73 全绿，真实页面 0 JS 报错）。**剩余**：P6.4 edge-tts WordBoundary 词级对齐（按需，解决长句比例估时误差）、P6.5 持续生命感/分层 rig（呼吸/视线/倾听 + 骨骼分层叠加）；模型残尾 20s 级延迟仍是后续需要处理的独立链路问题。新增 D26。
+
+
+## P6.4 Edge WordBoundary 词级对齐（2027-01-01）
+
+**背景/目标**：P6.2/P6.3 用有效字比例 × 裁剪后音频时长估算 cue 时刻，语速/停顿不均时误差明显（真实样本「别哭，我陪着你。」trim 后 1369ms，offset 3 比例估 456ms，真实「我」词边界应为 691ms，动作提前约 235ms）。本节点接入 edge-tts `WordBoundary` 真实词时间戳，同时不能牺牲首声延迟，并保留比例估时作为旧缓存/缺数据时的降级。
+
+**实现**（红测 `df57996` → 实现转绿）：
+- `app/tts.py`：长连接池 speech.config 改为 `sentenceBoundaryEnabled:false / wordBoundaryEnabled:true`，`TTSConfig(..., "WordBoundary")`；库通道 `Communicate(..., boundary="WordBoundary")`；`_EdgeConn.synthesize` 解析 `audio.metadata` JSON 帧、库通道解析 `WordBoundary` chunk，统一归一化为 `[{text,startMs,endMs}]`（tick/10000 转 ms，HTML unescape）。`contextvars.ContextVar` + `capture_word_boundaries(sink)` 负责采集，保持 `_iter_edge_audio(text,voice)` 旧签名；`_iter_edge_audio_retry` 每次尝试独立缓冲、仅成功尝试提交词表，失败重试不重复。流任务完成后原子写 `<sha1>.words.json`（空词表不写）；新增 `words_for_text` / `GET /api/tts/meta?text=` 返回 `{key,ready,words}`（旧缓存无 sidecar → `ready:false`，400 校验）。
+- `app/static/stage.js`：新增 `wordTimeMs(text,offset,words,clipStartMs)`（按有效字累计定位目标词，取 `startMs - clipStartMs`，夹到 `[0,durationMs]`，标点落下一词起点）；`cueDelayMs` 优先词时间，缺失/覆盖不到时回退比例；`planSegmentCues` / `createRunner.start` 透传 `{clipStartMs}`。
+- `app/static/app.js` + `playback.js`：`load(e.seg.url, signal, e.seg)` 把段对象传入 `loadAudioClip`；整段音频 fetch 完成后再请求 `/api/tts/meta`（与 `decodeAudioData` 并行，取不到不阻塞），`ready:true` 时将词表挂到 `seg.words`；`onPlayStart` 传 `clip.start * 1000` 给舞台时钟。`index.html` 静态资源升到 `?v=20270101-6`。
+- 测试：新增 `app/tests/test_tts_words.py` 6 条（配置标志、`audio.metadata` 解析、库通道 boundary/采集、流任务 sidecar + meta 路由、失败重试词表不重复、旧缓存 not-ready/参数校验）；更新 `test_tts.py` FakeComm 边界参数；`test_stage_clock.js` 新增词时间/裁剪扣除/回退/透传 2 条；`test_playback_wiring.py` 新增接线断言。
+
+**自动化测试**：
+- 非 live **275 passed, 9 deselected**（8.04s）；全量 **284 passed**（38.32s，含 live 9）。
+- Node **75/75**（舞台时钟 6/6）。
+- 真实 Edge 长连接池探针：「别哭，我陪着你。周末要不要一起出门？」首块 1032.2ms、总 1117.9ms，38 块 26784B，10 个词边界（别 100ms → 出门 3162.5–3600ms），mp3 与 `.words.json` 同目录落盘。
+
+**真实 8790 验收**（PID 85326 对 SIGTERM 未退出，`kill -9` 后重启为 PID 88984；`/tmp/hp_p64_accept.py`，headless Chromium + 真实 Gateway）：
+- 降级路径验证：首次运行时 P6.3 遗留的旧缓存 mp3 没有 sidecar，A_multi/C_question 的 `seg.words` 为 0，`/api/tts/meta` 200 返回 `ready:false`，页面按比例估时正常播放、0 JS 报错。清理这三条旧测试缓存后重跑，三回合 meta 均 200，`wordsCount` 分别为 6/6/4。
+- A_multi：「别难过，我陪着你。周末要不要一起出门？」；seg0 6 词 `sad+lean@0` 开播同刻；seg1 词表 `周末100–512.5 / 要不要525–912.5 / 一起925–1212.5 / 出门1225–1662.5`，clipStart 167.98ms，plan `thinking@0 + think@357ms`；页面 8882ms 切 thinking、9240ms（+358ms）托腮思考，收尾点头；0 JS 报错。
+- B_lean：「别哭，我陪着你。」；6 词，clipStart 158.64ms，durationMs 1369ms，plan `sad@0 + lean@691ms`；页面 20032ms 开播、20724ms（+692ms）触发 lean（旧比例估时 456ms）；0 JS 报错。
+- C_question：「周末要不要一起出门？」；4 词，clipStart 167.98ms，durationMs 1540ms，plan `thinking@0 + think@357ms`；页面 26110ms 开播、26470ms（+360ms）托腮思考；0 JS 报错。
+- 输出：`/tmp/hp_p64_accept.out`、`/tmp/hp_p64_result.json`、`/tmp/hp_p64_accept.png`。
+
+**结论：P6.4 PASS**（词级时间戳双通道采集 + sidecar + `/api/tts/meta` + 前端音频加载并行取词 + 按词起点调度 + 比例估时降级；Python 284/Node 75 全绿，真实页面 0 JS 报错）。**剩余**：P6.5 持续生命感与分层 rig（呼吸/视线/倾听 + 骨骼分层叠加）；旧缓存 mp3 无 sidecar 只能回退比例估时（重新合成即生成）；Edge 词起点较感知起音略早约 70–100ms 属源数据特性，未加魔法补偿。新增 D27。

@@ -322,13 +322,13 @@
     if (stageRunner) { stageRunner.cancel(); stageRunner = null; }
   }
 
-  function startSegmentStage(seg, durationMs) {
+  function startSegmentStage(seg, durationMs, clipStartMs) {
     stopSegmentStage();
     if (!seg || !window.hpStage || typeof window.hpStage.createRunner !== 'function') return;
     stageRunner = window.hpStage.createRunner(function (cmd) {
       if (window.rig) rig.apply(cmd);
     });
-    stageRunner.start(seg, Number(durationMs) || 0);
+    stageRunner.start(seg, Number(durationMs) || 0, { clipStartMs: Number(clipStartMs) || 0 });
   }
 
   function ensurePlaybackEngine() {
@@ -345,9 +345,11 @@
         // P5.3：该段真正开播时触发句级轻量微动作（首段无 micro；主动作期间 rig 会跳过）
         if (window.rig && seg && seg.micro) rig.apply({ micro: seg.micro });
         // P6.2：按裁剪后的音频时长启动段内表演分镜（offset 0 的表情/特效立即生效）
+        // P6.4：把裁剪起点交给舞台时钟，用它把 seg.words 的原始 mp3 词时间戳换算到裁剪后时间轴
         const durMs = (clip && isFinite(clip.start) && isFinite(clip.end))
           ? Math.max(0, (clip.end - clip.start) * 1000) : 0;
-        startSegmentStage(seg, durMs);
+        const clipStartMs = (clip && isFinite(clip.start)) ? clip.start * 1000 : 0;
+        startSegmentStage(seg, durMs, clipStartMs);
         if (window.rig) rig.setTalking(true);
         startMouth();
       },
@@ -363,13 +365,33 @@
     return playbackEngine;
   }
 
-  function loadAudioClip(url, signal) {
+  function loadWordTimings(seg, signal) {
+    if (!seg || !seg.text || typeof fetch !== 'function') return Promise.resolve(null);
+    const metaUrl = '/api/tts/meta?text=' + encodeURIComponent(seg.text);
+    return fetch(metaUrl, { signal: signal, cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (!data || !data.ready || !Array.isArray(data.words) || !data.words.length) return null;
+        return data.words;
+      })
+      .catch(function () { return null; });
+  }
+
+  function loadAudioClip(url, signal, seg) {
     return fetch(url, { signal: signal, cache: 'no-store' })
       .then(function (res) {
         if (!res.ok) throw new Error('TTS HTTP ' + res.status);
         return res.arrayBuffer();
       })
-      .then(function (ab) { return decodeAudioBuffer(ab); });
+      .then(function (ab) {
+        // P6.4：整段音频到齐后再取词边界 sidecar（此时服务端已落盘），与解码并行；
+        // 取不到/旧缓存无 sidecar 时不阻塞播放，舞台时钟自动回退有效字比例估时。
+        const wordsP = loadWordTimings(seg, signal);
+        return Promise.all([decodeAudioBuffer(ab), wordsP]).then(function (out) {
+          if (seg && out[1] && out[1].length) seg.words = out[1];
+          return out[0];
+        });
+      });
   }
 
   function decodeAudioBuffer(ab) {

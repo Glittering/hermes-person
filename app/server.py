@@ -40,7 +40,7 @@ from app.hermes_runs import (
 import app.stt as stt_mod
 import app.tts as tts_mod
 from app.stt import transcribe_bytes
-from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, TAIL_IDLE_S, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
+from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, TAIL_IDLE_S, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url, words_for_text
 
 log = logging.getLogger("hermes_person.server")
 
@@ -212,6 +212,16 @@ async def stream_tts(request: Request, text: str = ""):
         media_type="audio/mpeg",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/api/tts/meta")
+async def tts_meta(text: str = ""):
+    """P6.4：返回某个 TTS 文本的 WordBoundary 词时间戳 sidecar（缓存完成前 ready=False，前端回退比例估时）。"""
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail="text is required")
+    if len(text) > 500:
+        raise HTTPException(status_code=400, detail="text too long (max 500)")
+    return words_for_text(text, settings=get_settings())
 
 
 @app.get("/api/tts/{name}")

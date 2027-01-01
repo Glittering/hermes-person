@@ -12,6 +12,8 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import html
+import json
 import logging
 import os
 import shlex
@@ -19,6 +21,7 @@ import time
 import uuid
 import weakref
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote
@@ -32,6 +35,130 @@ TONE_END = "~～"                       # P4.6：句尾语气波浪号（好呀~
 CLOSERS = "”’」』）】》\"')"
 SOFT_BREAK = "，,、：:"
 MAX_SENTENCE_LEN = 40
+
+# P6.4：WordBoundary 采集。Edge 的偏移/时长单位是 100ns tick（1ms = 10000 tick）；
+# 用 ContextVar 把当前合成任务的 sink 传到底层流，保持 _iter_edge_audio(text, voice) 的旧签名不变。
+_BOUNDARY_SINK: ContextVar[Optional[list[dict]]] = ContextVar("hermes_person_word_boundaries", default=None)
+
+
+@contextlib.contextmanager
+def capture_word_boundaries(sink: list[dict]):
+    """在当前异步上下文内把 Edge WordBoundary 事件收集到 sink（退出时恢复原 sink）。"""
+    token = _BOUNDARY_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _BOUNDARY_SINK.reset(token)
+
+
+def _record_word_boundary(text: str, offset, duration) -> None:
+    """把一条 WordBoundary（tick 单位）换算成 {text, startMs, endMs} 追加到当前 sink。"""
+    sink = _BOUNDARY_SINK.get()
+    if sink is None:
+        return
+    if not text:
+        return
+    try:
+        start_ticks = int(offset)
+        duration_ticks = int(duration)
+    except (TypeError, ValueError):
+        return
+    if start_ticks < 0 or duration_ticks < 0:
+        return
+    start_ms = round(start_ticks / 10000.0, 2)
+    end_ms = round((start_ticks + duration_ticks) / 10000.0, 2)
+    sink.append({"text": html.unescape(str(text)), "startMs": start_ms, "endMs": end_ms})
+
+
+def _record_edge_metadata(raw_data) -> None:
+    """解析 Edge audio.metadata 文本帧里的 WordBoundary 项（未知类型静默忽略）。"""
+    try:
+        if isinstance(raw_data, (bytes, bytearray)):
+            raw_data = raw_data.decode("utf-8")
+        payload = json.loads(raw_data)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    for item in payload.get("Metadata") or []:
+        if not isinstance(item, dict) or item.get("Type") != "WordBoundary":
+            continue
+        data = item.get("Data") or {}
+        if not isinstance(data, dict):
+            continue
+        text_field = data.get("text")
+        if isinstance(text_field, dict):
+            word = text_field.get("Text")
+        else:
+            word = text_field
+        if word:
+            _record_word_boundary(str(word), data.get("Offset", 0), data.get("Duration", 0))
+
+
+def words_cache_path(settings: Settings, key: str) -> Path:
+    return _cache_dir(settings) / f"{key}.words.json"
+
+
+def load_cached_words(settings: Settings, key: str) -> Optional[list[dict]]:
+    """读取缓存目录里的词边界 sidecar；不存在/损坏返回 None。"""
+    path = words_cache_path(settings, key)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    items = data.get("words") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    out: list[dict] = []
+    for w in items:
+        if not isinstance(w, dict):
+            continue
+        text = w.get("text")
+        start = w.get("startMs")
+        end = w.get("endMs")
+        if not isinstance(text, str) or not text:
+            continue
+        if isinstance(start, bool) or isinstance(end, bool):
+            continue
+        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+            continue
+        out.append({"text": text, "startMs": start, "endMs": end})
+    return out
+
+
+def save_cached_words(settings: Settings, key: str, words: list[dict]) -> None:
+    """把词边界原子写入 <key>.words.json；空词表不落盘（旧行为/降级路径目录保持干净）。"""
+    if not words:
+        return
+    cache_dir = _cache_dir(settings)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = words_cache_path(settings, key)
+    tmp = cache_dir / f".{key}.{uuid.uuid4().hex}.tmp.words.json"
+    try:
+        tmp.write_text(json.dumps({"version": 1, "key": key, "words": words}, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:  # noqa: BLE001 —— sidecar 失败不影响播放，前端会回退比例估时
+        log.warning("词边界 sidecar 写入失败（%s: %s）", type(exc).__name__, exc)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def words_for_text(text: str, *, settings: Optional[Settings] = None) -> dict:
+    """给 /api/tts/meta 的结果：有 sidecar → ready=True；合成中/未完成 → ready=False + 当前已收词。"""
+    settings = settings or get_settings()
+    key = cache_key(text)
+    cached = load_cached_words(settings, key)
+    if cached is not None:
+        return {"key": key, "ready": True, "words": cached}
+    job = None
+    try:
+        loop = asyncio.get_running_loop()
+        job = _STREAMS.get((id(loop), key))
+    except RuntimeError:
+        pass
+    current = list(getattr(job, "words", []) or []) if job is not None else []
+    return {"key": key, "ready": False, "words": current}
 
 
 # ---------------------------------------------------------------- 断句
@@ -280,12 +407,15 @@ async def _iter_edge_library_audio(text: str, voice: str):
     """edge_tts 库直连（每次新建 ClientSession + WebSocket，冷启动握手约 0.8s）；作回退通道与 synthesize 路径。"""
     import edge_tts  # 延迟导入：缺库/导入失败时走命令模板降级
 
-    comm = edge_tts.Communicate(text, voice)
+    comm = edge_tts.Communicate(text, voice, boundary="WordBoundary")
     async for chunk in comm.stream():
-        if chunk.get("type") == "audio":
+        ctype = chunk.get("type")
+        if ctype == "audio":
             data = chunk.get("data")
             if data:
                 yield data
+        elif ctype == "WordBoundary":
+            _record_word_boundary(str(chunk.get("text") or ""), chunk.get("offset", 0), chunk.get("duration", 0))
 
 
 # ---------------------------------------------------------------- P4.5 Edge TTS 长连接池
@@ -335,7 +465,7 @@ def _edge_config_message(proto: dict) -> str:
         "Content-Type:application/json; charset=utf-8\r\n"
         "Path:speech.config\r\n\r\n"
         '{"context":{"synthesis":{"audio":{"metadataoptions":{'
-        '"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"'
+        '"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"true"'
         "},"
         '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"'
         "}}}}\r\n"
@@ -365,7 +495,7 @@ class _EdgeConn:
     async def synthesize(self, text: str):
         proto = _edge_proto()
         aiohttp = proto["aiohttp"]
-        cfg = proto["TTSConfig"](self.voice, "+0%", "+0%", "+0Hz", "SentenceBoundary")
+        cfg = proto["TTSConfig"](self.voice, "+0%", "+0%", "+0Hz", "WordBoundary")
         escaped = proto["escape"](proto["remove_incompatible_characters"](text))
         ssml = proto["mkssml"](cfg, escaped)
         complete = False
@@ -380,14 +510,17 @@ class _EdgeConn:
                     sep = encoded.find(b"\r\n\r\n")
                     if sep < 0:
                         raise RuntimeError("edge_tts 文本帧缺少头部分隔")
-                    params, _ = proto["get_headers_and_data"](encoded, sep)
+                    params, metadata = proto["get_headers_and_data"](encoded, sep)
                     path = params.get(b"Path")
                     if path == b"turn.end":
                         if not got_audio:
                             raise RuntimeError("NoAudioReceived: No audio was received.")
                         complete = True
                         return
-                    if path in (b"response", b"turn.start", b"audio.metadata"):
+                    if path == b"audio.metadata":
+                        _record_edge_metadata(metadata)
+                        continue
+                    if path in (b"response", b"turn.start"):
                         continue
                     raise RuntimeError(f"edge_tts 未知消息 Path={path!r}")
                 if msg.type == aiohttp.WSMsgType.BINARY:
@@ -647,10 +780,14 @@ async def _iter_edge_audio_retry(text: str, voice: str):
     """
     attempts = max(1, int(EDGE_RETRY_ATTEMPTS))
     last_exc: BaseException | None = None
+    outer_sink = _BOUNDARY_SINK.get()
     for attempt in range(1, attempts + 1):
         got = False
-        gen = _iter_edge_audio(text, voice)
+        attempt_words: list[dict] = []
+        sink_token = _BOUNDARY_SINK.set(attempt_words)
+        gen = None
         try:
+            gen = _iter_edge_audio(text, voice)
             while True:
                 if got:
                     data = await gen.__anext__()
@@ -673,11 +810,15 @@ async def _iter_edge_audio_retry(text: str, voice: str):
             if got:
                 raise
         finally:
-            try:
-                await gen.aclose()
-            except (Exception, asyncio.CancelledError):
-                pass
+            if gen is not None:
+                try:
+                    await gen.aclose()
+                except (Exception, asyncio.CancelledError):
+                    pass
+            _BOUNDARY_SINK.reset(sink_token)
         if got:
+            if outer_sink is not None and attempt_words:
+                outer_sink.extend(attempt_words)
             return
         if last_exc is None:
             last_exc = RuntimeError("TTS 产物为空")
@@ -782,6 +923,7 @@ class StreamJob:
         self.cache_path = out_path
         self.tmp_path = cache_dir / f".{key}.{uuid.uuid4().hex}.tmp.stream.mp3"
         self.chunks: list[bytes] = []
+        self.words: list[dict] = []
         self.done = False
         self.error: str | None = None
         self.task: asyncio.Task | None = None
@@ -869,11 +1011,12 @@ async def _run_stream_job(job: StreamJob, settings: Settings) -> None:
                 return
             got_audio = False
             try:
-                async for data in _iter_edge_audio_retry(job.text, settings.tts_voice):
-                    if not data:
-                        continue
-                    got_audio = True
-                    job._append(data)
+                with capture_word_boundaries(job.words):
+                    async for data in _iter_edge_audio_retry(job.text, settings.tts_voice):
+                        if not data:
+                            continue
+                        got_audio = True
+                        job._append(data)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -898,6 +1041,7 @@ async def _run_stream_job(job: StreamJob, settings: Settings) -> None:
             if not job.tmp_path.is_file() or job.tmp_path.stat().st_size == 0:
                 raise RuntimeError("TTS 临时文件为空")
             os.replace(job.tmp_path, job.cache_path)
+            save_cached_words(settings, job.key, job.words)
             _stream_release(job)
     except asyncio.CancelledError:
         _stream_release(job, "cancelled")
