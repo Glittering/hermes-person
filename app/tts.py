@@ -101,6 +101,7 @@ IDLE_FLUSH_S = 0.8
 IDLE_MIN_LEN = 18
 SOFT_MIN_LEN = 6
 FOLLOWUP_SOFT_MIN_LEN = 16
+TAIL_IDLE_S = 0.9                     # P4.4：残尾静默提前切分窗口（秒），不等 run.completed 吊尾
 
 
 class IncrementalSplitter:
@@ -115,6 +116,9 @@ class IncrementalSplitter:
       保底切一刀，避免长句合成拖慢进度；否则一直攒到终止符/idle/flush；
     - tick(now=...)：缓冲中最后一个软停顿符（，,、：:）及之前的部分 ≥ min_len 字，且距上次 delta
       ≥ idle_s 没有新内容 → 在该软停顿符处先切一刀提前合成（减少首声延迟）；
+    - P4.4 尾句静默提前切分：残尾没有终止符/软停顿（如「心情自然美美的~」），静默 ≥ tail_idle_s
+      就把整个残余切出合成，不再干等 run.completed（Hermes gateway 自动语音会把 run.completed
+      拖后 2~4s）；若软停顿 idle 条件也满足仍优先按原软停顿切法（保留后续整句语调）；
     - flush()：流终吐残尾；
     - idle_remaining()：距离下一次可空闲切句还要等多少秒（无候选时 None），供后台定时器用。
     """
@@ -122,11 +126,13 @@ class IncrementalSplitter:
     def __init__(self, *, idle_s: float = IDLE_FLUSH_S, min_len: int = IDLE_MIN_LEN,
                  soft_min_len: int = SOFT_MIN_LEN,
                  followup_soft_min_len: int = FOLLOWUP_SOFT_MIN_LEN,
+                 tail_idle_s: float = TAIL_IDLE_S,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.idle_s = idle_s
         self.min_len = min_len
         self.soft_min_len = soft_min_len
         self.followup_soft_min_len = followup_soft_min_len
+        self.tail_idle_s = tail_idle_s
         self._clock = clock
         self._buf = ""
         self._last_delta = clock()
@@ -183,28 +189,35 @@ class IncrementalSplitter:
         return max(self._buf.rfind(ch) for ch in SOFT_BREAK)
 
     def idle_remaining(self) -> Optional[float]:
-        if not self._buf:
+        if not self._buf or not self._buf.strip():
             return None
+        deadlines: list[float] = []
         idx = self._soft_cut()
-        if idx < 0 or idx + 1 < self.min_len:
+        if idx >= 0 and idx + 1 >= self.min_len:
+            deadlines.append(self._last_delta + self.idle_s)
+        if self.tail_idle_s <= 10**8:
+            deadlines.append(self._last_delta + self.tail_idle_s)
+        if not deadlines:
             return None
-        return max(0.0, self._last_delta + self.idle_s - self._clock())
+        return max(0.0, min(deadlines) - self._clock())
 
     def tick(self, now: Optional[float] = None) -> list[str]:
-        if not self._buf:
+        if not self._buf or not self._buf.strip():
             return []
         now = self._clock() if now is None else now
-        if now - self._last_delta + 1e-9 < self.idle_s:
-            return []
-        idx = self._soft_cut()
-        if idx < 0 or idx + 1 < self.min_len:
-            return []
-        prefix, rest = self._buf[: idx + 1], self._buf[idx + 1:]
-        self._buf = rest
-        pieces = [s for s in _split_long(prefix) if s.strip()]
-        if pieces:
-            self._emitted = True
-        return pieces
+        elapsed = now - self._last_delta
+        if elapsed + 1e-9 >= self.idle_s:
+            idx = self._soft_cut()
+            if idx >= 0 and idx + 1 >= self.min_len:
+                prefix, rest = self._buf[: idx + 1], self._buf[idx + 1:]
+                self._buf = rest
+                pieces = [s for s in _split_long(prefix) if s.strip()]
+                if pieces:
+                    self._emitted = True
+                return pieces
+        if self.tail_idle_s <= 10**8 and elapsed + 1e-9 >= self.tail_idle_s:
+            return self.flush()               # P4.4：尾句静默够久，整段残余提前切出
+        return []
 
     def flush(self) -> list[str]:
         rest, self._buf = self._buf, ""
@@ -249,6 +262,63 @@ async def _iter_edge_audio(text: str, voice: str):
             data = chunk.get("data")
             if data:
                 yield data
+
+
+EDGE_FIRST_CHUNK_TIMEOUT_S = 3.0      # P4.4：单次 edge 流式首块超时（秒），避免卡死干等
+EDGE_RETRY_ATTEMPTS = 2               # P4.4：首块前的瞬时失败（NoAudioReceived 等）先在进程内重试
+
+
+async def _iter_edge_audio_retry(text: str, voice: str):
+    """P4.4：`_iter_edge_audio` 的快速重试包装。
+
+    - 单次尝试若在产出任何音频块之前失败（NoAudioReceived/网络错误/首块超过
+      EDGE_FIRST_CHUNK_TIMEOUT_S），立刻新建 Communicate 重试，最多 EDGE_RETRY_ATTEMPTS 次；
+      不先走慢速 CLI 降级（省掉一次 Python 进程启动 + 重新握手，实测 2~4s）；
+    - 已经产出过音频块后失败：不重试（避免重复音频），异常原样抛出交上层收尾；
+    - 全部尝试失败：抛出最后一次异常，由调用方继续降级 command 模板。
+    """
+    attempts = max(1, int(EDGE_RETRY_ATTEMPTS))
+    last_exc: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        got = False
+        gen = _iter_edge_audio(text, voice)
+        try:
+            while True:
+                if got:
+                    data = await gen.__anext__()
+                else:
+                    try:
+                        async with asyncio.timeout(EDGE_FIRST_CHUNK_TIMEOUT_S):
+                            data = await gen.__anext__()
+                    except StopAsyncIteration:
+                        break
+                if not data:
+                    continue
+                got = True
+                yield data
+        except asyncio.CancelledError:
+            raise
+        except StopAsyncIteration:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if got:
+                raise
+        finally:
+            try:
+                await gen.aclose()
+            except (Exception, asyncio.CancelledError):
+                pass
+        if got:
+            return
+        if last_exc is None:
+            last_exc = RuntimeError("TTS 产物为空")
+        if attempt < attempts:
+            log.warning("edge_tts 流式第 %d/%d 次失败（%s: %s），立即重试",
+                        attempt, attempts, type(last_exc).__name__, last_exc)
+            await asyncio.sleep(0.02)
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _synth_edge(text: str, voice: str, out_path: Path) -> None:
@@ -431,7 +501,7 @@ async def _run_stream_job(job: StreamJob, settings: Settings) -> None:
                 return
             got_audio = False
             try:
-                async for data in _iter_edge_audio(job.text, settings.tts_voice):
+                async for data in _iter_edge_audio_retry(job.text, settings.tts_voice):
                     if not data:
                         continue
                     got_audio = True

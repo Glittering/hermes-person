@@ -39,7 +39,7 @@ from app.hermes_runs import (
 )
 import app.stt as stt_mod
 from app.stt import transcribe_bytes
-from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
+from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, TAIL_IDLE_S, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
 
 log = logging.getLogger("hermes_person.server")
 
@@ -282,6 +282,7 @@ class _RunTTS:
     MIN_LEN = IDLE_MIN_LEN
     SOFT_MIN_LEN = SOFT_MIN_LEN
     FOLLOWUP_SOFT_MIN_LEN = FOLLOWUP_SOFT_MIN_LEN
+    TAIL_IDLE_S = TAIL_IDLE_S               # P4.4：残尾静默提前切分（不等 gateway 拖后的 run.completed）
 
     def __init__(self, session: "ChatSession", run_id: str | None, gen: int):
         self.session = session
@@ -289,7 +290,8 @@ class _RunTTS:
         self.gen = gen
         self.splitter = IncrementalSplitter(idle_s=self.IDLE_S, min_len=self.MIN_LEN,
                                             soft_min_len=self.SOFT_MIN_LEN,
-                                            followup_soft_min_len=self.FOLLOWUP_SOFT_MIN_LEN)
+                                            followup_soft_min_len=self.FOLLOWUP_SOFT_MIN_LEN,
+                                            tail_idle_s=self.TAIL_IDLE_S)
         self.next_seq = 0
         self.next_send = 0
         self.ready: dict[int, dict | None] = {}
