@@ -147,6 +147,7 @@ function loadRig() {
     faceGaze,
     mouthLayer,
     heads,
+    fxLayer,
     setComputedTransform(el, v) { computedTransforms.set(el, v); },
     rootStyleProps,
   };
@@ -524,4 +525,27 @@ test('P6.10 动作舒缓化：nod 单次下垂；身体动作走 WAAPI 并在接
   assert.equal(b1.cancelled, true, '旧身体动画应被取消');
   assert.equal(b2.frames[0].transform, 'matrix(1.02, 0, 0, 1.02, 0, 3)', '新身体动作应从当前姿态接住，不跳回 none');
   assert.equal(b2.opts.duration, 1400);
+});
+
+
+test('P6.12 闲时小活动：fx:null 静默动作不喷特效；idleMotion=stretch 只动 charMotion 不改表情动作状态', () => {
+  const a = loadRig();
+  assert.equal(a.rig.apply({ act: 'think', fx: null }), true);
+  assert.equal(a.fxLayer.children.length, 0, 'fx:null 必须压制动作自带特效（闲时想事情不弹疑问符）');
+
+  const b = loadRig();
+  b.rig.apply({ act: 'think' });
+  assert.equal(b.fxLayer.children.length, 2, '默认 act:think 仍应喷 2 个疑问符，不破坏旧行为');
+
+  const g = loadRig();
+  g.rig.apply({ emote: 'sleepy' });
+  const n0 = g.animCalls.length;
+  assert.equal(g.rig.apply({ idle: 'stretch' }), true);
+  const recs = g.animCalls.slice(n0).filter((c) => c.target === g.motion);
+  assert.equal(recs.length, 1, 'stretch 必须在 charMotion 上起 WAAPI 动画');
+  assert.equal(recs[0].opts.duration, 2600);
+  assert.equal(recs[0].frames[0].transform, 'none');
+  assert.equal(recs[0].frames[recs[0].frames.length - 1].transform, 'none');
+  assert.equal(g.emoteText(), '困倦 sleepy', 'idleMotion 不得改当前表情');
+  assert.equal(g.actText(), '头部 -10°', 'idleMotion 不得改动作状态条');
 });

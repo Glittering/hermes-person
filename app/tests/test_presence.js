@@ -181,3 +181,39 @@ test('P6.11 空闲期间收到新的服务端表情会按新表情重排余温�
   h.advance(5000);
   assert.deepEqual(h.calls, []);
 });
+
+
+test('P6.12 闲时小活动态：清空旧余温；活动期间换 thinking/sleepy 不排回落定时器', () => {
+  const h = makeHarness();
+  h.p.enterSpeaking();
+  h.p.noteEmote('sad');
+  h.p.enterIdle();                     // 排了 2000ms 余温
+  assert.equal(h.pending(), 1);
+  h.p.enterIdleActivity();
+  assert.equal(h.p.getState(), 'idleActivity');
+  assert.equal(h.pending(), 0, '进入闲时活动必须取消尚未触发的余温');
+  h.p.noteEmote('thinking');
+  h.p.noteEmote('sleepy');
+  h.advance(10000);
+  assert.deepEqual(h.calls, [], '闲时活动期间不能触发余温回落');
+  assert.equal(h.p.getEmote(), 'sleepy');
+});
+
+test('P6.12 闲时活动结束：enterIdle 按当前表情兜底回落；任意交互状态可覆盖 idleActivity', () => {
+  const h = makeHarness();
+  h.p.enterIdleActivity();
+  h.p.noteEmote('thinking');
+  h.p.enterIdle();                     // 正常流程会先 apply neutral，这里验证兜底
+  h.advance(899);
+  assert.deepEqual(h.calls, []);
+  h.advance(1);
+  assert.deepEqual(h.calls, [{ emote: 'neutral' }]);
+
+  h.calls.length = 0;
+  h.p.enterIdleActivity();
+  h.p.noteEmote('sleepy');
+  h.p.enterThinking();                 // 用户突然发消息
+  assert.equal(h.p.getState(), 'thinking');
+  h.advance(5000);
+  assert.deepEqual(h.calls, [], '进入 thinking 后旧的 idleActivity 不得回写');
+});
