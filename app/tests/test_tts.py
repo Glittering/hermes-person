@@ -271,17 +271,17 @@ def test_splitter_soft_cut_matches_terminator_priority_and_no_char_loss():
 # ---------------------------------------------------------------- P4.4 尾句静默提前切分
 
 def test_splitter_tail_flushes_after_quiet_window_without_soft_break():
-    """P4.4：没有终止符/软停顿的残尾（如「心情自然美美的~」），静默 tail_idle_s 后提前切出合成，
+    """P4.4：没有终止符/软停顿的残尾（如「心情自然美美的」），静默 tail_idle_s 后提前切出合成，
     不再干等 run.completed（Hermes gateway 自动语音会把 run.completed 拖后 2~4s）。"""
     clock = [0.0]
     sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=0.9)
-    assert sp.feed("心情自然美美的~") == []
+    assert sp.feed("心情自然美美的") == []
     rem = sp.idle_remaining()
     assert rem is not None and 0 < rem <= 0.91
     clock[0] = 0.5
     assert sp.tick() == []
     clock[0] = 0.9
-    assert sp.tick() == ["心情自然美美的~"]
+    assert sp.tick() == ["心情自然美美的"]
     assert sp.flush() == []
     assert sp.idle_remaining() is None
 
@@ -291,12 +291,42 @@ def test_splitter_tail_quiet_window_resets_on_new_delta():
     sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=0.9)
     assert sp.feed("第一段") == []
     clock[0] = 0.6
-    assert sp.feed("接上~") == []                          # 仍在流式输出：计时重置
+    assert sp.feed("接上") == []                           # 仍在流式输出：计时重置
     clock[0] = 1.0
     assert sp.tick() == []                                 # 距最后 delta 仅 0.4s
     clock[0] = 1.5
-    assert sp.tick() == ["第一段接上~"]                    # 静默 0.9s → 整段残余切出
+    assert sp.tick() == ["第一段接上"]                     # 静默 0.9s → 整段残余切出
     assert sp.flush() == []
+
+
+def test_splitter_tone_tilde_cuts_tail_immediately_without_tail_wait():
+    """P4.6：句尾语气波浪号（「好呀~」「美美的～」）立即当句末切出，不再等 0.9s 残尾静默。"""
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=0.9)
+    assert sp.feed("心情自然美美的~") == ["心情自然美美的~"]
+    assert sp.idle_remaining() is None
+    assert sp.flush() == []
+
+
+def test_tilde_tone_marker_cuts_midstream_and_split_sentences():
+    assert split_sentences("好呀~我马上来。") == ["好呀~", "我马上来。"]
+    assert split_sentences("好呀～") == ["好呀～"]
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=0.9)
+    assert sp.feed("好呀~") == ["好呀~"]
+    assert sp.feed("我马上来") == []
+    assert sp.flush() == ["我马上来"]
+
+
+def test_tilde_range_before_ascii_digit_or_letter_is_not_sentence_end():
+    """范围写法（10~20、3～5、a~b）不能把波浪号当句末切断。"""
+    assert split_sentences("大概10~20分钟。") == ["大概10~20分钟。"]
+    assert split_sentences("范围3～5天，就够了。") == ["范围3～5天，就够了。"]
+    assert split_sentences("路径a~b。") == ["路径a~b。"]
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9, tail_idle_s=0.9)
+    assert sp.feed("大概10~20分钟") == []
+    assert sp.flush() == ["大概10~20分钟"]
 
 
 def test_splitter_soft_idle_still_wins_before_tail_window():
