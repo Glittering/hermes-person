@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-247%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-251%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -185,9 +185,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **247 passed**（非 live 238 + live 9）；Node 单测 **69/69**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作生命周期 7/7） |
+| 自动化测试 | 全量 **251 passed**（非 live 242 + live 9）；Node 单测 **69/69**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作生命周期 7/7） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D23）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D24）。
 
 ---
 
@@ -313,14 +313,14 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 238 passed, 9 deselected
+# 242 passed, 9 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 247 passed
+# 251 passed
 ```
 
 **Node 单测**
@@ -354,6 +354,7 @@ node --test app/tests/test_rig_lifecycle.js # 情绪底色/动作收尾/微动�
 - Electron 安装包打包、签名与公证
 - 角色/素材扩展：多套立绘、动作编排器
 - 表演继续演化（P5.4）：可选低成本小模型/规则混合语义分类，处理反讽、混合情绪与长句
+- 剧本式表演（P6）：模型按字/短语锚点写表情动作剧本，服务端校验兜底，播放端按语音时间轴执行
 
 ---
 

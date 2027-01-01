@@ -639,3 +639,28 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 审批允许/拒绝的 nod/shake 由单元测试（`test_p31_approval.py`、`test_ws_approval.py`）覆盖，本轮未在真实 Hermes 会话主动触发需授权的工具命令。
 
 **结论：P5.3 PASS**（跨轮 mood 2 轮延续后衰减、多段回复后续段微动作与真实开播对齐、审批 resolved 反馈；全量 247 passed、Node 69/69；真实页面 0 JS 报错）。**剩余**：P5.4 可选小成本模型语义分类；`tear` 特效未做；真实审批按钮点击验收未做；首轮偶发 ~20s 级模型思考延迟仍未处理。新增 D23。
+
+
+## P6.1 剧本式表演：带锚点协议 + 服务端锚点解析（2027-01-01）
+
+**背景/目标**：用户提出「让 agent 知道可以控制自己的表情/动作，说话时直接带上到哪些字什么表情，像写剧本」。P5 的模型标签是在文本流到达时立即执行，多段 TTS 时会提前于语音播放；服务端语义导演与句级 micro 只能给整轮/固定段级表演。P6 要把模型回复变成带触发锚点的剧本，由服务端解析成时间表，P6.2 再接播放时钟。
+
+**P6.1 实现**（红测 `efbeee5` → 实现转绿）：
+- `app/director.py`：`_build_stage_instructions()` 改为 387 字剧本提示（正文=台词、方括号=舞台指示隐藏不朗读；标签紧贴触发词/短句之前、不要全堆在开头；例 `[emote:sad]别难过，[act:lean]我陪着你。`；每句最多 1 个动作、不确定选 smile；白名单仍来自 `app/catalog.py`）。
+- `Director.cues`：合法标签按解析顺序记录 `{"kind","value","offset"}`；`offset` 为该标签之后干净正文的字符起点；emote 别名归一（如 `question→thinking`）、tilt clamp、非法 emote/act/fx 丢弃、单轮只记录第一个 act；标签后前导空格会跳过并修正偏移；`on_chat` 重置；`on_stop`/错误/下一轮不串。
+- `assistant.done`：仅当本轮 `cues` 非空时附带 `"cues": [...]`（整轮无模型标签时保持既有 done 形状，不破坏老断言/前端协议）；`assistant.delta` 与 `tts.segment.text` 仍是干净正文，标签零残留。P6.1 暂保留旧即时 rig 行为（P6.2 再接播放调度）。
+
+**自动化测试**：
+- 定向 `test_stage_protocol.py + test_director.py` **44 passed**；新增/更新：提示词剧本契约（≤600 含脚本要求与示例）、`test_script_cues_anchor_to_clean_text_offsets`、`test_script_cues_skip_space_normalize_alias_and_drop_invalid`、`test_script_cues_only_keep_accepted_tags_and_reset_each_turn`、`test_done_message_carries_script_cue_timeline`、WS 端到端断言 `done.cues`。
+- 全量**非 live 242 passed, 9 deselected**（7.70s）；**全量 251 passed**（40.38s，含 live 9）；Node **69/69**。
+
+**真实 8790 UI 验收**（`/tmp/hp_p61_accept.py`，已重启 8790 为 P6.1 PID 76498，`/tmp/hermes-person-run.log`）：
+- 回合 A「我今天有点委屈，你安慰我一下好吗」：回复「委屈就说给我听，我先不急着哭。」；`assistant.done.cues = [{"kind":"act","value":"sway","offset":0},{"kind":"emote","value":"happy","offset":0}]`（模型仍把标签堆在开头，未按剧本贴到词前）；语义导演照常在 3001ms 纠正为 `{"emote":"sad","act":"lean","fx":"sweat"}`，最终保持「难过 sad」，0 JS 报错。
+- 回合 B 三句回复「今天多云，风有点大。出门得注意保暖。周末要不要出门？」：模型完全没写标签，`done` 无 `cues` 字段；TTS 3 段与 seg1/seg2 的 micro nod/tilt 保持原行为，0 JS 报错。
+
+**模型剧本遵循率探针**（干净会话 `hermes-person-p61-probe`，直接 `create_run(... instructions=STAGE_INSTRUCTIONS)`，不经历史消息）：
+- 安慰提示原始输出：`哎呀，委屈的事当然得跟我说哦，先别硬撑着。慢慢讲，什么事让你这么难受？`（无任何标签）
+- 三句提示原始输出：`今天多云，风有点大。你想出门出去转转吗？`（无任何标签，且只给两句）
+- 结论：P6.1 协议/解析/诊断链路已通，但当前免费模型（`upstage/solar-mini-4-5:free`）在干净会话里没有遵循剧本提示，页面历史还会把它带回「开头堆标签」的旧习惯。后续节点必须把服务端校验/纠正/锚点兜底作为必选项，并评估更强模型或更硬的结构约束；P6.1 不宣称已实现播放端同步。
+
+**结论：P6.1 PASS（协议/解析/诊断层）**；全量 251 passed、Node 69/69；真实页面 0 JS 报错；模型遵循率问题已如实记录，待 P6.2/P6.3 解决播放调度与服务端兜底。新增 D24。

@@ -10,6 +10,9 @@
   错误 emote/重复 act），流终无线索且模型没给合法 emote 则默认 emote:smile；emote 别名归一 thinking。
 - P5.3 自然化：跨轮 mood 延续/衰减（强情绪结束后中性回复保留短暂余色，默认 TTL=2 轮）；长回复
   后续段在真正开播时触发轻量 micro 动作（nod/tilt/sway）；审批允许/拒绝后点头/摇头反馈。
+- P6.1 剧本锚点：提示词要求模型把标签紧贴触发短语之前；解析时把合法标签记成
+  `{"kind","value","offset"}` 时间表（offset = 干净正文中的字符起点，别名归一、前导空格跳过），
+  `assistant.done.cues` 仅在模型写过剧本标签时附带；旧即时 rig 行为暂保留，P6.2 再交给播放时钟调度。
 - 标签流式剥离：正文里的 `[emote|act|fx|tilt:值]` 立刻转成 rig 消息，不进气泡/朗读文本。
   未闭合的 `[` 尾巴（≤32 字符）暂存等下一个 delta；超长 / 非白名单类型当普通文本原样放行；非法值丢弃并 warn。
 - 白名单（唯一来源 app/catalog.py）：emote 只开放 MODEL_EMOTIONS（talk/blink 不行）；act 每轮只采纳第一个；
@@ -57,16 +60,19 @@ def _approval_request_id(frame: dict) -> str:
 
 
 def _build_stage_instructions() -> str:
-    """P1.6 舞台协议（D3）：作为 /v1/runs 的 instructions 附加给模型（≤300 字，白名单取自 catalog）。"""
+    """P6.1 剧本式舞台协议（D24）：正文 = 台词，方括号 = 紧贴触发短语之前的舞台指示，隐藏不朗读。
+
+    白名单仍唯一来自 app/catalog.py；输出保持精简，便于模型在流式输出中把标签放在对应短语前。
+    """
     return (
-        "舞台标签（隐藏不朗读）\n"
+        "你在写一份会直接演出的表演剧本：正文是台词，方括号是舞台指示（隐藏不朗读）。\n"
         f"[emote:表情] {'/'.join(MODEL_EMOTIONS)}\n"
         f"[act:动作] {'/'.join(ACTIONS)}\n"
         f"[fx:特效] {'/'.join(FX)}\n"
         f"[tilt:角度] {TILT['min']}~{TILT['max']}\n"
-        "像朋友口语聊天，先接情绪；每轮1个emote，最多1个act；不确定选smile；不解释。"
+        "写法：标签紧贴触发它的词或短句之前，不要全堆在开头；例：[emote:sad]别难过，[act:lean]我陪着你。\n"
+        "像朋友口语聊天，先接情绪；每句最多1个动作，表情只在情绪转折时换；不确定选smile；不解释。"
     )
-
 
 STAGE_INSTRUCTIONS = _build_stage_instructions()
 
@@ -90,6 +96,7 @@ class Director:
         self._saw_emote = False
         self._saw_fx = False
         self._fallback_done = False
+        self.cues: list[dict] = []           # P6.1：本轮模型剧本锚点（grow-only，on_chat 重置）
         self._mood: str | None = None       # P5.3：跨轮情绪余韵（底色）
         self._mood_left = 0                  # 还能延续几个中性回合
         self._mood_carried = False           # 本轮是否用了延续 mood 作为默认表情
@@ -113,6 +120,7 @@ class Director:
         self._last_emote = "thinking"
         self._last_act = "think"
         self._fallback_done = False
+        self.cues = []
         self._mood_carried = False
         self._last_lean = None
         self.approval_request_id = None
@@ -236,6 +244,13 @@ class Director:
             chunk = chunk.lstrip(" \t")
         if not chunk:
             return []
+        # P6.1：标签后若跟空格再起短语，锚点跳过前导空格，指向真正开始的第一个字
+        before_len = len(self._clean_text)
+        lead = len(chunk) - len(chunk.lstrip(" \t"))
+        if lead:
+            for cue in self.cues:
+                if cue["offset"] == before_len:
+                    cue["offset"] += lead
         self.text += chunk
         self._clean_text += chunk
         return [{"type": "assistant.delta", "delta": chunk}]
@@ -263,6 +278,7 @@ class Director:
             if value in MODEL_EMOTIONS:
                 self._saw_emote = True
                 self._last_emote = value
+                self._record_cue("emote", value)
                 if raw in EMOTE_ALIASES and not self._act_used:
                     # 模型写 emote:question/think 本意是“疑惑/思考”，顺手补托腮动作
                     self._act_used = True
@@ -280,10 +296,12 @@ class Director:
                 return []
             self._act_used = True
             self._last_act = value
+            self._record_cue("act", value)
             return [_rig(act=value)]
         if kind == "fx":
             if value in FX:
                 self._saw_fx = True
+                self._record_cue("fx", value)
                 return [_rig(fx=value)]
             log.warning("忽略非法 fx 标签: %r", value)
             return []
@@ -297,8 +315,13 @@ class Director:
                 log.warning("忽略非法 tilt 标签: %r", value)
                 return []
             n = max(float(TILT["min"]), min(float(TILT["max"]), n))
+            self._record_cue("tilt", n)
             return [_rig(tilt=n)]
         return []
+
+    def _record_cue(self, kind: str, value) -> None:
+        """P6.1：记下合法剧本标签的锚点（干净正文字符偏移，指向标签后第一个短语）。"""
+        self.cues.append({"kind": kind, "value": value, "offset": len(self._clean_text)})
 
     def _flush(self) -> list[dict]:
         if not self._buf:
@@ -464,7 +487,11 @@ class Director:
     # ------------------------------------------------------------ 终态
 
     def _done_msg(self) -> dict:
-        return {"type": "assistant.done", "text": self.text.strip()}
+        msg = {"type": "assistant.done", "text": self.text.strip()}
+        if self.cues:
+            # P6.1：仅当本轮有剧本锚点时附带，避免改变无标签回合的既有 done 形状
+            msg["cues"] = [dict(c) for c in self.cues]
+        return msg
 
     def _finish_completed(self) -> list[dict]:
         out = self._close_pending_approval("completed") + self._flush()

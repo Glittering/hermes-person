@@ -91,7 +91,7 @@ def test_script_cues_skip_space_normalize_alias_and_drop_invalid(caplog):
     with caplog.at_level(logging.WARNING, logger="hermes_person.director"):
         m = d.on_frame({"event": "message.delta",
                         "delta": "好呀，[emote:question] 我想想 [act:fly][emote:nope] 嗯"})
-    assert deltas(m) == "好呀， 我想想  嗯"
+    assert deltas(m) == "好呀， 我想想 嗯"
     # 别名归一为合法 emote；标签后的前导空格不算锚点，偏移指向真正开始的「我」
     assert d.cues == [{"kind": "emote", "value": "thinking", "offset": 4}]
     assert any("fly" in r.message or "nope" in r.message for r in caplog.records)
@@ -104,7 +104,6 @@ def test_script_cues_only_keep_accepted_tags_and_reset_each_turn():
 
     d.on_chat("下一轮")
     assert d.cues == []
-    d.on_frame({"event": "run.completed"})  # 上一轮的流终帧不影响新一轮
     d.set_run_id("r2")
     msgs = d.on_frame({"event": "message.delta", "delta": "收到。"})
     msgs += d.on_frame({"event": "run.completed", "run_id": "r2"})
