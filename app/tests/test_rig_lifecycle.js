@@ -80,7 +80,7 @@ function loadRig() {
   const mouthLayer = makeEl();
   const computedTransforms = new Map();
   const animCalls = [];
-  [headLife, headWrap, microWrap, faceGaze].forEach((el) => {
+  [motion, headLife, headWrap, microWrap, faceGaze].forEach((el) => {
     el.animate = function (frames, opts) {
       const rec = { target: el, frames, opts, cancelled: false };
       rec.cancel = function () { rec.cancelled = true; };
@@ -140,6 +140,7 @@ function loadRig() {
     actText: () => statusAct.textContent,
     statusPill,
     animCalls,
+    motion,
     headLife,
     headWrap,
     microWrap,
@@ -166,7 +167,7 @@ test('P5.1 动作结束后回到 baseEmote（不是动作自带表情，也不�
   rig.apply({ act: 'shake' });
   assert.equal(emoteText(), '难过 sad');            // 动作不改表情底色
   assert.equal(actText(), '动作：摇头');
-  advance(760);                                      // shake dur 700 + 60
+  advance(900);                                      // shake dur 820 + 60
   assert.equal(actText(), '头部 -10°');
   assert.equal(emoteText(), '难过 sad');            // 动作结束仍是本轮底色，而不是 smile
   advance(12000);
@@ -207,31 +208,54 @@ test('P5.1 动作进行中收到 emote-only 指令：表情更新，动作仍正
   assert.equal(emoteText(), '惊讶 surprised');       // 收尾回到新的底色
 });
 
-test('P6.5 micro 走独立 microWrap 图层：不改变状态，主动作期间仍可叠加', () => {
-  const { rig, advance, emoteText, actText, animCalls, headWrap, microWrap } = loadRig();
+test('P6.10 句级 micro：身体动作期间可叠加；头部动作开始时平滑收拢在途 micro 并抑制新 micro', () => {
+  const { rig, advance, emoteText, actText, animCalls, headWrap, microWrap, motion, setComputedTransform } = loadRig();
   rig.apply({ emote: 'sad' });
   const n0 = animCalls.length;
   assert.equal(rig.apply({ micro: 'nod' }), true);
   assert.equal(animCalls.length, n0 + 1);
   assert.equal(animCalls[n0].target, microWrap);
-  assert.equal(animCalls[n0].opts.duration, 320);
+  assert.equal(animCalls[n0].opts.duration, 360, 'P6.10 微动作放缓到 360ms');
   assert.equal(emoteText(), '难过 sad');
   assert.equal(actText(), '头部 -10°');
 
-  // P6.5 分层：动作在 headWrap，句级微动作在 microWrap，互不取消、可同时收尾
-  rig.apply({ act: 'nod' });
-  assert.equal(actText(), '动作：点头');
-  assert.equal(animCalls[animCalls.length - 1].target, headWrap);
+  // 身体动作在 motion 上用 WAAPI，不占 headWrap，句级 micro 仍可叠加
+  rig.apply({ act: 'bounce' });
+  const bodyRec = animCalls[animCalls.length - 1];
+  assert.equal(bodyRec.target, motion);
+  assert.equal(actText(), '动作：蹦跳');
   const n1 = animCalls.length;
   assert.equal(rig.apply({ micro: 'tilt' }), true);
   assert.equal(animCalls.length, n1 + 1);
   assert.equal(animCalls[n1].target, microWrap);
   assert.equal(animCalls[n1].opts.duration, 460);
+  const prevMicro = animCalls[n1];
   assert.equal(emoteText(), '难过 sad');
+
+  // 头部主动作开始：在途 micro 从当前姿态 140ms 收拢到 none，不再叠加点头
+  const midPose = 'matrix(1, 0.02, -0.02, 1, 0, 4)';
+  setComputedTransform(microWrap, midPose);
+  const n2 = animCalls.length;
+  rig.apply({ act: 'nod' });
+  const afterHead = animCalls.slice(n2);
+  const headCall = afterHead.find((c) => c.target === headWrap);
+  const settle = afterHead.find((c) => c.target === microWrap);
+  assert.ok(headCall, 'nod 应在 headWrap 播头部动作');
+  assert.ok(settle, '头部动作开始时应收拢在途 micro');
+  assert.equal(settle.frames[0].transform, midPose, '收拢动画从当前姿态起手');
+  assert.equal(settle.frames[settle.frames.length - 1].transform, 'none');
+  assert.equal(settle.opts.duration, 140);
+  assert.equal(prevMicro.cancelled, true, '旧 micro 动画应被取消，由 140ms 收拢动画接住');
   assert.equal(actText(), '动作：点头');
 
-  advance(960);
+  const n3 = animCalls.length;
+  rig.apply({ micro: 'tilt' });
+  assert.equal(animCalls.length, n3, '头部主动作在途时应抑制新 micro（不新增动画）');
+  advance(900);                                     // nod dur 820 + 60
   assert.equal(actText(), '头部 -10°');
+  rig.apply({ micro: 'tilt' });
+  assert.equal(animCalls.length, n3 + 1, '头部动作收尾后恢复 micro');
+  assert.equal(animCalls[n3].target, microWrap);
   assert.equal(emoteText(), '难过 sad');
 });
 
@@ -244,18 +268,25 @@ test('P5.3 未知 micro 忽略，不改变状态也不抛错', () => {
   assert.equal(actText(), '头部 -10°');
 });
 
-test('P6.5 待机持续生命感：不说话时自动在 headLife / faceGaze 上产生微动', () => {
-  const { advance, emoteText, actText, animCalls, headLife, faceGaze } = loadRig();
-  advance(14000);
-  const idle = animCalls.filter((c) => c.target === headLife || c.target === faceGaze);
-  assert.ok(idle.length >= 2, `14s 内应至少触发 2 次待机微动，实际 ${idle.length}`);
-  assert.ok(idle.some((c) => c.target === faceGaze), '应包含视线微动（faceGaze 层）');
-  assert.ok(idle.some((c) => c.target === headLife), '应包含倾听/待机头部微动（headLife 层）');
+test('P6.10 待机静养：空闲时不自动播放任何整头动作（headLife/faceGaze 0 次），也不改状态', () => {
+  const { rig, advance, emoteText, actText, animCalls, headLife, faceGaze } = loadRig();
+  const n0 = animCalls.length;
+  advance(16000);
+  const idle = animCalls.slice(n0).filter((c) => c.target === headLife || c.target === faceGaze);
+  assert.equal(idle.length, 0, `待机 16s 不应有整头/整脸生命感动画，实际 ${idle.length}`);
   assert.equal(emoteText(), '微笑 smile');
+  assert.equal(actText(), '头部 -10°');
+
+  rig.apply({ emote: 'neutral' });
+  const n1 = animCalls.length;
+  advance(16000);
+  const idle2 = animCalls.slice(n1).filter((c) => c.target === headLife || c.target === faceGaze);
+  assert.equal(idle2.length, 0, 'neutral 待机 16s 也不应有整头/整脸生命感动画');
+  assert.equal(emoteText(), '平静 neutral');
   assert.equal(actText(), '头部 -10°');
 });
 
-test('P6.5 说话中暂停待机微动，停止说话后恢复', () => {
+test('P6.10 待机静养：说话中与停声后都不再自动播放整头动画', () => {
   const { rig, advance, animCalls, headLife, faceGaze } = loadRig();
   rig.setTalking(true);
   const n0 = animCalls.length;
@@ -266,7 +297,7 @@ test('P6.5 说话中暂停待机微动，停止说话后恢复', () => {
   rig.setTalking(false);
   advance(14000);
   const after = animCalls.slice(n0).filter((c) => c.target === headLife || c.target === faceGaze);
-  assert.ok(after.length >= 2, '停止说话后应恢复待机生命感');
+  assert.equal(after.length, 0, '停止说话进入待机后也不应自动做整头动作');
 });
 
 test('P6.5 呼吸按表情调节节奏与幅度（CSS 变量）', () => {
@@ -298,7 +329,7 @@ test('P6.7 倾听态：apply({listen:true}) 在 headLife 以更快节奏播放�
   assert.equal(actText(), '头部 -10°');
 });
 
-test('P6.7 退出倾听会取消在途动画并恢复待机 LIFE；进入说话自动结束倾听', () => {
+test('P6.7/P6.10 退出倾听取消在途动画并回到静养；进入说话自动结束倾听', () => {
   const { rig, advance, animCalls, headLife, faceGaze } = loadRig();
   rig.apply({ listen: true, emote: 'neutral' });
   advance(2200);
@@ -311,8 +342,7 @@ test('P6.7 退出倾听会取消在途动画并恢复待机 LIFE；进入说话�
   assert.equal(last.cancelled, true, '退出倾听应取消在途动画');
   advance(15000);
   const after = animCalls.slice(n1);
-  assert.ok(after.length >= 2, '退出倾听后应恢复待机微动');
-  assert.ok(after.every((c) => [1900, 2300, 2800, 3000].includes(c.opts.duration)), '退出后应回到待机 LIFE 时长');
+  assert.equal(after.length, 0, '退出倾听后应回到静养，不再自动播放整头微动');
 
   rig.apply({ listen: true, emote: 'neutral' });
   advance(2200);
@@ -424,7 +454,7 @@ test('P6.9 在途动画被新动画接替时从当前姿态起手，避免瞬间
   const second = animCalls[animCalls.length - 1];
   assert.equal(first.cancelled, true, '旧微动作应被取消');
   assert.equal(second.frames[0].transform, midPose, '新微动作首帧应接住旧动画当前姿态');
-  assert.equal(second.frames[1].transform, 'rotate(2.4deg)', '其余关键帧保持不变');
+  assert.equal(second.frames[1].transform, 'rotate(1.6deg)', '其余关键帧按 P6.10 更克制幅度保持');
   assert.equal(second.opts.duration, 460);
 
   // 主动作层同样从当前姿态接续
@@ -436,4 +466,57 @@ test('P6.9 在途动画被新动画接替时从当前姿态起手，避免瞬间
   const a2 = animCalls[animCalls.length - 1];
   assert.equal(a1.cancelled, true);
   assert.equal(a2.frames[0].transform, 'matrix(1, 0, 0, 1, 0, 2)');
+});
+
+
+/* ===== P6.10 待机静养 / 眨眼眼睑 / 动作衔接红测 ===== */
+
+test('P6.10 眨眼只叠加在底帧上：neutral/thinking 自动眨眼时不会切回 smile 整脸', () => {
+  const { rig, advance, heads } = loadRig();
+  for (const em of ['neutral', 'thinking']) {
+    rig.apply({ emote: em });
+    advance(400); // 先完成上一轮 leaving 清理
+    let seen = false;
+    for (let i = 0; i < 800; i++) {
+      advance(10);
+      if (heads.blink.classList.contains('on')) { seen = true; break; }
+    }
+    assert.equal(seen, true, `${em} 待机应仍会自动眨眼`);
+    assert.equal(heads[em].classList.contains('on'), true, `${em} 底帧必须保持 on`);
+    assert.equal(heads.blink.classList.contains('on'), true, '眨眼帧作为叠加层 on');
+    assert.equal(heads.smile.classList.contains('on'), false, '眨眼时不能闪回 smile 整脸');
+    assert.equal(heads.smile.classList.contains('leaving'), false, '眨眼时不能有 smile leaving 叠层');
+    advance(140);
+    assert.equal(heads.blink.classList.contains('on'), false);
+    assert.equal(heads[em].classList.contains('on'), true);
+    assert.equal(heads.smile.classList.contains('on'), false);
+  }
+});
+
+test('P6.10 动作舒缓化：nod 单次下垂；身体动作走 WAAPI 并在接替时平滑接住当前姿态', () => {
+  const { rig, animCalls, headWrap, motion, setComputedTransform, actText } = loadRig();
+  rig.apply({ act: 'nod' });
+  const h = animCalls.filter((c) => c.target === headWrap).pop();
+  assert.ok(h, 'nod 应有 headWrap 动画');
+  assert.equal(h.opts.duration, 820, 'nod 收敛为 820ms 单次点头');
+  const dips = h.frames.filter((f) => String(f.transform).includes('translateY(1.4%)'));
+  assert.equal(dips.length, 1, `nod 应只有一次主下垂，实际 ${dips.length}`);
+  assert.match(dips[0].transform, /translateY\(1\.4%\) rotate\(-1\.6deg\)/);
+  assert.ok(h.frames.length <= 4, `nod 不应再有第二轮回弹，关键帧 ${h.frames.length} 个`);
+
+  setComputedTransform(motion, 'matrix(1.03, 0, 0, 1.03, 0, 0)');
+  rig.apply({ act: 'lean' });
+  const b1 = animCalls.filter((c) => c.target === motion).pop();
+  assert.ok(b1, 'lean 应在 charMotion 上用 WAAPI 播放');
+  assert.equal(b1.opts.duration, 900, 'lean 收敛为 900ms');
+  assert.ok(b1.frames.some((f) => String(f.transform).includes('scale(1.05)')), 'lean 缩放收敛到 1.05');
+  assert.ok(!b1.frames.some((f) => String(f.transform).includes('scale(1.09)')), '不应再用 1.09 的大缩放');
+  assert.equal(actText(), '动作：凑近');
+
+  setComputedTransform(motion, 'matrix(1.02, 0, 0, 1.02, 0, 3)');
+  rig.apply({ act: 'sway' });
+  const b2 = animCalls.filter((c) => c.target === motion).pop();
+  assert.equal(b1.cancelled, true, '旧身体动画应被取消');
+  assert.equal(b2.frames[0].transform, 'matrix(1.02, 0, 0, 1.02, 0, 3)', '新身体动作应从当前姿态接住，不跳回 none');
+  assert.equal(b2.opts.duration, 1400);
 });

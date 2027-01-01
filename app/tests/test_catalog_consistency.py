@@ -119,10 +119,11 @@ def test_index_stage_has_layered_rig():
 
 def test_rig_css_has_actions_and_stage():
     css = RIG_CSS.read_text(encoding="utf-8")
-    for a in ("bounce", "cheer", "surprise", "shy", "lean", "sway", "doze", "peek"):
-        assert f".act-{a}" in css, f"rig.css 缺 .act-{a}"
     for frag in ("--tilt", ".char-motion", ".head-tilt", ".head.on", ".fx-layer", ".fx-item"):
         assert frag in css
+    # P6.10：身体动作改由 rig.js 的 BODY_MOTION 用 WAAPI 播放（便于在途接替时从当前矩阵起手）
+    rig = RIG_JS.read_text(encoding="utf-8")
+    assert _js_block_keys(rig, "BODY_MOTION") == ["bounce", "cheer", "surprise", "shy", "lean", "sway", "doze", "peek"]
 
 
 def test_catalog_api():
