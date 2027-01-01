@@ -73,18 +73,26 @@ function loadRig() {
   const heads = {};
   exprKeys.forEach((k) => { heads[k] = makeEl({ dataset: { expr: k } }); });
   const motion = makeEl();
+  const headLife = makeEl();
   const headWrap = makeEl();
+  const microWrap = makeEl();
+  const faceGaze = makeEl();
   const animCalls = [];
-  headWrap.animate = function (frames, opts) {
-    animCalls.push({ frames, opts });
-    return { cancel() {} };
-  };
+  [headLife, headWrap, microWrap, faceGaze].forEach((el) => {
+    el.animate = function (frames, opts) {
+      animCalls.push({ target: el, frames, opts });
+      return { cancel() {} };
+    };
+  });
   const fxLayer = makeEl();
   const stage = {
     querySelectorAll(sel) { return sel === '.head' ? exprKeys.map((k) => heads[k]) : []; },
     querySelector(sel) {
       if (sel === '#charMotion') return motion;
+      if (sel === '#headLife') return headLife;
       if (sel === '#headWrap') return headWrap;
+      if (sel === '#microWrap') return microWrap;
+      if (sel === '#faceGaze') return faceGaze;
       if (sel === '#fxLayer') return fxLayer;
       return null;
     },
@@ -126,6 +134,11 @@ function loadRig() {
     actText: () => statusAct.textContent,
     statusPill,
     animCalls,
+    headLife,
+    headWrap,
+    microWrap,
+    faceGaze,
+    rootStyleProps,
   };
 }
 
@@ -185,32 +198,32 @@ test('P5.1 动作进行中收到 emote-only 指令：表情更新，动作仍正
   assert.equal(emoteText(), '惊讶 surprised');       // 收尾回到新的底色
 });
 
-test('P5.3 micro 轻量动作不改变表情/动作状态，主动作期间跳过', () => {
-  const { rig, advance, emoteText, actText, animCalls } = loadRig();
+test('P6.5 micro 走独立 microWrap 图层：不改变状态，主动作期间仍可叠加', () => {
+  const { rig, advance, emoteText, actText, animCalls, headWrap, microWrap } = loadRig();
   rig.apply({ emote: 'sad' });
   const n0 = animCalls.length;
   assert.equal(rig.apply({ micro: 'nod' }), true);
   assert.equal(animCalls.length, n0 + 1);
+  assert.equal(animCalls[n0].target, microWrap);
   assert.equal(animCalls[n0].opts.duration, 320);
   assert.equal(emoteText(), '难过 sad');
   assert.equal(actText(), '头部 -10°');
 
-  // 主动作进行中不做 micro，避免和主表演抢头部骨骼
+  // P6.5 分层：动作在 headWrap，句级微动作在 microWrap，互不取消、可同时收尾
   rig.apply({ act: 'nod' });
-  const n1 = animCalls.length;
   assert.equal(actText(), '动作：点头');
-  assert.equal(rig.apply({ micro: 'tilt' }), true);
-  assert.equal(animCalls.length, n1);
-  assert.equal(emoteText(), '难过 sad');
-
-  // 主动作结束后恢复 micro
-  advance(960);
-  assert.equal(actText(), '头部 -10°');
+  assert.equal(animCalls[animCalls.length - 1].target, headWrap);
+  const n1 = animCalls.length;
   assert.equal(rig.apply({ micro: 'tilt' }), true);
   assert.equal(animCalls.length, n1 + 1);
+  assert.equal(animCalls[n1].target, microWrap);
   assert.equal(animCalls[n1].opts.duration, 460);
   assert.equal(emoteText(), '难过 sad');
+  assert.equal(actText(), '动作：点头');
+
+  advance(960);
   assert.equal(actText(), '头部 -10°');
+  assert.equal(emoteText(), '难过 sad');
 });
 
 test('P5.3 未知 micro 忽略，不改变状态也不抛错', () => {
@@ -220,4 +233,44 @@ test('P5.3 未知 micro 忽略，不改变状态也不抛错', () => {
   assert.equal(animCalls.length, n0);
   assert.equal(emoteText(), '微笑 smile');
   assert.equal(actText(), '头部 -10°');
+});
+
+test('P6.5 待机持续生命感：不说话时自动在 headLife / faceGaze 上产生微动', () => {
+  const { advance, emoteText, actText, animCalls, headLife, faceGaze } = loadRig();
+  advance(14000);
+  const idle = animCalls.filter((c) => c.target === headLife || c.target === faceGaze);
+  assert.ok(idle.length >= 2, `14s 内应至少触发 2 次待机微动，实际 ${idle.length}`);
+  assert.ok(idle.some((c) => c.target === faceGaze), '应包含视线微动（faceGaze 层）');
+  assert.ok(idle.some((c) => c.target === headLife), '应包含倾听/待机头部微动（headLife 层）');
+  assert.equal(emoteText(), '微笑 smile');
+  assert.equal(actText(), '头部 -10°');
+});
+
+test('P6.5 说话中暂停待机微动，停止说话后恢复', () => {
+  const { rig, advance, animCalls, headLife, faceGaze } = loadRig();
+  rig.setTalking(true);
+  const n0 = animCalls.length;
+  advance(26000);
+  const during = animCalls.slice(n0).filter((c) => c.target === headLife || c.target === faceGaze);
+  assert.equal(during.length, 0, '说话期间不应叠加待机头部/视线动画');
+
+  rig.setTalking(false);
+  advance(14000);
+  const after = animCalls.slice(n0).filter((c) => c.target === headLife || c.target === faceGaze);
+  assert.ok(after.length >= 2, '停止说话后应恢复待机生命感');
+});
+
+test('P6.5 呼吸按表情调节节奏与幅度（CSS 变量）', () => {
+  const { rig, rootStyleProps } = loadRig();
+  assert.equal(rootStyleProps['--breath-dur'], '4.8s');
+  assert.equal(rootStyleProps['--breath-y'], '-3px');
+  rig.apply({ emote: 'sleepy' });
+  assert.equal(rootStyleProps['--breath-dur'], '6.6s');
+  assert.equal(rootStyleProps['--breath-y'], '-4.2px');
+  rig.apply({ emote: 'sad' });
+  assert.equal(rootStyleProps['--breath-dur'], '5.8s');
+  rig.apply({ emote: 'happy' });
+  assert.equal(rootStyleProps['--breath-dur'], '4.2s');
+  rig.apply({ emote: 'thinking' });
+  assert.equal(rootStyleProps['--breath-dur'], '5.4s');
 });

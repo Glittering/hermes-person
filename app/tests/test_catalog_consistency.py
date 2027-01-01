@@ -102,6 +102,21 @@ def test_index_html_local_assets_and_heads():
     assert RIG_CSS.is_file()
 
 
+def test_index_stage_has_layered_rig():
+    """P6.5：舞台 DOM 拆成 body/head(角度+生命感+动作+微动作)/eyes/face 分层，呼吸由 CSS 变量驱动。"""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    ids = ['id="headTilt"', 'id="headLife"', 'id="headWrap"', 'id="microWrap"', 'id="faceGaze"']
+    pos = [html.index(x) for x in ids]
+    assert pos == sorted(pos), f"分层 DOM 嵌套顺序不对: {pos}"
+    assert html.index('id="faceGaze"') < html.index('data-expr="smile"')
+    css = RIG_CSS.read_text(encoding="utf-8")
+    for frag in (".head-life", ".micro-wrap", ".face-gaze", "var(--breath-dur", "var(--breath-y", "animation:breathe var(--breath-dur"):
+        assert frag in css, f"rig.css 缺 {frag}"
+    rig = RIG_JS.read_text(encoding="utf-8")
+    for q in ("#headLife", "#microWrap", "#faceGaze"):
+        assert q in rig, f"rig.js 未绑定 {q}"
+
+
 def test_rig_css_has_actions_and_stage():
     css = RIG_CSS.read_text(encoding="utf-8")
     for a in ("bounce", "cheer", "surprise", "shy", "lean", "sway", "doze", "peek"):
