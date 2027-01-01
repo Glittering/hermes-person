@@ -525,3 +525,28 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 **服务重启**：旧 8790（PID 93965）`kill` 后未退出、新进程绑定失败（`Errno 48`），`kill -9` 后重启成功（新 PID 43181，`/tmp/hermes-person-run.log`：`Uvicorn running on http://127.0.0.1:8790`、Safari 旧页面自动重连 `WebSocket /ws accepted`、`STT warm-up done in 996ms`）。8791 隔离实例已清理。
 
 **结论：P4.4 PASS**（红测 `fc4aef2` → 实现 `7618aa6`；非 live 162 + live 9 绿、Node 57/57；隔离真机实测文字→首段 1.23–1.28s、残尾在 `run.completed` 前发出、模拟首块前 `NoAudioReceived` 时 1.28s 恢复首声）。**仍未动 gateway 的重复 auto-TTS**（`voice.auto_tts: true` 每轮 2–3.5s 且拖后 `run.completed`）；如后续授权把 `gateway_voice_mode.json` 增加 `api_server:hermes-person-web: off` 并重启 gateway，可再省掉每轮重复合成与 edge_tts 争用。新增 D17。
+
+## P4.5 语音首声再提速：Edge TTS 长连接池预热/复用（2027-01-01）
+
+**背景/取证**：用户问「还能不能再快一些」。P4.4 后隔离真机文字→首段约 1.23–1.28s，其中首块前重试兜底和残尾切分已去掉秒级空窗，但每次流式合成仍要重新建立 Edge WebSocket 连接。读 `edge_tts 7.3.1` 的 `Communicate.__stream`：每次合成新建 `aiohttp.ClientSession` + WebSocket 握手，发送 `speech.config` 与 SSML，收到 `turn.end` 就关闭。探针 `/tmp/edge_ws_reuse.py` 实测：单次握手到连接建立约 **0.830s**；同一 WS 依次发送 5 个 SSML（每轮新 `connect_id`/`date_to_string`）全部成功，热连接每轮首块音频约 **0.20–0.34s**、`turn.end` 约 0.21–0.34s，产出的字节数与 `edge_tts` 库输出一致（如「既然关了语音，」12096B、「那我就用文字和你聊天，哈~」18144B）。`/tmp/edge_ws_idle.py` 验证连接空闲 10s/30s/60s 后仍可用（先音频 0.4–0.5s、`turn.end` 0.4–0.5s）；初版手写 `speech.config` JSON 花括号错误被服务端 close 1007，改成与 `Communicate` 完全一致的 config 字符串后正常。说明收益来自省掉每轮约 0.8s 握手，多轮复用协议可行。
+
+**实现**（`app/tts.py`、`app/server.py`）：
+- `app/tts.py`：原 `_iter_edge_audio`（`edge_tts.Communicate`）重命名为 `_iter_edge_library_audio`，`_synth_edge` 保持走库路径（兼容既有测试 monkeypatch 与单句缓存路径）；新增常量 `EDGE_POOL_IDLE_TARGET=2`、`EDGE_POOL_MAX_WARMING=2`、`EDGE_POOL_CONNECT_COOLDOWN_S=2.0`、`EDGE_POOL_STALE_S=45.0`、`EDGE_POOL_CONNECT_TIMEOUT_S=10`、`EDGE_POOL_RECV_TIMEOUT_S=30`、`EDGE_POOL_MAX_TEXT_BYTES=4000`。
+- `_edge_proto()`（`lru_cache`）加载 `edge_tts.communicate` 助手与常量/DRM/ssl 上下文；`_edge_config_message()` 生成与 `Communicate` 相同的 `speech.config`；`_EdgeConn` 封装 session+ws，`synthesize(text)` 每轮发 SSML（`mkssml(TTSConfig(voice,...SentenceBoundary), escape(remove_incompatible_characters(text)))`），忽略 `response/turn.start/audio.metadata`，`turn.end` 必须有音频否则抛 `RuntimeError("NoAudioReceived: No audio was received.")`；二进制帧按前 2 字节头长度解析，只产出 `Path=audio` 的非空音频；异常/提前关闭/`GeneratorExit` 时置 `_broken=True`。
+- `_connect_edge_conn(voice)` 建 `aiohttp.ClientSession(trust_env=True, timeout=...)` 并 `ws_connect(WSS_URL&ConnectionId&Sec-MS-GEC..., compress=15, headers=DRM.headers_with_muid(WSS_HEADERS), ssl=ssl_ctx)`，连接后发 config；失败关闭 session。`_EdgePool` 维护 idle deque + warming 计数 + 后台任务集：`warm(stale_after_s=None)` 淘汰过期空闲连接并补足；`acquire` 取可用 idle 否则新建；`release` 归还，`discard` 关闭并补；`aclose` 取消后台任务并关闭 idle。
+- `_EDGE_POOLS`（按 event loop 的 WeakKeyDictionary）→ voice 映射；`warm_edge_pool(voice=None)` 受 `HERMES_PERSON_TTS_WARMUP`（默认开，`0/false/no/off` 关）控制；`close_edge_pools()` 清当前 loop 全部池。`_iter_edge_audio(text, voice)`：文本 ≤4000 字节优先走池；池在产出首块前失败则 warning 并回退 `_iter_edge_library_audio`，已产出音频后再失败直接抛出（不重复音频）；超长文本走库。
+- `app/server.py`：lifespan 启动时异步 `warm_edge_pool()`（不阻塞），finally `await close_edge_pools()`；`ChatSession.submit_chat` 与 `on_voice_start` 开头 `warm_edge_pool(self.settings.tts_voice)`——模型思考/录音识别期间提前握好连接。`app/tests/conftest.py` autouse 设置 `HERMES_PERSON_TTS_WARMUP=0`，避免单测 TestClient lifespan 真连微软。
+
+**自动化测试**（红测 `08b0d3a` → 实现 `bcb6a28`；另补 live 收尾清理）：
+- 新增 `app/tests/test_tts_pool.py` 15 条：池 warm/复用并归还、坏连接 acquire 丢弃、成功 release / 中途失败 discard、生成器提前 aclose 丢弃、stale 替换、`_iter_edge_audio` 池优先/池失败回退库/池产出后失败不回退/超长文本走库、`_EdgeConn` 假 WS 协议解析与 XML 转义、`turn.end` 无音频报 `NoAudioReceived` 并置 broken、提前放弃置 broken、lifespan 后台预热不阻塞及禁用跳过、`on_voice_start`/`submit_chat` 触发 warm；单测不联网。
+- `app/tests/test_tts_stream.py` 的 live 用例收尾调用 `tts_mod.close_edge_pools()`，避免 `asyncio.run` 关闭 loop 后留下空闲池连接报 `Unclosed client session / Event loop is closed`。
+- 结果：`test_tts_pool.py` 15 passed（0.23s）；全量非 live **177 passed, 9 deselected**（7.66s）；live **9 passed**（31.01s）；Node 6 文件 **57/57**（0 fail）。live 单条冷启动 `test_live_stream_first_chunk_before_complete` 实测 first_chunk 1138ms / total 1399ms（单次冷握手，不反映服务端预热池）。
+
+**真机时延验证**：
+- 池基准（`/tmp/p45_pool_bench.py`，真实 Edge）：`warm_edge_pool` 调度 2 条，**833ms 就绪**（idle=2）；顺序三句 `first=220ms/total=300ms`、`235/320ms`、`199/275ms`；并发两路 `first=200ms/242ms`、total 281/339ms。重跑前一次实测 `warm ready 821ms`、顺序首块 309/592/396ms。
+- 隔离实例（8791 `/tmp/hp_latency_srv.py`，真实 Hermes Gateway + 真实 edge_tts，探针 `/tmp/hp_latency_probe.py` 同轮测 Safari/Chrome UA）：
+  - 轮1「用一句很短的话说说现在的心情，句尾带波浪号~」：首 delta +7.42s「心情美美的，刚被夸了一遍~」→ `tts.segment seq0`「心情美美的，」+7.84s（**文字→首段 0.42s**，旧 P4.4 约 1.23s）→ seq1「刚被夸了一遍~」+8.77s → `assistant.done` +9.39s；Safari req +7.84s / hdr +7.94s / first +7.94s / end +7.94s，Chrome req +7.88s / hdr +7.89s / first +7.89s / end +7.93s，bytes 12240；服务端日志无「长连接池失败」warning。
+  - 轮2「再说一句很短的，告诉我今晚吃什么好，句尾带波浪号~」：首 delta +2.38s「今晚就来一份热腾腾的炒面加个蛋吧~」（整段无逗号/句号，走 0.9s 尾句静默）→ seq0 +4.05s（**文字→首段 1.67s**）→ done +4.41s；Safari req +4.05s / hdr +4.12s / end +4.12s。说明热池把合成压到约 0.3–0.5s，但无标点整句回复仍由 `TAIL_IDLE_S=0.9s` 主导。
+- 生产 8790 已重启为 P4.5（新 PID 47554，旧进程 43181 `kill -9`；日志 `/tmp/hermes-person-run.log`，旧日志备份 `/tmp/hermes-person-run.log.pre-p45`）：启动后 `STT warm-up done in 1031ms`、Safari 旧页面自动 WS 重连；`lsof -p 47554 -a -iTCP` 可见 2 条到 Edge `150.171.27.10:443` 的 ESTABLISHED 预热连接。8791 隔离实例已清理。
+
+**结论：P4.5 PASS**（红测 `08b0d3a` → 实现 `bcb6a28` + 测试收尾清理；非 live 177 + live 9 绿、Node 57/57；热池首块 0.20–0.24s，隔离真机有逗号回复文字→首段 0.42s，生产 8790 已有 2 条预热长连接）。**剩余空间**：① 无标点/单句短回复首声仍等 0.9s 残尾静默（约 1.1–1.7s），可评估把 `~`/`～` 视为句末或缩短尾窗（需先定义不打断正常流式语调的规则）；② Hermes gateway `voice.auto_tts: true` 每轮重复合成 2–3.5s 仍存在，关闭需改 `~/.hermes/gateway_voice_mode.json` 并重启 gateway，待用户决定。新增 D18。
