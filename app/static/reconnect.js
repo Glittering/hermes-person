@@ -5,6 +5,9 @@
  *    服务端普通消息不带序号逐条 +1；resume 回放的帧带 `_seq`（1 基）→ 对齐到该值后继续 +1；
  *    非 run 消息（hello.ok / transcript / resume.ok / resume.miss）不计数。
  *  - resumeMessage(runId, lastSeq)：构造 {type:'resume', run_id, last_seq}。
+ *  - P4.7 createHeartbeat()：WebSocket 常驻心跳（默认每 15s 发 ping，5s 无任何服务端消息/pong 判死），
+ *    由 app.js 在建连后启动；收到任意服务端消息 onSeen() 清除超时；probe() 立即探活；
+ *    判死回调 onDead(reason) 触发强制断开 + 即时重连（不走退避等待）。
  * Node 单测见 app/tests/test_reconnect.js。
  */
 (function (root, factory) {
@@ -13,7 +16,8 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
   var DELAYS = [500, 1000, 2000, 5000];
-  var NON_RUN_TYPES = { 'hello.ok': 1, 'transcript': 1, 'resume.ok': 1, 'resume.miss': 1 };
+  var NON_RUN_TYPES = { 'hello.ok': 1, 'transcript': 1, 'resume.ok': 1, 'resume.miss': 1, 'pong': 1 };
+  var HEARTBEAT_DEFAULTS = { intervalMs: 15000, timeoutMs: 5000 };
 
   function createBackoff(opts) {
     opts = opts || {};
@@ -51,11 +55,116 @@
     return { type: 'resume', run_id: (typeof runId === 'string' && runId) ? runId : null, last_seq: ls };
   }
 
+  function _positiveNum(v, fallback) {
+    return (typeof v === 'number' && isFinite(v) && v > 0) ? v : fallback;
+  }
+
+  function createHeartbeat(opts) {
+    opts = opts || {};
+    var intervalMs = _positiveNum(opts.intervalMs, HEARTBEAT_DEFAULTS.intervalMs);
+    var timeoutMs = _positiveNum(opts.timeoutMs, HEARTBEAT_DEFAULTS.timeoutMs);
+    var now = (typeof opts.now === 'function') ? opts.now : function () { return Date.now(); };
+    var setIntervalFn = (typeof opts.setInterval === 'function') ? opts.setInterval : setInterval;
+    var clearIntervalFn = (typeof opts.clearInterval === 'function') ? opts.clearInterval : clearInterval;
+    var setTimeoutFn = (typeof opts.setTimeout === 'function') ? opts.setTimeout : setTimeout;
+    var clearTimeoutFn = (typeof opts.clearTimeout === 'function') ? opts.clearTimeout : clearTimeout;
+    var sendPing = (typeof opts.sendPing === 'function') ? opts.sendPing : function () { return true; };
+    var onDead = (typeof opts.onDead === 'function') ? opts.onDead : function () {};
+
+    var running = false;
+    var dead = false;
+    var pingSeq = 0;
+    var seenToken = 0;
+    var intervalId = null;
+    var timeoutId = null;
+
+    function clearPongTimer() {
+      if (timeoutId !== null) {
+        clearTimeoutFn(timeoutId);
+        timeoutId = null;
+      }
+    }
+
+    function clearAllTimers() {
+      if (intervalId !== null) {
+        clearIntervalFn(intervalId);
+        intervalId = null;
+      }
+      clearPongTimer();
+    }
+
+    function markDead(reason) {
+      if (!running || dead) return;
+      dead = true;
+      running = false;
+      clearAllTimers();
+      try { onDead(reason); } catch (e) { /* 忽略回调异常，避免打断清理 */ }
+    }
+
+    function pingNow() {
+      if (!running || dead) return false;
+      clearPongTimer();
+      pingSeq += 1;
+      var id = pingSeq;
+      var token = seenToken;
+      var ok = true;
+      try { ok = sendPing(id, now()); } catch (e) { ok = false; }
+      if (ok === false) {
+        markDead('send_failed');
+        return false;
+      }
+      timeoutId = setTimeoutFn(function () {
+        timeoutId = null;
+        if (running && !dead && seenToken === token) markDead('pong_timeout');
+      }, timeoutMs);
+      return true;
+    }
+
+    function start() {
+      if (running) return;
+      running = true;
+      dead = false;
+      seenToken = 0;
+      pingSeq = 0;
+      intervalId = setIntervalFn(function () { pingNow(); }, intervalMs);
+      pingNow();
+    }
+
+    function stop() {
+      running = false;
+      dead = false;
+      clearAllTimers();
+    }
+
+    function onSeen() {
+      if (!running || dead) return;
+      seenToken += 1;
+      clearPongTimer();
+    }
+
+    function probe() {
+      return pingNow();
+    }
+
+    return {
+      start: start,
+      stop: stop,
+      onSeen: onSeen,
+      probe: probe,
+      isRunning: function () { return running; },
+      isDead: function () { return dead; },
+      intervalMs: intervalMs,
+      timeoutMs: timeoutMs
+    };
+  }
+
   return {
     DELAYS: DELAYS,
+    HEARTBEAT_DEFAULTS: HEARTBEAT_DEFAULTS,
     createBackoff: createBackoff,
     createSeqTracker: createSeqTracker,
     isRunMessage: isRunMessage,
-    resumeMessage: resumeMessage
+    resumeMessage: resumeMessage,
+    createHeartbeat: createHeartbeat
   };
 });

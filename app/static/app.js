@@ -10,6 +10,8 @@
  *                    resume.ok{run_id,from_seq,to_seq,last_seq,replayed,truncated,state} / resume.miss{run_id}
  *   P2.4：WS 断线自动重连（退避 0.5/1/2/5s 封顶）；断线前在回复中 → 重连 hello.ok 后发 resume{run_id,last_seq}，
  *   服务端从每 run 最近 200 帧出站缓冲回放丢失帧（回放帧带 _seq）；localStorage 持久化 session_id 与最近消息。
+ *   P4.7：页面打开即常驻 WS（重连后自动续传）；建连后立即启动心跳（默认每 15s ping / 5s 无回包判死），
+ *   判死后强制断旧连接并即时重连；online / visibilitychange / pageshow 唤醒时立即探活或重连。
  */
 (function () {
   'use strict';
@@ -39,6 +41,13 @@
   // reconnect.js（退避 / 续传序号 / resume 消息构造）
   const backoff = window.hpReconnect.createBackoff();       // 0.5 → 1 → 2 → 5s（封顶）
   const seqTracker = window.hpReconnect.createSeqTracker(); // 当前 run 已处理消息序号（= 服务端 RunBuffer seq）
+  const wsCfg = (typeof window !== 'undefined' && window.hpWsConfig) || {};
+  const heartbeat = window.hpReconnect.createHeartbeat({    // P4.7：常驻 WS 心跳（hpWsConfig 可调）
+    intervalMs: wsCfg.heartbeatMs,
+    timeoutMs: wsCfg.pongTimeoutMs,
+    sendPing: function (id) { return sendJson({ type: 'ping', id: id, ts: Date.now() }); },
+    onDead: function (reason) { onHeartbeatDead(reason); }
+  });
   let savedSessionId = '';
 
   let ws = null;
@@ -942,8 +951,10 @@
   /* ---------------- 收到服务器消息 ---------------- */
   function onServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
-    seqTracker.observe(msg);          // run 消息逐条 +1；回放帧按 _seq 对齐；非 run 消息不计数
+    seqTracker.observe(msg);          // run 消息逐条 +1；回放帧按 _seq 对齐；非 run 消息不计数（含 pong）
     switch (msg.type) {
+      case 'pong':
+        break;                        // P4.7：心跳回包（sock.onmessage 已先 heartbeat.onSeen()）
       case 'hello.ok':
         if (window.rig && msg.catalog) rig.setCatalog(msg.catalog);
         if (msg.session_id) {
@@ -1099,6 +1110,9 @@
   }
 
   function onSocketClosed() {
+    // 无参签名兼容旧调用；心跳判死时通过 arguments[0] 传 { immediate, reason } 走即时重连
+    const opts = arguments[0] || {};
+    heartbeat.stop();
     sendBtn.disabled = true;
     voiceBtn.disabled = true;
     if (contBtn) contBtn.disabled = true;
@@ -1106,14 +1120,38 @@
     abortVoice();
     disableContinuous();                          // 断线释放麦克风，重连后不自动重开
     if (runActive || busy) pendingResume = true;   // 重连后要 resume 续传；本地播放队列保留继续播
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (opts.immediate) {
+      setConn(opts.reason || '连接已断开，正在重连…');
+      reconnectTimer = setTimeout(function () { reconnectTimer = null; connect(); }, 0);
+      return;
+    }
     const delay = backoff.next();
     setConn('连接已断开，' + fmtDelay(delay) + '后重连…');
-    if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(function () { reconnectTimer = null; connect(); }, delay);
+  }
+
+  function detachSocket(sock) {
+    if (!sock) return;
+    sock.onopen = function () {};
+    sock.onmessage = function () {};
+    sock.onclose = function () {};
+    sock.onerror = function () {};
+    try { sock.close(); } catch (e) { /* 忽略 */ }
+  }
+
+  function onHeartbeatDead(reason) {
+    if (!ws) return;
+    const old = ws;
+    ws = null;                                    // 先摘掉：旧 socket 迟到的 onclose/message 全部失效
+    heartbeat.stop();
+    detachSocket(old);
+    onSocketClosed({ immediate: true, reason: '连接无响应，正在重连…' });
   }
 
   function connect() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const sock = new WebSocket(proto + '://' + location.host + '/ws');
     ws = sock;
@@ -1126,9 +1164,11 @@
       const hello = { type: 'hello' };
       if (savedSessionId) hello.session_id = savedSessionId;
       sendJson(hello);
+      heartbeat.start();                        // P4.7：建连即启动常驻心跳（立即 ping 一次 + 定时探活）
     };
     sock.onmessage = function (ev) {
       if (ws !== sock) return;
+      heartbeat.onSeen();                       // 任意服务端消息（含 pong）都证明连接存活
       let msg = null;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       onServerMessage(msg);
@@ -1136,6 +1176,7 @@
     sock.onclose = function () {
       if (ws !== sock) return;
       ws = null;
+      heartbeat.stop();
       onSocketClosed();
     };
     sock.onerror = function () {
@@ -1222,6 +1263,24 @@
   });
   if (winCloseBtn) winCloseBtn.addEventListener('click', function () {
     if (window.hermesDesktop) window.hermesDesktop.close();
+  });
+
+  /* ---------------- P4.7 页面唤醒/网络恢复探活 ---------------- */
+  function checkSocketAlive() {
+    if (ws) {
+      if (ws.readyState === WebSocket.OPEN) heartbeat.probe();   // 立即 ping，5s 无回包即判死重连
+      return;                                                    // CONNECTING/CLOSING 交给现有生命周期处理
+    }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    backoff.reset();                                             // 网络/页面已恢复：不再等长退避
+    connect();
+  }
+  window.addEventListener('online', checkSocketAlive);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) checkSocketAlive();
+  });
+  window.addEventListener('pageshow', function (ev) {
+    if (ev && ev.persisted) checkSocketAlive();
   });
 
   /* ---------------- 启动 ---------------- */

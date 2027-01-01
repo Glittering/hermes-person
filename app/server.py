@@ -528,6 +528,9 @@ class ChatSession:
         if mtype == "hello":
             await self.send({"type": "hello.ok", "catalog": catalog_dict(), "session_id": self.settings.session_id},
                             record=False)
+        elif mtype == "ping":
+            # P4.7：前端常驻心跳；立即回 pong，不进入 run 缓冲、不占续传 seq、不写日志
+            await self.send({"type": "pong", "id": msg.get("id")}, record=False)
         elif mtype == "resume":
             await self.on_resume(msg.get("run_id"), msg.get("last_seq"))
         elif mtype == "chat":
