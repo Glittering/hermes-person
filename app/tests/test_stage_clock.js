@@ -130,3 +130,51 @@ test('planSegmentCues / createRunner 透传 words 与 clipStartMs', () => {
   assert.strictEqual(timers.length, 1);
   assert.strictEqual(timers[0].ms, 691);
 });
+
+test('P6.8 首段无主动作时在分句处补词级对齐的轻量节拍（nod）', () => {
+  const words = [
+    { text: '今天', startMs: 100, endMs: 400 },
+    { text: '多云', startMs: 400, endMs: 700 },
+    { text: '风', startMs: 900, endMs: 1100 },
+    { text: '有点', startMs: 1100, endMs: 1400 },
+    { text: '大', startMs: 1400, endMs: 1600 },
+  ];
+  const seg = { text: '今天多云，风有点大。', words: words, cues: [{ kind: 'emote', value: 'smile', offset: 0 }] };
+  assert.deepStrictEqual(hpStage.planSegmentCues(seg, 2200, { clipStartMs: 158.7 }), [
+    { atMs: 0, cmd: { emote: 'smile' } },
+    { atMs: 741, cmd: { micro: 'nod' } },
+  ]);
+  // 无 words 时按有效字比例估算：4/8 * 2000 = 1000ms
+  const seg2 = { text: '今天多云，风有点大。', cues: [{ kind: 'emote', value: 'smile', offset: 0 }] };
+  assert.deepStrictEqual(hpStage.planSegmentCues(seg2, 2000), [
+    { atMs: 0, cmd: { emote: 'smile' } },
+    { atMs: 1000, cmd: { micro: 'nod' } },
+  ]);
+});
+
+test('P6.8 疑问句分句节拍用轻歪头；有主动作/已有 micro/过短/无分句不补', () => {
+  const q = { text: '周末要不要一起出门，还是在家休息？', cues: [{ kind: 'emote', value: 'thinking', offset: 0 }] };
+  const plan = hpStage.planSegmentCues(q, 3000);
+  assert.strictEqual(plan.length, 2);
+  assert.deepStrictEqual(plan[1], { atMs: 1800, cmd: { micro: 'tilt' } });
+
+  const actSeg = {
+    text: '别难过，我陪着你。',
+    cues: [
+      { kind: 'emote', value: 'sad', offset: 0 },
+      { kind: 'act', value: 'lean', offset: 4 },
+    ],
+  };
+  assert.deepStrictEqual(hpStage.planSegmentCues(actSeg, 2400).map((x) => x.cmd), [
+    { emote: 'sad' }, { act: 'lean' },
+  ]);
+
+  const microSeg = { text: '今天多云，风有点大。', micro: 'nod', cues: [{ kind: 'emote', value: 'smile', offset: 0 }] };
+  assert.deepStrictEqual(hpStage.planSegmentCues(microSeg, 2000), [{ atMs: 0, cmd: { emote: 'smile' } }]);
+
+  const shortSeg = { text: '你好，呀。', cues: [{ kind: 'emote', value: 'smile', offset: 0 }] };
+  assert.deepStrictEqual(hpStage.planSegmentCues(shortSeg, 1000), [{ atMs: 0, cmd: { emote: 'smile' } }]);
+
+  const noPunct = { text: '今天天气不错哦。', cues: [{ kind: 'emote', value: 'smile', offset: 0 }] };
+  assert.deepStrictEqual(hpStage.planSegmentCues(noPunct, 1500), [{ atMs: 0, cmd: { emote: 'smile' } }]);
+});
