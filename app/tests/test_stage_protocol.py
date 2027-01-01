@@ -17,22 +17,15 @@ from app.server import app
 # ---------------------------------------------------------------- 单测：STAGE_INSTRUCTIONS 契约
 
 def test_stage_instructions_contract():
-    # P6.1：提示词升级为「带锚点的表演剧本」；白名单与隐藏/朗读契约不变
-    assert len(STAGE_INSTRUCTIONS) <= 600, f"STAGE_INSTRUCTIONS 过长: {len(STAGE_INSTRUCTIONS)}"
-    for token in MODEL_EMOTIONS + ACTIONS + FX:
-        assert token in STAGE_INSTRUCTIONS, f"缺白名单项: {token}"
-    assert f"{TILT['min']}~{TILT['max']}" in STAGE_INSTRUCTIONS
-    assert "talk" not in STAGE_INSTRUCTIONS and "blink" not in STAGE_INSTRUCTIONS
+    # P6.2 干净台词协议：模型只输出台词，不再要求模型写舞台标签（表演分镜由服务端导演生成）
+    assert len(STAGE_INSTRUCTIONS) <= 300, f"STAGE_INSTRUCTIONS 过长: {len(STAGE_INSTRUCTIONS)}"
+    assert "只输出" in STAGE_INSTRUCTIONS and "台词" in STAGE_INSTRUCTIONS
+    assert "方括号" in STAGE_INSTRUCTIONS or "标签" in STAGE_INSTRUCTIONS
     for marker in ("[emote:", "[act:", "[fx:", "[tilt:"):
-        assert marker in STAGE_INSTRUCTIONS
-    assert "隐藏" in STAGE_INSTRUCTIONS and "朗读" in STAGE_INSTRUCTIONS
-    assert "最多" in STAGE_INSTRUCTIONS and "不确定" in STAGE_INSTRUCTIONS
-    # 剧本化要求：紧贴触发词之前、不要堆在开头，并给出内联示例
-    assert "剧本" in STAGE_INSTRUCTIONS and "舞台指示" in STAGE_INSTRUCTIONS
-    assert "紧贴" in STAGE_INSTRUCTIONS and "之前" in STAGE_INSTRUCTIONS
-    assert "不要全堆在开头" in STAGE_INSTRUCTIONS
-    assert "[emote:sad]" in STAGE_INSTRUCTIONS and "[act:lean]" in STAGE_INSTRUCTIONS
-    assert "每句最多" in STAGE_INSTRUCTIONS
+        assert marker not in STAGE_INSTRUCTIONS
+    for token in MODEL_EMOTIONS + ACTIONS + FX:
+        assert token not in STAGE_INSTRUCTIONS, f"干净台词提示不应再列表演白名单: {token}"
+    assert f"{TILT['min']}~{TILT['max']}" not in STAGE_INSTRUCTIONS
 
 
 # ---------------------------------------------------------------- 单测：标签清洗（计划里的那一条）
@@ -115,18 +108,21 @@ def test_ws_passes_stage_instructions_and_strips_tags_from_tts(monkeypatch, tmp_
     assert captured["session_id"] == "hermes-person-web"
 
     rig_cmds = [m["cmd"] for m in msgs if m["type"] == "rig"]
-    assert {"emote": "shy"} in rig_cmds and {"act": "shy"} in rig_cmds
+    # P6.2：正文表演不在文本到达时抢演；模型若仍写标签会被剥离但不作为主表演依据
+    assert rig_cmds == [{"act": "think", "emote": "thinking"}]
     deltas = "".join(m["delta"] for m in msgs if m["type"] == "assistant.delta")
     assert deltas == "人家害羞啦。"
     done = next(m for m in msgs if m["type"] == "assistant.done")
     assert done["text"] == "人家害羞啦。"
-    # P6.1：assistant.done 携带本轮剧本锚点时间表（模型显式标签按干净正文偏移记录）
-    assert done["cues"] == [
+    # P6.2：assistant.done / tts.segment 携带服务端具身导演生成的分镜锚点
+    want_cues = [
         {"kind": "emote", "value": "shy", "offset": 0},
-        {"kind": "act", "value": "shy", "offset": 0},
+        {"kind": "act", "value": "shy", "offset": 2},
     ]
+    assert done["cues"] == want_cues
     segs = [m for m in msgs if m["type"] == "tts.segment"]
     assert [s["text"] for s in segs] == ["人家害羞啦。"]       # 朗读文本无标签残留
+    assert segs[0]["cues"] == want_cues
     assert synth_calls == ["人家害羞啦。"]
     for m in msgs:
         if m["type"] in ("assistant.delta", "assistant.done", "tts.segment"):
@@ -134,12 +130,12 @@ def test_ws_passes_stage_instructions_and_strips_tags_from_tts(monkeypatch, tmp_
     assert tail[0]["cmd"] == {"act": "nod"}
 
 
-# ---------------------------------------------------------------- live：真实模型命中标签（重试 2 次）
+# ---------------------------------------------------------------- live：干净台词协议（不要求模型写标签）
 
 @pytest.mark.live
-def test_live_model_emits_stage_tags():
+def test_live_model_follows_clean_speech_contract():
     s = replace(load_settings(), session_id="hermes-person-selftest")
-    prompt = "开心地跟我打个招呼，并做一个动作。"
+    prompt = "开心地跟我打个招呼。"
 
     async def one():
         client = make_client(s)
@@ -152,29 +148,18 @@ def test_live_model_emits_stage_tags():
         d = Director(tts_enabled=False)
         d.on_chat(prompt)
         d.set_run_id(resp["run_id"])
-        cmds, raw, evs = [], "", []
+        raw, clean, evs = "", "", []
         for f in frames:
             evs.append(f.get("event"))
             if f.get("event") == "message.delta":
                 raw += f.get("delta") or ""
-            cmds += d.on_frame(f)
-        tag_cmds = [m["cmd"] for m in cmds
-                    if m["type"] == "rig" and any(k in m["cmd"] for k in ("emote", "act", "fx", "tilt"))]
-        return raw, d.text, tag_cmds, evs
+            d.on_frame(f)
+        clean = d.text
+        return raw, clean, evs
 
-    hits = []
-    raw = clean = ""
-    evs = []
-    for attempt in range(3):          # 1 次 + 重试 2 次
-        raw, clean, tag_cmds, evs = asyncio.run(one())
-        hit = bool(tag_cmds)
-        hits.append(hit)
-        print(f"\n[live] attempt {attempt + 1}: hit={hit} tag_cmds={tag_cmds}\n  raw={raw!r}\n  clean={clean!r}")
-        if hit:
-            break
-    print(f"\n[live] P1.6 标签命中率: {sum(hits)}/{len(hits)}")
-    assert any(hits), "3 次尝试都没命中合法标签 → 按 D3 回退：状态机 + 关键词情绪规则"
+    raw, clean, evs = asyncio.run(one())
+    print(f"\n[live] P6.2 clean speech raw={raw!r}\n  clean={clean!r}")
     assert "run.completed" in evs
-    assert TAG_RE.search(raw) is not None          # 模型确实输出了标签
-    assert TAG_RE.search(clean) is None            # 且被清洗器剥离
+    assert clean.strip()
+    assert TAG_RE.search(clean) is None
     assert "[" not in clean and "]" not in clean

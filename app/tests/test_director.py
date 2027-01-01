@@ -53,7 +53,10 @@ def test_delta_speaking_once_then_completed_sequence():
     # 无模型 emote 标签：服务端语义兜底给“微笑+点头”，本轮已有 act 则不再补收尾 nod
     assert m == [
         {"type": "rig", "cmd": {"emote": "smile", "act": "nod"}},
-        {"type": "assistant.done", "text": "你好呀，今天"},
+        {"type": "assistant.done", "text": "你好呀，今天", "cues": [
+            {"kind": "emote", "value": "smile", "offset": 0},
+            {"kind": "act", "value": "nod", "offset": 0},
+        ]},
         {"type": "status", "state": "idle", "run_id": "r1"},
     ]
     assert d.state == "idle"
@@ -108,7 +111,11 @@ def test_script_cues_only_keep_accepted_tags_and_reset_each_turn():
     msgs = d.on_frame({"event": "message.delta", "delta": "收到。"})
     msgs += d.on_frame({"event": "run.completed", "run_id": "r2"})
     done = next(m for m in msgs if m["type"] == "assistant.done")
-    assert "cues" not in done            # 本轮没有剧本标签：不改变原 done 协议
+    # P6.2：即使模型没写标签，done 也带服务端导演为干净正文生成的分镜
+    assert done["cues"] == [
+        {"kind": "emote", "value": "smile", "offset": 0},
+        {"kind": "act", "value": "nod", "offset": 0},
+    ]
 
 
 def test_done_message_carries_script_cue_timeline():
@@ -117,9 +124,10 @@ def test_done_message_carries_script_cue_timeline():
     msgs = d.on_frame({"event": "run.completed", "run_id": "r1"})
     done = next(m for m in msgs if m["type"] == "assistant.done")
     assert done["text"] == "别难过，我陪着你。"
+    # P6.2：分镜以服务端导演为准，动作锚在「难过」这个词（offset 1）
     assert done["cues"] == [
         {"kind": "emote", "value": "sad", "offset": 0},
-        {"kind": "act", "value": "lean", "offset": 4},
+        {"kind": "act", "value": "lean", "offset": 1},
     ]
 
 
@@ -307,10 +315,11 @@ def test_tts_enabled_waits_for_playback_done():
     d.note_tts_segment()
     d.on_frame({"event": "message.delta", "delta": "第一句。第二句。"})
     m = d.on_frame({"event": "run.completed", "run_id": "r1"})
-    # 中性文本流终补默认微笑底色；不立刻 nod/idle
+    # P6.2：TTS 开启时正文表演不即时抢演；done 带服务端分镜（表情在首段开播时生效），仍等 playback.done 收尾
     assert m == [
-        {"type": "rig", "cmd": {"emote": "smile"}},
-        {"type": "assistant.done", "text": "第一句。第二句。"},
+        {"type": "assistant.done", "text": "第一句。第二句。", "cues": [
+            {"kind": "emote", "value": "smile", "offset": 0},
+        ]},
     ]
     assert d.state == "speaking"
 

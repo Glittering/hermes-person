@@ -141,21 +141,26 @@ def test_ws_chat_full_flow_with_tts(monkeypatch):
     ]
     ctrl = [m for m in msgs if m["type"] != "tts.segment"]
     assert type_seq(ctrl) == ["status", "rig", "status", "assistant.delta", "assistant.delta",
-                              "assistant.delta", "rig", "tool", "rig", "tool", "assistant.done"]
+                              "assistant.delta", "tool", "rig", "tool", "assistant.done"]
     assert ctrl[0] == {"type": "status", "state": "thinking", "run_id": None}
     assert ctrl[1] == {"type": "rig", "cmd": {"act": "think", "emote": "thinking"}}
     assert ctrl[2] == {"type": "status", "state": "speaking", "run_id": "run_fake"}
     assert "".join(m["delta"] for m in ctrl[3:6]) == "你好，我是测试。"
-    assert ctrl[6] == {"type": "rig", "cmd": {"emote": "smile", "act": "nod"}}   # P5.2 首句语义兜底
-    assert ctrl[7] == {"type": "tool", "phase": "started", "tool": "terminal", "preview": "echo hi"}
-    assert ctrl[8] == {"type": "rig", "cmd": {"act": "lean"}}
-    assert ctrl[9] == {"type": "tool", "phase": "completed", "tool": "terminal", "error": False, "duration": 0.2}
-    assert ctrl[10] == {"type": "assistant.done", "text": "你好，我是测试。"}
+    assert ctrl[6] == {"type": "tool", "phase": "started", "tool": "terminal", "preview": "echo hi"}
+    assert ctrl[7] == {"type": "rig", "cmd": {"act": "lean"}}
+    assert ctrl[8] == {"type": "tool", "phase": "completed", "tool": "terminal", "error": False, "duration": 0.2}
+    # P6.2：正文表演不即时抢演，改由 tts.segment.cues 在音频时钟执行；done 仅带服务端分镜
+    assert ctrl[9] == {"type": "assistant.done", "text": "你好，我是测试。", "cues": [
+        {"kind": "emote", "value": "smile", "offset": 0},
+        {"kind": "act", "value": "nod", "offset": 0},
+    ]}
 
     segs = [m for m in msgs if m["type"] == "tts.segment"]
     assert len(segs) == 1
     assert segs[0] == {"type": "tts.segment", "seq": 0, "text": "你好，我是测试。",
-                       "url": stream_url("你好，我是测试。"), "run_id": "run_fake"}
+                       "url": stream_url("你好，我是测试。"), "run_id": "run_fake",
+                       "cues": [{"kind": "emote", "value": "smile", "offset": 0},
+                                {"kind": "act", "value": "nod", "offset": 0}]}
     r = TestClient(app).get(segs[0]["url"])
     assert r.status_code == 200 and r.headers["content-type"].startswith("audio/mpeg")
     assert r.content == b"ID3fake-mp3:" + "你好，我是测试。".encode("utf-8")
@@ -213,11 +218,13 @@ def test_ws_tts_all_failed_finishes_without_playback_done(monkeypatch):
         ws.send_json({"type": "chat", "text": "hi"})
         msgs = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
     assert not any(m["type"] == "tts.segment" for m in msgs)
-    assert type_seq(msgs) == ["status", "rig", "status", "assistant.delta", "rig",
-                              "assistant.done", "rig", "status"]
-    assert msgs[4] == {"type": "rig", "cmd": {"emote": "smile"}}    # P5.2 默认微笑底色
-    assert msgs[-2] == {"type": "rig", "cmd": {"act": "nod"}}
-    assert msgs[-1] == {"type": "status", "state": "idle", "run_id": "run_fake"}
+    # P6.2：TTS 全失败没有音频时钟；done 后由服务端补最终底色 + 收尾 nod 再 idle
+    assert type_seq(msgs) == ["status", "rig", "status", "assistant.delta", "assistant.done",
+                              "rig", "rig", "status"]
+    assert msgs[4]["cues"] == [{"kind": "emote", "value": "smile", "offset": 0}]
+    assert msgs[5] == {"type": "rig", "cmd": {"emote": "smile"}}    # 最终底色
+    assert msgs[6] == {"type": "rig", "cmd": {"act": "nod"}}
+    assert msgs[7] == {"type": "status", "state": "idle", "run_id": "run_fake"}
 
 
 def test_ws_stop_then_new_chat_discards_stale_run(monkeypatch):
@@ -260,12 +267,14 @@ def test_ws_stop_then_new_chat_discards_stale_run(monkeypatch):
         second = recv_until(ws, lambda ms: any(m["type"] == "assistant.done" for m in ms)
                             and sum(1 for m in ms if m["type"] == "tts.segment") >= 1)
         ctrl = [m for m in second if m["type"] != "tts.segment"]
-        assert type_seq(ctrl) == ["status", "rig", "status", "assistant.delta", "rig", "assistant.done"]
+        assert type_seq(ctrl) == ["status", "rig", "status", "assistant.delta", "assistant.done"]
         assert ctrl[3]["delta"] == "新回复"
-        assert ctrl[4] == {"type": "rig", "cmd": {"emote": "smile"}}
-        assert ctrl[5] == {"type": "assistant.done", "text": "新回复"}
+        assert ctrl[4] == {"type": "assistant.done", "text": "新回复", "cues": [
+            {"kind": "emote", "value": "smile", "offset": 0},
+        ]}
         segs = [m for m in second if m["type"] == "tts.segment"]
         assert [s["text"] for s in segs] == ["新回复"]
+        assert segs[0]["cues"] == [{"kind": "emote", "value": "smile", "offset": 0}]
         ws.send_json({"type": "playback.done", "run_id": "run_2"})
         tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
         assert tail == [

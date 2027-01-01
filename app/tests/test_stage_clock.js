@@ -19,7 +19,7 @@ test('planSegmentCues 把服务端 cues 映射为 rig 指令并按时间排序',
     cues: [
       { kind: 'act', value: 'lean', offset: 3 },
       { kind: 'emote', value: 'sad', offset: 0 },
-      { kind: 'emote', value: 'nope', offset: 0 },
+      { kind: 'bogus', value: 'nope', offset: 0 },
       { kind: 'fx', value: 'sweat', offset: 0 },
     ],
   };

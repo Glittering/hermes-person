@@ -29,7 +29,7 @@ from typing import Callable
 
 from app import catalog as catalog_mod
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS, TILT
-from app.stage_rules import classify_performance, pick_micro
+from app.stage_rules import anchor_for_action, build_stage_cues, classify_performance, pick_micro
 
 log = logging.getLogger("hermes_person.director")
 
@@ -60,18 +60,10 @@ def _approval_request_id(frame: dict) -> str:
 
 
 def _build_stage_instructions() -> str:
-    """P6.1 剧本式舞台协议（D24）：正文 = 台词，方括号 = 紧贴触发短语之前的舞台指示，隐藏不朗读。
-
-    白名单仍唯一来自 app/catalog.py；输出保持精简，便于模型在流式输出中把标签放在对应短语前。
-    """
+    """P6.2 干净台词协议：模型只负责说人话，表演分镜由服务端具身导演按台词生成并用音频时钟执行。"""
     return (
-        "你在写一份会直接演出的表演剧本：正文是台词，方括号是舞台指示（隐藏不朗读）。\n"
-        f"[emote:表情] {'/'.join(MODEL_EMOTIONS)}\n"
-        f"[act:动作] {'/'.join(ACTIONS)}\n"
-        f"[fx:特效] {'/'.join(FX)}\n"
-        f"[tilt:角度] {TILT['min']}~{TILT['max']}\n"
-        "写法：标签紧贴触发它的词或短句之前，不要全堆在开头；例：[emote:sad]别难过，[act:lean]我陪着你。\n"
-        "像朋友口语聊天，先接情绪；每句最多1个动作，表情只在情绪转折时换；不确定选smile；不解释。"
+        "像朋友口语聊天一样自然回复：先接住对方的情绪，再给简短、具体、有温度的回应。\n"
+        "只输出你要说出口的台词；不要输出表情、动作、特效、角度或任何方括号标签——表演由服务端统一安排。"
     )
 
 STAGE_INSTRUCTIONS = _build_stage_instructions()
@@ -97,6 +89,9 @@ class Director:
         self._saw_fx = False
         self._fallback_done = False
         self.cues: list[dict] = []           # P6.1：本轮模型剧本锚点（grow-only，on_chat 重置）
+        self._stage_plan: dict | None = None  # P6.2：服务端具身导演定下的整轮表演方案
+        self._stage_emote_sent: str | None = None  # P6.2：已通过 TTS 段下发的表情底色（变化时在段首补发）
+        self._stage_act_emitted = False       # P6.2：整轮主 act 是否已经挂到某段 TTS
         self._mood: str | None = None       # P5.3：跨轮情绪余韵（底色）
         self._mood_left = 0                  # 还能延续几个中性回合
         self._mood_carried = False           # 本轮是否用了延续 mood 作为默认表情
@@ -121,6 +116,9 @@ class Director:
         self._last_act = "think"
         self._fallback_done = False
         self.cues = []
+        self._stage_plan = None
+        self._stage_emote_sent = None
+        self._stage_act_emitted = False
         self._mood_carried = False
         self._last_lean = None
         self.approval_request_id = None
@@ -166,14 +164,21 @@ class Director:
         # subagent.* / replay.truncated 等：忽略
         return []
 
-    def on_playback_done(self, run_id: str | None = None) -> list[dict]:
-        """前端播完该轮全部 TTS：收尾 act:nod + idle（不匹配或已 idle 则忽略）。"""
+    def on_playback_done(self, run_id: str | None = None, *, stage_played: bool = True) -> list[dict]:
+        """前端播完该轮全部 TTS：收尾 act:nod + idle（不匹配或已 idle 则忽略）。
+
+        P6.2：stage_played=False 表示本轮没有任何音频下发（TTS 全失败），先补最终表情底色再收尾。
+        """
         if run_id and self.run_id and run_id != self.run_id:
             return []
         if self.state == "idle":
             return []
         self.state = "idle"
-        return [_rig(act="nod"), {"type": "status", "state": "idle", "run_id": self.run_id}]
+        out: list[dict] = []
+        if not stage_played and self._last_emote:
+            out.append(_rig(emote=self._last_emote))
+        out += [_rig(act="nod"), {"type": "status", "state": "idle", "run_id": self.run_id}]
+        return out
 
     def on_stop(self) -> list[dict]:
         """用户点停止：立刻回 idle + neutral，丢弃未完成文本（有审批在等则先关闭审批条）。"""
@@ -283,8 +288,8 @@ class Director:
                     # 模型写 emote:question/think 本意是“疑惑/思考”，顺手补托腮动作
                     self._act_used = True
                     self._last_act = "think"
-                    return [_rig(emote=value, act="think")]
-                return [_rig(emote=value)]
+                    return self._content_rig(emote=value, act="think")
+                return self._content_rig(emote=value)
             log.warning("忽略非法 emote 标签: %r", value)
             return []
         if kind == "act":
@@ -297,12 +302,12 @@ class Director:
             self._act_used = True
             self._last_act = value
             self._record_cue("act", value)
-            return [_rig(act=value)]
+            return self._content_rig(act=value)
         if kind == "fx":
             if value in FX:
                 self._saw_fx = True
                 self._record_cue("fx", value)
-                return [_rig(fx=value)]
+                return self._content_rig(fx=value)
             log.warning("忽略非法 fx 标签: %r", value)
             return []
         if kind == "tilt":
@@ -316,8 +321,14 @@ class Director:
                 return []
             n = max(float(TILT["min"]), min(float(TILT["max"]), n))
             self._record_cue("tilt", n)
-            return [_rig(tilt=n)]
+            return self._content_rig(tilt=n)
         return []
+
+    def _content_rig(self, **cmd) -> list[dict]:
+        """P6.2：TTS 开启时正文表演不即时抢演，交给 tts.segment.cues 按音频时钟执行。"""
+        if self.tts_enabled:
+            return []
+        return [_rig(**cmd)]
 
     def _record_cue(self, kind: str, value) -> None:
         """P6.1：记下合法剧本标签的锚点（干净正文字符偏移，指向标签后第一个短语）。"""
@@ -331,13 +342,14 @@ class Director:
         return self._emit_text(rest)
 
     def _maybe_fallback(self, *, force: bool = False) -> list[dict]:
-        """P5.2：服务端语义导演（每轮最多一次，按正文语义为最终依据）。
+        """P5.2/P6.2：服务端语义导演（每轮最多一次，按正文语义为最终依据）。
 
         - 模型标签只是增强线索：正文命中语义规则时，以语义方案为准；若与模型已发的
           emote/act 不同会补发纠正指令（相同则不重复发）；
         - 正文没有命中规则时：流式阶段不动；force=True 收尾时，模型给过 emote 就保留，
           否则补默认 smile，避免停在 thinking 底色；
-        - 触发时机：流式阶段首句句末（≥2 字）或正文 ≥16 字；force 用于流终兜底。
+        - P6.2：无论有没有即时指令，都把方案记到 `_stage_plan`，供 TTS 段分镜使用；
+          TTS 开启时即时指令被 `_content_rig` 抑制，真正表演交给音频时钟。
         """
         if self._fallback_done:
             return []
@@ -354,6 +366,7 @@ class Director:
                 return []
             low_conf_model_tag = self._saw_emote and self._last_emote in ("smile", "neutral")
             if self._saw_emote and not (self._mood and self._mood_left > 0 and low_conf_model_tag):
+                self._stage_plan = {"emote": self._last_emote}
                 self._fallback_done = True
                 return []                 # 模型自身的合法强 emote 保留，不覆盖
             if self._mood and self._mood_left > 0:
@@ -363,6 +376,8 @@ class Director:
                 self._mood_carried = True
             else:
                 plan = {"emote": "smile"}
+        plan = dict(plan)
+        self._stage_plan = plan
         cmd: dict = {}
         want_emote = plan.get("emote")
         if want_emote and want_emote != self._last_emote:
@@ -380,7 +395,7 @@ class Director:
         self._fallback_done = True
         if not cmd:
             return []
-        return [_rig(**cmd)]
+        return self._content_rig(**cmd)
 
     def _remember_mood(self) -> None:
         """P5.3：一轮正常收尾后记录/衰减跨轮情绪余韵（不用于 stop/error/failed）。"""
@@ -397,6 +412,51 @@ class Director:
     def micro_for_segment(self, seq: int, text: str) -> str | None:
         """P5.3：多段回复第 seq 段开播时的轻量微动作（server 写入 tts.segment.micro）。"""
         return pick_micro(seq, text, self._last_emote)
+
+    def _plan_for_stage_segment(self, text: str) -> dict:
+        if self._stage_plan:
+            return dict(self._stage_plan)
+        if not self._fallback_done:
+            self._maybe_fallback(force=False)
+            if self._stage_plan:
+                return dict(self._stage_plan)
+        plan = classify_performance(self._clean_text.strip() or text)
+        if plan is None:
+            if self._saw_emote and self._last_emote not in ("thinking", "neutral", None):
+                em = self._last_emote
+            elif self._mood and self._mood_left > 0:
+                em = self._mood
+            else:
+                em = "smile"
+            plan = {"emote": em}
+        return dict(plan)
+
+    def segment_cues(self, seq: int, text: str) -> list[dict]:
+        """P6.2：服务端具身导演为某段 TTS 生成段内锚点（offset 相对该段 text）。
+
+        - 首段带 emote（及方案 fx）在 offset 0：音频真正开口时才换表情；
+        - 主动作只在触发短语出现在本段时下发，整轮只发一次；
+        - 后续段沿用整轮底色；段级 micro 仍由 micro_for_segment 单独提供。
+        """
+        text = text or ""
+        if not text.strip():
+            return []
+        plan = self._plan_for_stage_segment(text)
+        cues: list[dict] = []
+        em = plan.get("emote") or self._last_emote or "smile"
+        if em != self._stage_emote_sent:
+            # 流式早期可能只看到中性前半句，完整回复出来后方案改变：在方案落定的段首补发新表情
+            cues.append({"kind": "emote", "value": em, "offset": 0})
+            self._stage_emote_sent = em
+        if seq == 0 and plan.get("fx"):
+            cues.append({"kind": "fx", "value": plan["fx"], "offset": 0})
+        act = plan.get("act")
+        if act and not self._stage_act_emitted:
+            pos = anchor_for_action(text, act)
+            if pos is not None:
+                cues.append({"kind": "act", "value": act, "offset": pos})
+                self._stage_act_emitted = True
+        return cues
 
     # ------------------------------------------------------------ 工具事件
 
@@ -487,10 +547,22 @@ class Director:
     # ------------------------------------------------------------ 终态
 
     def _done_msg(self) -> dict:
-        msg = {"type": "assistant.done", "text": self.text.strip()}
-        if self.cues:
-            # P6.1：仅当本轮有剧本锚点时附带，避免改变无标签回合的既有 done 形状
-            msg["cues"] = [dict(c) for c in self.cues]
+        text = self.text.strip()
+        msg = {"type": "assistant.done", "text": text}
+        if text:
+            plan = self._stage_plan or classify_performance(text)
+            if plan is None:
+                if self._saw_emote and self._last_emote not in ("thinking", "neutral", None):
+                    em = self._last_emote
+                elif self._mood and self._mood_left > 0:
+                    em = self._mood
+                else:
+                    em = "smile"
+                plan = {"emote": em}
+            cues = build_stage_cues(text, dict(plan))
+            if cues:
+                # P6.2：assistant.done 附带服务端导演生成的整轮分镜（干净正文全局字符偏移）
+                msg["cues"] = cues
         return msg
 
     def _finish_completed(self) -> list[dict]:
@@ -503,7 +575,13 @@ class Director:
         if self.tts_enabled and self.tts_segments > 0:
             out.append(done)          # 还有语音句子没播完：等前端 playback.done 再 nod + idle
             return out
-        if not fb_has_act:            # 兜底刚给过 act（如 greet 的 nod）就不立刻重复 nod
+        if self.tts_enabled:
+            # TTS 开启但本轮没有任何段可播：没有音频时钟，直接补最终底色 + 收尾 nod
+            cmd = {"act": "nod"}
+            if self._last_emote:
+                cmd["emote"] = self._last_emote
+            out.append(_rig(**cmd))
+        elif not fb_has_act:          # 兜底刚给过 act（如 greet 的 nod）就不立刻重复 nod
             out.append(_rig(act="nod"))
         out.append(done)
         self.state = "idle"

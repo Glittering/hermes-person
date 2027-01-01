@@ -77,6 +77,20 @@ def test_single_segment_cues_carry_in_segment_offset():
     ]
 
 
+def test_segment_cues_emit_emote_change_when_plan_resolves_later():
+    """流式先到中性前半句、后到疑问句：方案落定后在新段首补发表情切换。"""
+    d = _started(tts_enabled=True)
+    d.on_frame({"event": "message.delta", "delta": "今天多云，风有点大。"})
+    assert d.segment_cues(0, "今天多云，风有点大。") == [
+        {"kind": "emote", "value": "smile", "offset": 0},
+    ]
+    d.on_frame({"event": "message.delta", "delta": "周末要不要出门？"})
+    assert d.segment_cues(1, "周末要不要出门？") == [
+        {"kind": "emote", "value": "thinking", "offset": 0},
+        {"kind": "act", "value": "think", "offset": 2},
+    ]
+
+
 def test_tts_enabled_defers_content_rig_and_done_carries_stage_cues():
     d = _started(tts_enabled=True)
     d.note_tts_segment()

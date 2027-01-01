@@ -236,6 +236,7 @@
   let curRunId = null;          // 服务端 status 告知的当前 run
   let bannedRunId = null;       // 被用户打断的 run：迟到段一律不播
   let playCount = 0;            // 本轮已入队的 TTS 段数（含失败跳过，用于是否发 playback.done）
+  let stageRunner = null;       // P6.2：当前 TTS 段的具身舞台时钟（按音频时长执行 cues）
 
   function onTtsSegment(msg) {
     if (!msg || !msg.url) return;
@@ -314,6 +315,22 @@
     return Math.max(0, Math.min(200, isFinite(ms) ? ms : FADE_OUT_MS));
   }
 
+  /* P6.2：具身舞台时钟。服务端给每段 TTS 附带段内 cues（emote/act/fx/tilt + 字符偏移），
+   * 真正开播时拿到裁剪后的 clip 时长，交给 stage.js 按有效字比例换算成毫秒并在对应时刻 rig.apply；
+   * 下一段开播 / 段结束 / stop / 打断时取消未触发定时器，避免旧段的动作追着新台词跑。 */
+  function stopSegmentStage() {
+    if (stageRunner) { stageRunner.cancel(); stageRunner = null; }
+  }
+
+  function startSegmentStage(seg, durationMs) {
+    stopSegmentStage();
+    if (!seg || !window.hpStage || typeof window.hpStage.createRunner !== 'function') return;
+    stageRunner = window.hpStage.createRunner(function (cmd) {
+      if (window.rig) rig.apply(cmd);
+    });
+    stageRunner.start(seg, Number(durationMs) || 0);
+  }
+
   function ensurePlaybackEngine() {
     if (playbackEngine) return playbackEngine;
     if (!audioCtx || !analyser || !window.hpPlayback) return null;
@@ -324,13 +341,18 @@
       prefetchLimit: 3,
       pauses: pcfg.pauses,
       trim: pcfg.trim,
-      onPlayStart: function (seg) {
+      onPlayStart: function (seg, clip) {
         // P5.3：该段真正开播时触发句级轻量微动作（首段无 micro；主动作期间 rig 会跳过）
         if (window.rig && seg && seg.micro) rig.apply({ micro: seg.micro });
+        // P6.2：按裁剪后的音频时长启动段内表演分镜（offset 0 的表情/特效立即生效）
+        const durMs = (clip && isFinite(clip.start) && isFinite(clip.end))
+          ? Math.max(0, (clip.end - clip.start) * 1000) : 0;
+        startSegmentStage(seg, durMs);
         if (window.rig) rig.setTalking(true);
         startMouth();
       },
       onPlayEnd: function () {
+        stopSegmentStage();
         stopMouth();
       },
       onSkip: function (seg, err) {
@@ -466,10 +488,12 @@
     if (routed) startMouth(); else stopMouth();
     audio.onplay = function () {
       if (window.rig && seg.micro) rig.apply({ micro: seg.micro });
+      const durMs = (isFinite(audio.duration) && audio.duration > 0) ? audio.duration * 1000 : 0;
+      startSegmentStage(seg, durMs);
       if (window.rig) rig.setTalking(true);
     };
-    audio.onended = function () { currentAudio = null; playNext(); };
-    audio.onerror = function () { currentAudio = null; playNext(); };
+    audio.onended = function () { stopSegmentStage(); currentAudio = null; playNext(); };
+    audio.onerror = function () { stopSegmentStage(); currentAudio = null; playNext(); };
     const p = audio.play();
     if (p && typeof p.catch === 'function') {
       p.catch(function () {
@@ -512,6 +536,7 @@
       const abandoned = playRunId || curRunId;
       if (abandoned) bannedRunId = abandoned;      // 它迟到的 tts.segment 之后一律不播
     }
+    stopSegmentStage();
     stopMouth();
     // P4.1.1：打断即放弃未播——停当前源、abort 未完成加载、清定时器、丢弃迟到回调
     if (playbackEngine) playbackEngine.clear();

@@ -664,3 +664,28 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 结论：P6.1 协议/解析/诊断链路已通，但当前免费模型（`upstage/solar-mini-4-5:free`）在干净会话里没有遵循剧本提示，页面历史还会把它带回「开头堆标签」的旧习惯。后续节点必须把服务端校验/纠正/锚点兜底作为必选项，并评估更强模型或更硬的结构约束；P6.1 不宣称已实现播放端同步。
 
 **结论：P6.1 PASS（协议/解析/诊断层）**；全量 251 passed、Node 69/69；真实页面 0 JS 报错；模型遵循率问题已如实记录，待 P6.2/P6.3 解决播放调度与服务端兜底。新增 D24。
+
+
+## P6.2 具身导演分镜 + 音频时钟调度（2027-01-01）
+
+**背景/方向转折**：P6.1 实测证明当前免费模型 `upstage/solar-mini-4-5:free` 不会按剧本提示写表情动作标签（干净会话 2/2 完全无标签；页面历史还会把 `[act:sway][emote:happy]` 堆在 offset 0 且语义标错）。用户判断「让模型自己写剧本标签」不合适，并按具身智能机器人「语音/表情/动作协同」的方向提出新思路。最终把分工改为三层：**模型只说干净台词 → 服务端具身导演按语义生成锚点分镜 → 前端跟着 TTS 段音频播放时钟执行**；P6.1 的方括号解析保留为可选兼容层。
+
+**实现**（红测 `5bda2e3` → 实现转绿；补 1 条流式后落定表情切换用例）：
+- `app/stage_rules.py`：新增 `_ACT_ANCHOR_PATTERNS`、`anchor_for_action(text, act)`（动作触发词最早匹配位置，未命中回退 0；lean 锚点去掉单字「哭」避免在「别哭，」段提前触发）和 `build_stage_cues(text, plan, emote=None)`（顺序 `emote@0`、`fx@0`、`act@触发位置`）。示例：`别哭，我陪着你。`+sad/lean → `[emote sad 0, act lean 3]`；`我的眼角有点热，主人你别哭呀。`+sad/shake/sweat → `[emote sad 0, fx sweat 0, act shake @别哭]`；`周末要不要出门？`+think → act@「要不要」。
+- `app/director.py`：`STAGE_INSTRUCTIONS` 改为约 100 字干净台词提示（不输出任何方括号表演标签）；`_content_rig()` 在 `tts_enabled=True` 时不再把正文 emote/act/fx/tilt 即时下发（`tts_enabled=False` 保留旧行为兼容单测）；新增 `_stage_plan/_stage_emote_sent/_stage_act_emitted`，`_maybe_fallback` 把语义方案记入 `_stage_plan`；`segment_cues(seq,text)` 首段带 emote/fx，主 act 仅在真正说出触发短语的那段发一次，后续段不重复 emote，但若流式早期只到中性前半句、完整回复后方案改变，则在新段首补发一次 emote 切换（`_stage_emote_sent` 去重）；`assistant.done` 对所有非空正文附带服务端全局 `cues`（干净正文全局 offset），不再依赖模型标签；TTS 全失败（`stage_played=False`）时 `on_playback_done` 先补最终 emote 再 nod+idle；`_finish_completed` 在 tts 开启但无任何 TTS 段时合并补 `{emote, act:nod}`。
+- `app/server.py`：`_RunTTS._segment(seq,text)` 调 `director.segment_cues(seq,text)` 写入 `tts.segment["cues"]`（段内相对 offset），保留 `micro`；`_run` 在 `delivered==0` 时调 `director.on_playback_done(run_id, stage_played=False)`。
+- 前端 `app/static/stage.js`（新增 UMD `window.hpStage`）：`effectiveLen` 忽略空白/中英文标点；`cueDelayMs(text, offset, durationMs)` 有效字比例×音频时长（`"别哭，我陪着你。"` offset 3 / 2400ms → 800ms）；`planSegmentCues` 仅接受 kind `emote|act|fx|tilt|micro`，非法 kind 忽略，按 atMs 稳定排序；`createRunner(apply, opts)` 0ms cue 同步 apply，其余 `setTimeout`，`start()` 先 cancel 旧定时器，generation guard 防止取消/中断后的旧回调误触发。
+- `app/static/playback.js`：`onPlayStart(seg, clip)` 多传 clip；`app.js` 新增 `stageRunner/startSegmentStage/stopSegmentStage`，WebAudio 用 `(clip.end-clip.start)*1000`、旧 `<audio>` 用 `audio.duration` 启动段内 cues；`onPlayEnd`/`stopPlayback` 取消未触发 cues；`seg.micro` 仍开播时 `rig.apply({micro})`。
+- `app/static/index.html`：app.js 前加载 `stage.js`，全部静态资源版本升到 `?v=20270101-5`。
+- 旧测试按行为有意变化更新（非降门槛）：`test_stage_protocol.py` 契约改为干净台词；`test_director.py`/`test_resume.py`/`test_ws_flow.py`/`test_ws_voice.py` 去掉正文即时 smile/rig 断言，改为断言服务端 cues/段 cues/TTS 全失败补 emote+nod；live 用例改为 `test_live_model_follows_clean_speech_contract` 并已通过。
+
+**自动化测试**：
+- Python 全量 **264 passed**（43.38s，含 live 9；非 live **255 passed, 9 deselected**，8.53s）。红测 `5bda2e3`，实现后补 `test_segment_cues_emit_emote_change_when_plan_resolves_later`。
+- Node **73/73**（新增 `app/tests/test_stage_clock.js` 4/4：有效字比例估时、kind 过滤与稳定排序、0ms 同步 apply、取消/重跑旧回调不触发）。
+
+**真实 8790 验收**（先处理进程占用：旧 P6.1 PID 76498 未退出，新 PID 80717 因 `Errno 48 address already in use` 启动失败，之前验收实际命中旧服务无效；`kill -9 76498` 后重启为 PID 81040，`lsof` 确认新进程监听 8790，再跑 `/tmp/hp_p62_accept.py`）：
+- 回合 A「我今天有点委屈，你安慰我一下好吗」：回复干净台词「委屈就说给我听，我先不急着哭。」；`assistant.done.cues = emote:sad@0, fx:sweat@0, act:lean@0`；TTS seq0 4111ms 到达且带同段 cues，4119ms 开播即 apply `{emote:sad}`/`{fx:sweat}`/`{act:lean}`（文字→开播 <10ms）；seq1 `micro:nod` 在 5587ms 开播时应用；7178ms playback 完成后 nod；本轮无任何模型即时内容 rig；0 JS 报错。
+- 回合 B 三句回复「今天多云，风有点大。出门得注意保暖。周末要不要出门？」：3 段 TTS cues 分别 `emote:sad@0`（上轮 mood 余韵；流式先到中性前半句时暂按 mood）、无 cue + `micro:nod`、`emote:thinking@0 + act:think@2`（锚在「要不要」）；应用时间线 9907ms sad → 12193ms micro nod → 13946ms micro tilt + emote thinking → 14291ms act think → 15620ms nod；最终「思考 thinking · 动作：点头」，0 JS 报错；截图 `/tmp/hp_p62_accept.png`。说明：流式早期方案未落定时表情先按余韵走，完整回复后在新段首切换；`done.cues` 是整轮最终方案摘要，实际段内执行以 `tts.segment.cues` 为准。
+- 验收输出：`/tmp/hp_p62_accept.out`、`/tmp/hp_p62_result.json`、`/tmp/hp_p62_accept.png`（本轮均命中新 PID 81040）。
+
+**结论：P6.2 PASS**（P6.1 模型手写标签已降级为兼容层；具身导演分镜 + TTS 段锚点 + 音频时钟调度真实页面闭环，0 JS 报错；Python 264/Node 73 全绿）。**剩余空间**：P6.3 语义一致性与锚点规则细化/兜底、P6.4 edge-tts WordBoundary 词级时间戳（长段或语速变化时比例估时误差）、多轮长对话观感打磨（连续动作/呼吸/注视等生命感层）。新增 D25。

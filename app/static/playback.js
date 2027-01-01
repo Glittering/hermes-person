@@ -210,7 +210,7 @@
           continue;
         }
         if (entry.gen !== gen || playing !== entry) return;   // 防御：play() 内同步 clear
-        try { onPlayStart(entry.seg); } catch (e) { /* ignore */ }
+        try { onPlayStart(entry.seg, entry.clip); } catch (e) { /* ignore */ }
         return;
       }
       _maybeIdle();

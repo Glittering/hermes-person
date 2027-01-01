@@ -129,3 +129,64 @@ def pick_micro(seq: int, text: str, emote: str | None = None) -> str | None:
     if _MICRO_EXCLAIM_RE.search(t):
         return "nod"
     return MICRO_ACTIONS[(seq - 1) % len(MICRO_ACTIONS)]
+
+
+# ---------------------------------------------------------------- P6.2 具身导演分镜
+
+# 动作锚点：让动作卡在“说到那个词/短语”时触发，而不是整轮开头就做完。
+# 对齐 P5.2 规则里的触发词；没命中任何锚点的动作由调用方回退到 offset=0。
+_ACT_ANCHOR_PATTERNS: dict[str, list[str]] = {
+    "lean": _COMFORT_PATTERNS + ["委屈", "难过", "伤心", "心疼", "陪着", "陪你",
+                                  "听你说", "靠", "抱", "我在"],
+    "shake": ["别哭", "不要哭", "不哭", "不行", "不对", "不可以", "不能", "不要", "不许",
+              "别这样", "讨厌你", "不理你"],
+    "bounce": ["哈哈", "嘿嘿", "嘻嘻", "太棒", "好耶", "好棒", "恭喜", "开心", "高兴", "快乐", "成功"],
+    "cheer": ["加油", "你可以", "别放弃", "坚持", "相信你", "最棒"],
+    "sway": _JOKE_PATTERNS + ["哼歌", "摇摆", "开心", "快乐", "哈哈"],
+    "surprise": _SURPRISED_PATTERNS,
+    "shy": _SHY_PATTERNS,
+    "doze": _SLEEPY_PATTERNS,
+    "think": ["为什么", "怎么", "是什么", "哪里", "哪个", "让我想想", "我想想", "这个嘛",
+              "要不要", "能不能", "可不可以", "是否", "吗", "呢", r"[？?]"],
+    "nod": _GREET_PATTERNS + ["收到", "好的", "没问题", "当然", "是的", "对的", "点头"],
+    "tilt": ["为什么", "怎么", "是什么", "哪里", "哪个", "要不要", "能不能", "吗", "呢", r"[？?]"],
+    "peek": ["我来啦", "上线", "出现", "探头", "看看"],
+}
+
+
+def anchor_for_action(text: str, act: str) -> int | None:
+    """返回动作锚点短语在 text 中最早出现的字符下标；没有命中返回 None。"""
+    t = text or ""
+    patterns = _ACT_ANCHOR_PATTERNS.get(act) or []
+    best: int | None = None
+    for pattern in patterns:
+        m = re.search(pattern, t, re.IGNORECASE)
+        if m is None:
+            continue
+        if best is None or m.start() < best:
+            best = m.start()
+    return best
+
+
+def build_stage_cues(text: str, plan: dict | None = None, *, emote: str | None = None) -> list[dict]:
+    """P6.2：服务端导演把干净台词编排成带字符锚点的分镜时间表。
+
+    返回按执行顺序排列的 cues（offset 相对传入 text 的起点）：
+    - emote 永远在 offset 0（台词开口时的情绪底色）；
+    - fx 若方案里有，贴在表情同一拍（offset 0）；
+    - act 贴近触发它的短语（找不到锚点回退 0），避免动作与台词错位。
+    """
+    t = text or ""
+    if not t.strip():
+        return []
+    p = dict(plan or classify_performance(t) or {})
+    em = emote or p.get("emote") or "smile"
+    cues: list[dict] = [{"kind": "emote", "value": em, "offset": 0}]
+    fx = p.get("fx")
+    if fx:
+        cues.append({"kind": "fx", "value": fx, "offset": 0})
+    act = p.get("act")
+    if act:
+        pos = anchor_for_action(t, act)
+        cues.append({"kind": "act", "value": act, "offset": pos if pos is not None else 0})
+    return cues

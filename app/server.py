@@ -348,6 +348,10 @@ class _RunTTS:
             "url": stream_url(text),
             "run_id": self.run_id,
         }
+        # P6.2：服务端具身导演为这一段生成段内锚点（offset 相对本段 text），前端按音频时钟执行
+        cues = self.session.director.segment_cues(seq, text)
+        if cues:
+            seg["cues"] = cues
         # P5.3：后续句在真正开播时由前端触发轻量 micro 动作（首段返回 None，不写字段）
         micro = self.session.director.micro_for_segment(seq, text)
         if micro:
@@ -803,7 +807,7 @@ class ChatSession:
                         self._tts = None
                     # 一条都没合成出来（全失败/空回复）：不等前端 playback.done，直接收尾
                     if gen == self._gen and delivered == 0 and self.director.state == "speaking":
-                        await self.send_many(self.director.on_playback_done(run_id))
+                        await self.send_many(self.director.on_playback_done(run_id, stage_played=False))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
