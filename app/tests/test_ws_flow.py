@@ -346,3 +346,41 @@ def test_ws_tts_second_segment_carries_micro_beat(monkeypatch):
     assert [s["text"] for s in segs] == ["我会一直陪着你。", "你想继续吗？"]
     assert "micro" not in segs[0]
     assert segs[1].get("micro") == "tilt"
+
+
+def test_ws_stage_director_cues_are_attached_to_tts_segments(monkeypatch):
+    """P6.2：TTS 段携带服务端导演的段内锚点 cues；文本到达时不提前抢演，done 带全局分镜。"""
+    script = {
+        "run_s": [
+            {"event": "message.delta", "run_id": "run_s", "delta": "别哭，我陪着你。", "_seq": 1},
+            {"event": "run.completed", "run_id": "run_s", "_seq": 2},
+        ]
+    }
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_s"])
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "安慰我"})
+        msgs = recv_until(ws, lambda ms: any(m["type"] == "assistant.done" for m in ms)
+                          and sum(1 for m in ms if m["type"] == "tts.segment") >= 1)
+        segs = [m for m in msgs if m["type"] == "tts.segment"]
+        done = next(m for m in msgs if m["type"] == "assistant.done")
+        ws.send_json({"type": "playback.done", "run_id": "run_s"})
+        tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
+
+    # 只允许等待态 thinking rig，不允许正文到达就抢演 sad/lean
+    rigs = [m["cmd"] for m in msgs if m["type"] == "rig"]
+    assert rigs == [{"act": "think", "emote": "thinking"}]
+    assert len(segs) == 1
+    assert segs[0]["text"] == "别哭，我陪着你。"
+    assert segs[0]["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 3},
+    ]
+    assert done["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 3},
+    ]
+    assert tail == [
+        {"type": "rig", "cmd": {"act": "nod"}},
+        {"type": "status", "state": "idle", "run_id": "run_s"},
+    ]

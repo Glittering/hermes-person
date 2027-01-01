@@ -44,7 +44,7 @@ def test_app_js_has_interrupt_fade_and_configurable_playback():
 def test_playback_start_applies_segment_micro_beat():
     """P5.3：播放引擎/降级 audio 在该段真正开播时应用 tts.segment.micro。"""
     js = APP_JS.read_text(encoding="utf-8")
-    assert "onPlayStart: function (seg)" in js
+    assert "onPlayStart: function (seg" in js
     assert "seg.micro" in js
     assert "rig.apply({ micro: seg.micro })" in js
     # 旧 <audio> 降级路径同样在 onplay 时触发
@@ -53,3 +53,20 @@ def test_playback_start_applies_segment_micro_beat():
     assert "const MICRO" in rig
     assert "function playMicro" in rig
     assert "cmd.micro" in rig
+
+
+def test_index_loads_stage_clock_and_app_wires_audio_clock_scheduler():
+    """P6.2：stage.js 先于 app.js 加载；播放器把 clip 时长交给舞台时钟，按段内偏移执行 cues。"""
+    html = re.sub(r'\?v=[^"]*', '', INDEX.read_text(encoding="utf-8"))
+    stage_js = STATIC / "stage.js"
+    assert stage_js.is_file(), "缺少 app/static/stage.js"
+    assert '<script src="stage.js"></script>' in html
+    assert html.index('<script src="stage.js"></script>') < html.index('<script src="app.js"></script>')
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "hpStage.createRunner" in js
+    assert "startSegmentStage" in js and "stopSegmentStage" in js
+    assert "onPlayStart: function (seg, clip)" in js
+    assert "clip.end - clip.start" in js
+    assert "stopSegmentStage()" in js
+    pb = PLAYBACK_JS.read_text(encoding="utf-8")
+    assert "onPlayStart(entry.seg, entry.clip)" in pb
