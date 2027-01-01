@@ -316,10 +316,15 @@ def test_live_stream_first_chunk_before_complete(tmp_path):
         nonlocal first_at
         job = start_stream(text, settings=s)
         assert job is not None
-        assert await job.wait_first() is True
-        first_at = time.perf_counter() - t0
-        await job.wait_done()
-        return job
+        try:
+            assert await job.wait_first() is True
+            first_at = time.perf_counter() - t0
+            await job.wait_done()
+            return job
+        finally:
+            # P4.5：live 直连池会在 loop 上留空闲长连接；asyncio.run 关闭 loop 前收尾，避免
+            # "Unclosed client session / Event loop is closed" 噪声（服务端由 lifespan 负责）。
+            await tts_mod.close_edge_pools()
 
     job = asyncio.run(go())
     total = time.perf_counter() - t0
