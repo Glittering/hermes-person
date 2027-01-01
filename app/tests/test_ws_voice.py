@@ -114,9 +114,9 @@ def test_ws_voice_full_flow_transcript_then_run(monkeypatch):
     assert ctrl[2] == {"type": "rig", "cmd": {"act": "think", "emote": "thinking"}}
     assert ctrl[3] == {"type": "status", "state": "speaking", "run_id": "run_v"}
     assert "".join(m["delta"] for m in ctrl[4:6]) == "今天天气不错哦。"
-    # P6.2：中性回复的默认微笑底色改由 tts.segment.cues 在音频开播时应用；done 带服务端分镜
+    # P6.11：中性回复默认平静 neutral 底色，由 tts.segment.cues 在音频开播时应用；done 带服务端分镜
     assert ctrl[6] == {"type": "assistant.done", "text": "今天天气不错哦。", "cues": [
-        {"kind": "emote", "value": "smile", "offset": 0},
+        {"kind": "emote", "value": "neutral", "offset": 0},
     ]}
     assert tail == [
         {"type": "rig", "cmd": {"act": "nod"}},
@@ -282,7 +282,7 @@ def test_ws_voice_barge_in_stop_then_wav_utterance_starts_new_run(monkeypatch):
         assert [m["type"] for m in ctrl] == ["transcript", "status", "rig", "status",
                                               "assistant.delta", "assistant.done"]
         assert ctrl[5] == {"type": "assistant.done", "text": "插话后的回复。", "cues": [
-            {"kind": "emote", "value": "smile", "offset": 0},
+            {"kind": "emote", "value": "neutral", "offset": 0},
         ]}
         ws.send_json({"type": "playback.done", "run_id": "run_2"})
         tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
@@ -333,7 +333,7 @@ def test_ws_voice_start_interrupts_active_run(monkeypatch):
         assert [m["type"] for m in ctrl] == ["transcript", "status", "rig", "status",
                                               "assistant.delta", "assistant.done"]
         assert ctrl[5] == {"type": "assistant.done", "text": "语音来的回复。", "cues": [
-            {"kind": "emote", "value": "smile", "offset": 0},
+            {"kind": "emote", "value": "neutral", "offset": 0},
         ]}
         ws.send_json({"type": "playback.done", "run_id": "run_2"})
         tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))

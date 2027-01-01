@@ -46,7 +46,7 @@ def test_playback_start_applies_segment_micro_beat():
     js = APP_JS.read_text(encoding="utf-8")
     assert "onPlayStart: function (seg" in js
     assert "seg.micro" in js
-    assert "rig.apply({ micro: seg.micro })" in js
+    assert "applyRig({ micro: seg.micro })" in js
     # 旧 <audio> 降级路径同样在 onplay 时触发
     assert "audio.onplay" in js and js.count("seg.micro") >= 2
     rig = (STATIC / "rig.js").read_text(encoding="utf-8")

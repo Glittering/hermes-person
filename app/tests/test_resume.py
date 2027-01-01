@@ -154,11 +154,11 @@ def test_resume_replays_missed_deltas_after_ws_disconnect(monkeypatch):
             assert rigs == []
             done = [f for f in frames if f["type"] == "assistant.done"]
             assert len(done) == 1 and done[0]["text"] == "第一段，第二段。"
-            assert done[0]["cues"] == [{"kind": "emote", "value": "smile", "offset": 0}]
+            assert done[0]["cues"] == [{"kind": "emote", "value": "neutral", "offset": 0}]
             segs = [f for f in frames if f["type"] == "tts.segment"]
             assert len(segs) == 1 and segs[0]["text"] == "第一段，第二段。" and segs[0]["run_id"] == "run_res"
             assert segs[0]["seq"] == 0 and isinstance(segs[0]["_seq"], int)   # 业务 seq 与续传 _seq 不冲突
-            assert segs[0]["cues"] == [{"kind": "emote", "value": "smile", "offset": 0}]
+            assert segs[0]["cues"] == [{"kind": "emote", "value": "neutral", "offset": 0}]
             assert ok == {"type": "resume.ok", "run_id": "run_res", "from_seq": 5, "to_seq": 7,
                           "last_seq": 7, "replayed": 3, "truncated": False, "state": "speaking"}
 
