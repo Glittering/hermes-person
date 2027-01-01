@@ -689,3 +689,30 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 验收输出：`/tmp/hp_p62_accept.out`、`/tmp/hp_p62_result.json`、`/tmp/hp_p62_accept.png`（本轮均命中新 PID 81040）。
 
 **结论：P6.2 PASS**（P6.1 模型手写标签已降级为兼容层；具身导演分镜 + TTS 段锚点 + 音频时钟调度真实页面闭环，0 JS 报错；Python 264/Node 73 全绿）。**剩余空间**：P6.3 语义一致性与锚点规则细化/兜底、P6.4 edge-tts WordBoundary 词级时间戳（长段或语速变化时比例估时误差）、多轮长对话观感打磨（连续动作/呼吸/注视等生命感层）。新增 D25。
+
+
+## P6.3 分镜多拍、语义动作与编排增强（2027-01-01）
+
+**背景/目标**：P6.2 已跑通「干净台词 → 服务端分镜 → TTS 段锚点 → 前端音频时钟」；下一步要解决四个实际观感/语义短板：① 动作库里的 `cheer`/`peek` 从未被语义规则选中；②「别难过/别生气」等否定式安慰会被负面词抢走底色或凭空带 `fx:sweat`；③ 一轮只给一个 emote/act，多句回复无法在第二句切情绪并做对应动作；④ 段内已有锚定 act 时仍叠发 micro（先播 micro 再被主动作打断，抢头部骨骼）。另外，首轮真实验收直接暴露了 P6.2 遗留的并发 TTS 乱序调用 `segment_cues` 的状态竞态。
+
+**实现**（红测 `1872933` → 实现转绿；真实验收发现乱序竞态后补回归测试再修复）：
+- `app/stage_rules.py`：
+  - 新增 `_CHEER_PATTERNS` / `_PEEK_PATTERNS` 规则：`加油，你一定可以的！` → `happy/cheer`；`我来啦，让我看看～` → `smile/peek`。
+  - `_COMFORT_PATTERNS` 补否定式安慰（别难过/不要难过/别伤心/不要伤心/别生气/不要生气/别担心/不要担心/别紧张/不要紧张/别害怕/不要害怕）；`shake` 锚点加负向后视 `(?<!要)不要`、`(?<!能)不能`、`(?<!对)不对`、`(?<!可)不可以`，不再把「要不要」等疑问误判成劝阻锚点；「别难过，我陪着你。」lean 锚点落在 offset 0。
+  - 新增 `is_complete_sentence`、`split_sentence_spans`（句末标点切句保留全局 offset，`10~20` 数值范围不切）、`sentence_beat`；`build_stage_cues` 支持多拍：首拍 emote/fx 后，后续完整句若本地 `classify_performance` 命中不同情绪，则句首切新 emote + 该句自己的锚定 act；半句（逗号/顿号/分号结尾）不触发本地切换；每拍最多一个动作。
+- `app/director.py`：`segment_cues` 用 `sentence_beat` 同步多拍逻辑：首段基础底色；后续完整句本地换情绪时发新 emote + 本地锚定 act（并阻止本拍再补旧情绪动作）；`micro_for_segment(seq,text,has_act=False)` 在本段有 act cue 时返回 None。
+- `app/server.py`：`_RunTTS._segment` 只建基础段；新增 `_attach_stage(seg)` 在 `_pump` 按 `next_send` 严格 seq 顺序发送前才调用 `director.segment_cues` / `micro_for_segment(has_act=...)`，根治并发 TTS（≤2）后一句先出首块导致分镜状态乱序的竞态。
+- 测试：新增模型/锚点/多拍/分流用例；更新 `test_ws_flow.py` 第二段 micro 用例为「本地情绪节拍 + 无 micro」；补 `test_ws_stage_cues_are_assigned_in_seq_order_when_tts_finishes_out_of_order`（用 `synth_delays` 让第二句先出首块，修复前失败）。
+
+**自动化测试**：
+- 非 live **268 passed, 9 deselected**（8.74s）；全量 **277 passed**（57.65s，含 live 9）。
+- Node **73/73**（P6.3 前端时钟模块未改动，复跑确认无回归）。
+
+**真实 8790 验收**（重启为 PID 85326，`/tmp/hp_p63_accept.py`，headless Chromium + 真实 Gateway）：
+- 首次运行复现并发竞态：回复「别难过，我陪着你。周末要不要一起出门？」时 seg0 只有 `act:lean@0`（缺 emote），seg1 只有 `emote:sad@0` + `micro:tilt`（丢了 thinking/think 节拍）；根因是 TTS 并发完成乱序导致 `segment_cues` 调用顺序颠倒。改为 `_pump` 按 seq 顺序 `_attach_stage` 并重启后重跑通过。
+- A_multi（修复后）：回复「别难过，我陪着你。周末要不要一起出门？」；`done.cues = sad@0 / lean@0 / thinking@9 / think@11`；两段 TTS：seq0 `emote:sad@0 + act:lean@0`，seq1 `emote:thinking@0 + act:think@2`，两段均无 micro；实际应用 2430ms `sad+lean`（开播同刻）→ 4478ms 切 thinking（seg1 开播）→ 4823ms act think（「要不要」位置）；时间线 难过+凑近 → 思考+托腮；0 JS 报错。
+- B_cheer：「加油，你一定可以的！」→ 服务端 `happy@0 + act:cheer@0`；TTS 段 10409ms 到达、10415ms 开播即应用（6ms），页面 10441ms 显示「开心 happy · 动作：加油」。
+- C_peek：「我来啦，让我看看～」→ `smile@0 + act:peek@0`；15530ms 到达、15535ms 开播即应用（5ms），页面 15562ms 显示「微笑 smile · 动作：探头」；该轮 gateway `run.completed` 残尾约 20s（音频 15.5s 播完、35s 收尾点头），为已知模型/网关延迟，不影响分镜；0 JS 报错。
+- 输出：`/tmp/hp_p63_accept.out`、`/tmp/hp_p63_result.json`、`/tmp/hp_p63_accept.png`。
+
+**结论：P6.3 PASS**（多拍分镜、cheer/peek、否定式安慰边界、micro 让位、并发 TTS 分镜顺序竞态修复；Python 277/Node 73 全绿，真实页面 0 JS 报错）。**剩余**：P6.4 edge-tts WordBoundary 词级对齐（按需，解决长句比例估时误差）、P6.5 持续生命感/分层 rig（呼吸/视线/倾听 + 骨骼分层叠加）；模型残尾 20s 级延迟仍是后续需要处理的独立链路问题。新增 D26。

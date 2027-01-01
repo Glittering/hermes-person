@@ -29,7 +29,13 @@ from typing import Callable
 
 from app import catalog as catalog_mod
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS, TILT
-from app.stage_rules import anchor_for_action, build_stage_cues, classify_performance, pick_micro
+from app.stage_rules import (
+    anchor_for_action,
+    build_stage_cues,
+    classify_performance,
+    pick_micro,
+    sentence_beat,
+)
 
 log = logging.getLogger("hermes_person.director")
 
@@ -409,8 +415,14 @@ class Director:
         self._mood = emote
         self._mood_left = MOOD_CARRY_TURNS
 
-    def micro_for_segment(self, seq: int, text: str) -> str | None:
-        """P5.3：多段回复第 seq 段开播时的轻量微动作（server 写入 tts.segment.micro）。"""
+    def micro_for_segment(self, seq: int, text: str, *, has_act: bool = False) -> str | None:
+        """P5.3/P6.3：多段回复第 seq 段开播时的轻量微动作（server 写入 tts.segment.micro）。
+
+        本段已有锚定的主 act cue 时不再叠 micro：否则 micro 在开播瞬间播放，很快被同段
+        锚定主动作打断，既浪费又会产生头部骨骼抖动。
+        """
+        if has_act:
+            return None
         return pick_micro(seq, text, self._last_emote)
 
     def _plan_for_stage_segment(self, text: str) -> dict:
@@ -432,30 +444,49 @@ class Director:
         return dict(plan)
 
     def segment_cues(self, seq: int, text: str) -> list[dict]:
-        """P6.2：服务端具身导演为某段 TTS 生成段内锚点（offset 相对该段 text）。
+        """P6.2/P6.3：服务端具身导演为某段 TTS 生成段内锚点（offset 相对该段 text）。
 
         - 首段带 emote（及方案 fx）在 offset 0：音频真正开口时才换表情；
-        - 主动作只在触发短语出现在本段时下发，整轮只发一次；
-        - 后续段沿用整轮底色；段级 micro 仍由 micro_for_segment 单独提供。
+        - P6.3 多拍：后续完整句若本地语义命中不同情绪，在新段首切到该情绪并在本句内
+          锚定它自己的动作；半句（逗号结尾）不另起节拍；
+        - 主动作只在触发短语出现在本段时下发；已有本地新节拍时不再补旧情绪动作；
+        - 后续段沿用当前底色；段级 micro 由 micro_for_segment 按是否已有主动作决定。
         """
         text = text or ""
         if not text.strip():
             return []
         plan = self._plan_for_stage_segment(text)
+        current = self._stage_emote_sent
+        base_em = plan.get("emote") or self._last_emote or "smile"
+        is_first = current is None
+        beat = sentence_beat(text, plan, current or base_em, is_first=is_first)
         cues: list[dict] = []
-        em = plan.get("emote") or self._last_emote or "smile"
-        if em != self._stage_emote_sent:
-            # 流式早期可能只看到中性前半句，完整回复出来后方案改变：在方案落定的段首补发新表情
-            cues.append({"kind": "emote", "value": em, "offset": 0})
-            self._stage_emote_sent = em
+        if is_first:
+            if base_em != current:
+                cues.append({"kind": "emote", "value": base_em, "offset": 0})
+                self._stage_emote_sent = base_em
+        elif beat.get("beat_changed"):
+            em = beat.get("emote")
+            if em and em != current:
+                cues.append({"kind": "emote", "value": em, "offset": 0})
+                self._stage_emote_sent = em
         if seq == 0 and plan.get("fx"):
             cues.append({"kind": "fx", "value": plan["fx"], "offset": 0})
-        act = plan.get("act")
-        if act and not self._stage_act_emitted:
-            pos = anchor_for_action(text, act)
-            if pos is not None:
-                cues.append({"kind": "act", "value": act, "offset": pos})
-                self._stage_act_emitted = True
+        if beat.get("beat_changed"):
+            # 新情绪节拍：本段动作独立锚定；没有本地动作则不再补旧情绪动作
+            self._stage_act_emitted = True
+            act = beat.get("act")
+            if act:
+                pos = anchor_for_action(text, act)
+                cues.append({"kind": "act", "value": act,
+                             "offset": pos if pos is not None else 0})
+        elif not self._stage_act_emitted:
+            act = beat.get("act")
+            if act:
+                pos = anchor_for_action(text, act)
+                if pos is not None:
+                    cues.append({"kind": "act", "value": act, "offset": pos})
+                    self._stage_act_emitted = True
         return cues
 
     # ------------------------------------------------------------ 工具事件

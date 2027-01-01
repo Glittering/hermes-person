@@ -124,10 +124,10 @@ def test_done_message_carries_script_cue_timeline():
     msgs = d.on_frame({"event": "run.completed", "run_id": "r1"})
     done = next(m for m in msgs if m["type"] == "assistant.done")
     assert done["text"] == "别难过，我陪着你。"
-    # P6.2：分镜以服务端导演为准，动作锚在「难过」这个词（offset 1）
+    # P6.3：否定式安慰“别难过”本身也是凑近安抚锚点（此前只锚到“难过” offset 1）
     assert done["cues"] == [
         {"kind": "emote", "value": "sad", "offset": 0},
-        {"kind": "act", "value": "lean", "offset": 1},
+        {"kind": "act", "value": "lean", "offset": 0},
     ]
 
 

@@ -409,6 +409,39 @@ def test_ws_tts_multi_sentence_cues_include_local_emotion_beat(monkeypatch):
     ]
 
 
+def test_ws_stage_cues_are_assigned_in_seq_order_when_tts_finishes_out_of_order(monkeypatch):
+    """P6.3 真实验收回归：两段 TTS 并发合成，后一句先出首块也不能把分镜状态顺序打乱。"""
+    text = "别难过，我陪着你。周末要不要一起出门？"
+    script = {
+        "run_o": [
+            {"event": "message.delta", "run_id": "run_o", "delta": text, "_seq": 1},
+            {"event": "run.completed", "run_id": "run_o", "_seq": 2},
+        ]
+    }
+    install_fake_runs(
+        monkeypatch, script=script, run_ids=["run_o"],
+        synth_delays={"别难过，我陪着你。": 0.25, "周末要不要一起出门？": 0.0},
+    )
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "安慰我，再约我出门"})
+        msgs = recv_until(ws, lambda ms: any(m.get("type") == "assistant.done" for m in ms)
+                          and sum(1 for m in ms if m["type"] == "tts.segment") >= 2)
+        segs = [m for m in msgs if m["type"] == "tts.segment"]
+
+    assert [s["seq"] for s in segs] == [0, 1]
+    assert [s["text"] for s in segs] == ["别难过，我陪着你。", "周末要不要一起出门？"]
+    assert segs[0]["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 0},
+    ]
+    assert segs[1]["cues"] == [
+        {"kind": "emote", "value": "thinking", "offset": 0},
+        {"kind": "act", "value": "think", "offset": 2},
+    ]
+    assert "micro" not in segs[1]
+
+
 def test_ws_stage_director_cues_are_attached_to_tts_segments(monkeypatch):
     """P6.2：TTS 段携带服务端导演的段内锚点 cues；文本到达时不提前抢演，done 带全局分镜。"""
     script = {

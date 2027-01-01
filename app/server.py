@@ -341,19 +341,27 @@ class _RunTTS:
             log.warning("TTS 空闲切句定时器异常: %s: %s", type(exc).__name__, exc)
 
     def _segment(self, seq: int, text: str) -> dict:
-        seg = {
+        # P6.3：先只建基础段；段内分镜/micro 必须等 _pump 按 seq 顺序发送时再生成。
+        # 并发 TTS（≤2）下后一句可能先出首块，若在 _await_first 里调 director.segment_cues，
+        # 会把“首段表情/已发动作”状态顺序打乱（真实验收已复现）。
+        return {
             "type": "tts.segment",
             "seq": seq,
             "text": text,
             "url": stream_url(text),
             "run_id": self.run_id,
         }
-        # P6.2：服务端具身导演为这一段生成段内锚点（offset 相对本段 text），前端按音频时钟执行
+
+    def _attach_stage(self, seg: dict) -> dict:
+        seq = seg["seq"]
+        text = seg["text"]
+        # P6.2/P6.3：服务端具身导演为这一段生成段内锚点（offset 相对本段 text），前端按音频时钟执行
         cues = self.session.director.segment_cues(seq, text)
         if cues:
             seg["cues"] = cues
-        # P5.3：后续句在真正开播时由前端触发轻量 micro 动作（首段返回 None，不写字段）
-        micro = self.session.director.micro_for_segment(seq, text)
+        # P5.3/P6.3：后续句在真正开播时触发轻量 micro 动作；本段已有锚定主动作时不再叠发 micro
+        has_act = any(c.get("kind") == "act" for c in cues)
+        micro = self.session.director.micro_for_segment(seq, text, has_act=has_act)
         if micro:
             seg["micro"] = micro
         return seg
@@ -425,7 +433,7 @@ class _RunTTS:
                 if self.gen != self.session._gen:
                     return
                 self.sent += 1
-                await self.session.send(segment)
+                await self.session.send(self._attach_stage(segment))
 
     async def _stop_ticker(self) -> None:
         ticker, self._ticker = self._ticker, None

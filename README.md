@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-264%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-277%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -53,7 +53,7 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 
 - **对她说**：「害羞地夸我一句。」
 - **你会看到**：托腮思考 → 歪头 + 害羞表情 → 气泡逐字出现并朗读，嘴型跟着声音开合 → 播完点头、回微笑。气泡和朗读里不会漏出 `[emote:shy][act:tilt]` 这类控制标签。
-- **这说明**：模型能通过舞台标签主动指挥角色表演，标签在流式输出中被剥离；不是随机切换图片。
+- **这说明**：模型只负责说干净台词，服务端具身导演按语义生成带词句锚点的分镜，前端跟真实音频播放时钟执行；不是随机切图，也不依赖模型自己写舞台标签。
 
 ### 2）看她把 Hermes 的工具执行「演」出来
 
@@ -178,6 +178,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 表情/动作跟内容联动（P5.1–P5.2） | 真实页面实测安慰回合：模型原标签 `[act:sway][emote:happy]` 与正文不符，服务端语义导演按「委屈…哭」纠偏为 `emote:sad + act:lean + fx:sweat`；页面时间线 思考 → 难过+凑近（说话时 sad↔talk 口型）→ 停顿后点头收尾 → idle 后持续保持难过（8.4s 仍 sad，无 4.2s 自动回微笑）；离线回放 60 条历史回复，有合法表演 28/60 → 60/60（50 条语义命中 + 10 条默认微笑） |
 | 自然表演续作（P5.3） | 真实页面：安慰回合（sad）后连续 2 个中性回复仍保持难过余韵（模型未给 emote 时由 mood 兜底），第 3 个中性回复衰减回微笑；多段回复「今天多云，风有点大。出门的话得注意保暖。周末要不要出门？」在后续两段真正开播时分别触发 `micro:nod`（320ms）/`micro:tilt`（460ms）头部微动作，表情与状态全程不变；0 JS 报错 |
 | 具身导演 + 音频时钟（P6.2） | 真实页面实测：模型只输出干净台词（无方括号标签）；安慰回合服务端分镜 `sad@0 / fx:sweat@0 / act:lean@0`，TTS 首段 4111ms 到达、4119ms 开播即应用（文字→开播 <10ms）；两段回复 micro nod 在第二段 5587ms 开播时触发；三句回复 3 段 TTS 中 seg2 在「要不要」处 14291ms 触发 `act:think`，段首 13946ms 切 `emote:thinking`；停止/打断会取消未触发的分镜定时器；0 JS 报错 |
+| 分镜多拍与动作编排（P6.3） | 真实页面实测：回复「别难过，我陪着你。周末要不要一起出门？」服务端生成 4 拍分镜 `sad@0 / lean@0 / thinking@9 / think@11`；TTS 两段分别携带 `sad+lean@0` 与 `thinking@0 + think@2`，第二段不再叠发 micro；页面时间线 2441ms 难过+凑近 → 4481ms 思考 → 4841ms 托腮思考，0 JS 报错。`加油，你一定可以的！` 触发 `happy+cheer`、`我来啦，让我看看～` 触发 `smile+peek`，均在音频开播 5ms 内执行；否定式安慰「别难过/别生气」不再被负面词抢走底色 |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
@@ -186,9 +187,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **264 passed**（非 live 255 + live 9）；Node 单测 **73/73**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作生命周期 7/7、舞台时钟 4/4） |
+| 自动化测试 | 全量 **277 passed**（非 live 268 + live 9）；Node 单测 **73/73**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作生命周期 7/7、舞台时钟 4/4） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D25）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D26）。
 
 ---
 
@@ -315,14 +316,14 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 255 passed, 9 deselected
+# 268 passed, 9 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 264 passed
+# 277 passed
 ```
 
 **Node 单测**
