@@ -390,3 +390,25 @@
   - 重复 `apply({listen:true,act:'lean',emote:'neutral'})`：同一 `CSSAnimation` 对象 `same=true`、`startTime=291.457ms` 不变，`currentTime` 250→400ms 持续前进（未重启）。
   - 视觉核对：`/tmp/hp_p69_accept.png`（真实回合中途：难过 sad、张嘴，无 smile 嘴角残留）；`/tmp/hp_p69_mouth_close2.png`（sad/smile/neutral/thinking/happy/shy 闭嘴-张嘴特写对照）；`/tmp/hp_p69_states_sheet.png`（各状态整身）；`/tmp/hp_p69_accept.out`、`/tmp/hp_p69_result.json`。
 - 结论：**P6.9 PASS**。说话口型不再导致整脸闪烁/表情不一致，表情切换全程不透明无发虚，眨眼不闪底帧，在途动画平滑接续、重复动作不重启；Python 294/Node 87 全绿，真实页面 0 JS 报错。
+
+
+## D33（P6.10 定稿，2027-01-01）：待机静养与动作衔接自然化（眨眼眼睑蒙版 + 去掉待机整头动画 + 身体动作 WAAPI 接替）
+
+- 背景/问题（真实 8790 探针 `/tmp/hp_p610_idle_probe.py`、`/tmp/hp_p610_turn_probe.py`，基线 `/tmp/hp_p610_idle_before.json`、`/tmp/hp_p610_turn_before.json`）：用户反馈“啥也没干头上上下下、时不时闪 1 帧笑、动作之间衔接奇怪”。
+  1. 自动眨眼使用的 `rig-head-blink.webp` 实际是**闭眼大笑整脸**（露齿笑嘴），旧实现把整张 blink 叠在 neutral/thinking 上，每次眨眼都闪一下笑脸。
+  2. 待机 `LIFE` 每 2.6–4.6s 从 `[gazeLeft, listenNod, gazeRight, listenTilt, listenSway]` 轮转，5 个里 3 个是头部动作；而现有素材是单张头图，`faceGaze` 平移/旋转实际带动整头；叠加 `breathe` 的 -3px + scale(1.004)，待机整头上下约 5px。
+  3. `nod` 旧关键帧是双峰上下（`translateY(2.4%)` 两次），`shake` 5 次快摆；身体动作靠增删 `.act-*` CSS 类，动作切换直接 cancel 回 none 产生跳变；`microWrap` 可在头部主动作进行中叠加；`setTalking(true)` 只在 `listening` 时取消 lifeAnim，思考期 `listenTilt` 拖进开口。
+- 决定：
+  - **眨眼只取眼睑蒙版**：保留 12 张 `.head`（catalog 契约），`rig.css` 给 `.head[data-expr="blink"]` 加双椭圆软蒙版（`radial-gradient(ellipse 7.9% 4.9% at 41.6% 35.3%, #000 0%, #000 82%, transparent 100%)` 与 `8.2% 4.9% at 58.4% 36.0%`，含 `-webkit-mask-image`），只叠闭眼眼睑；`BLINKABLE` 扩为除 blink 外全部 11 个表情（含 talk）。离线 PIL 与真实 7 表情截图确认不泄露笑嘴。
+  - **待机静养**：删除整头 `LIFE`/`pickLifeKey`/`playLifeEvent`/`canIdleLife`/`gazeAnim`/`scheduleLife`；`headLife` 只保留倾听反馈（`scheduleListen/stopListenLoop`，条件 `listening && !talking && emote!=='sleepy' && !headActionActive()`）；`init()` 不再启动待机循环；`apply` 监听切换时取消并启动/停止倾听循环；`setTalking(true)` 无条件取消在途倾听/待机头部动画并停倾听循环；`apply({listen:true, act:'lean'})` 的 lean 为纯身体动作不阻塞倾听。
+  - **呼吸收敛**：`@keyframes breathe` 改为 `translateY(calc(var(--breath-y, -3px) * .5)) scale(1.0022)`（原 -3px/1.004，整头上下约减半）。
+  - **动作舒缓与衔接**：`rig.js` 调整 `ACTIONS` 时长/幅度（`nod` 820ms 单次下垂 1.4%/-1.6deg 后 0.2% 缓冲；`shake` 820ms 三次 ±3.4deg；`think` 1400ms；`lean` 900ms；等），`MICRO`/`LISTEN` 幅度同步收敛；新增 `BODY_MOTION`（`bounce, cheer, surprise, shy, lean, sway, doze, peek`）全部改走 `charMotion` 的 WAAPI 动画，移除 `rig.css` 旧 `.act-*` 关键帧；`playAction` 同 id 在途幂等，头部新动作先 `settleMicro()` 用 140ms 平滑收拢在途 micro，身体动作由 `startSmoothAnim` 从当前计算矩阵接替并由 `bodyTimer` 独立收尾；`playMicro` 在 `headActionActive()` 时直接拒绝新 micro；`clearAction` 只递增 seq/清 actionTimer；头部主动作进行中不再叠加 micro。
+  - `index.html` 静态资源统一升 `?v=20270101-12`。
+- 原因/取舍：素材没有独立眼睛图层，直接换 blink 整脸必然带出笑嘴；用眼睑双椭圆蒙版是现有单图素材下唯一不泄露嘴型/腮红的办法。待机单图下任何视线/点头都是整头动，用户要的是安静陪伴感，因此完全取消待机整头 LIFE，把 `headLife` 只留给“倾听中”这一有交互语义的场景。身体动作迁到 WAAPI 而不是 CSS 类，是为了能在动作接替时读 computed matrix 从当前姿态续接；纯身体动作不影响头部倾听循环，保持 P6.7 倾听时 lean 可用。
+- 自动化：红测 `ecd08f9` 在 `app/tests/test_rig_lifecycle.js` 新增/改写用例（待机 0 次生命感动画、blink 只叠底帧不切 smile 整脸、nod 单次下垂、身体动作 WAAPI 与接替、头部动作收拢在途 micro 并抑制新 micro 等），初跑 14 pass / 5 failed；`app/tests/test_rig_transition_markup.py` 追加 3 条（眼睑双椭圆蒙版、LIFE 移除+LISTEN 保留+呼吸 calc、BODY_MOTION 与无 act-* 类操作），`app/tests/test_catalog_consistency.py` 改为断言 BODY_MOTION 键序。实现后 `test_rig_lifecycle.js` **19/19**、Node 全部 **89/89**；Python 非 live **288 passed, 9 deselected**（11.31s）；全量 **297 passed**（49.36s，含 live 9）。
+- 真实 8790 验收（重启 PID 1752；`/tmp/hp_p610_idle_accept.py`、`/tmp/hp_p610_accept.py`，headless Chromium，0 JS 报错）：
+  - 资源全部 `?v=20270101-12`；blink 帧 computed mask 为两条径向渐变眼睑蒙版；自动眨眼采样 12.5s：3 次 blink 均 `base=neutral`，smile 帧可见 0 帧；`headLife/faceGaze/headWrap/microWrap` 待机动画 **0** 次；`charFloat` translateY -1.4~0、scale 1~1.0022，`faceGaze` top 峰峰值 **2.62px**；0 JS 报错。
+  - 真实安慰回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：60ms `thinking/{act:think,emote:thinking}` → 5887ms speaking → 5914ms sad → 6610ms `lean` WAAPI 900ms → 7759ms 停声 → 7762ms `nod` 820ms（`none → translateY(1.4%) rotate(-1.6deg) → translateY(0.2%) rotate(-0.25deg) → none` 单次下垂）；全程除 think 外无待机/倾听整头动画，无 120ms 头部抖动；0 JS 报错。
+  - 动作接替诊断（真实页）：lean 300ms 时矩阵 `matrix(1.02871, 0, 0, 1.02871, 0, 3.54401)`，切 sway 35ms 后 `matrix(1.02867, -9.77e-05, 9.77e-05, 1.02867, 0, 3.53919)`（平移差 0.005px、无回弹）；micro nod 在途 167ms 时切头部 `nod`：microWrap 收拢动画 140ms 从当前矩阵到 none，头部动作期间新 `micro:'tilt'` 不再创建新动画；0 JS 报错。
+  - 视觉：`/tmp/hp_p610_accept.png`（真实回合后 sad + 闭眼眼睑）；`/tmp/hp_p610_face_zoom.png`（7 个表情 + 眼睑蒙版特写拼图）；`/tmp/hp_p610_blink_sheet.png`；输出 `/tmp/hp_p610_idle_result.json`、`/tmp/hp_p610_turn_after.json`。
+- 结论：**P6.10 PASS**。待机不再整头上下、眨眼不再闪笑、动作舒缓且可在中途平滑接替；Python 297/Node 89 全绿，真实页面 0 JS 报错。

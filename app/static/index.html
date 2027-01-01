@@ -8,7 +8,7 @@
   // P3.2 置顶小窗：Electron 壳加载 ?mini=1 时立即给 <html> 加 mini 类（先于首帧渲染，避免闪动）
   if (new URLSearchParams(location.search).get('mini') === '1') document.documentElement.classList.add('mini');
 </script>
-<link rel="stylesheet" href="rig.css?v=20270101-11">
+<link rel="stylesheet" href="rig.css?v=20270101-12">
 <style>
   :root{
     --bg:#f7f1e8; --card:#fffdf9; --ink:#4a3d36; --muted:#9a8a80;
@@ -232,7 +232,7 @@
         <div class="char-motion" id="charMotion">
           <!-- 身体层（完整颈部 + 肩胸 + 白裙；头沿下颌线切走） -->
           <img class="lyr body" alt="" src="assets/rig-body.webp">
-          <!-- 头部层：headTilt 负责倾角，headLife 负责待机呼吸/倾听微动，headWrap 负责动作，microWrap 负责句级微动作，faceGaze 负责视线 -->
+          <!-- 头部层：headTilt 负责倾角，headLife 负责倾听微动（P6.10 待机静养不再自动动），headWrap 负责动作，microWrap 负责句级微动作，faceGaze 保留为视线层 -->
           <div class="head-tilt" id="headTilt">
             <div class="head-life" id="headLife">
               <div class="head-wrap" id="headWrap">
@@ -289,18 +289,18 @@
   </section>
 </main>
 
-<script src="rig.js?v=20270101-11"></script>
-<script src="mouth.js?v=20270101-11"></script>
-<script src="reconnect.js?v=20270101-11"></script>
-<script src="playback.js?v=20270101-11"></script>
-<script src="stage.js?v=20270101-11"></script>
-<script src="voice.js?v=20270101-11"></script>
+<script src="rig.js?v=20270101-12"></script>
+<script src="mouth.js?v=20270101-12"></script>
+<script src="reconnect.js?v=20270101-12"></script>
+<script src="playback.js?v=20270101-12"></script>
+<script src="stage.js?v=20270101-12"></script>
+<script src="voice.js?v=20270101-12"></script>
 <script>
   // 状态条可收起（纯 UI，不参与协议）
   document.getElementById('statusClose').addEventListener('click', function () {
     document.getElementById('statusBar').classList.add('hidden');
   });
 </script>
-<script src="app.js?v=20270101-11"></script>
+<script src="app.js?v=20270101-12"></script>
 </body>
 </html>

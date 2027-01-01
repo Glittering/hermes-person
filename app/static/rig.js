@@ -8,6 +8,9 @@
  *       P6.7 listen:true/false 进入/退出倾听态（只切换 headLife 反馈节奏与动画，不改 emote/act 状态）
  *       P6.9 口型走 #talkMouth 覆盖层（只遮嘴部，不再切整张 talk 脸）；
  *            表情切换叠层交接；在途动画被接替时从当前计算姿态起手
+ *       P6.10 待机静养（不再自动播放整头 LIFE 动画，headLife 只用于倾听）；
+ *             眨眼只取 blink 帧的双眼眼睑蒙版；动作幅度收敛为单次舒缓运动；
+ *             身体动作改 WAAPI（BODY_MOTION）平滑接替；头部动作开始时收拢在途 micro
  *   - setTalking(true/false)              说话会话开/关：true 默认张嘴（无音量驱动时保持 talk 帧，兼容旧行为），
  *                                         false 恢复 base emote；会话期间眨眼基线照常（P2.3）
  *   - setMouthOpen(bool)                  音量驱动口型（P2.3）：说话中 true→talk 帧，false→base emote 帧
@@ -40,25 +43,77 @@
 
   /* 动作：body=整身 CSS 动作类；head=头部骨骼关键帧（绕颈部支点，WAAPI） */
   const ACTIONS = {
-    nod:      { label: '点头',     desc: '同意 / 收到',      emote: 'smile',      fx: null,       dur: 900,
-                head: [{transform:'none', offset:0},{transform:'translateY(2.4%) rotate(-2.6deg)', offset:.22},{transform:'none', offset:.44},{transform:'translateY(2.4%) rotate(-2.6deg)', offset:.66},{transform:'none', offset:1}] },
-    shake:    { label: '摇头',     desc: '不同意 / 不知道',  emote: 'speechless', fx: null,       dur: 700,
-                head: [{transform:'none', offset:0},{transform:'rotate(-4.6deg)', offset:.15},{transform:'rotate(4.6deg)', offset:.35},{transform:'rotate(-3.5deg)', offset:.55},{transform:'rotate(2.6deg)', offset:.75},{transform:'none', offset:1}] },
+    nod:      { label: '点头',     desc: '同意 / 收到',      emote: 'smile',      fx: null,       dur: 820,
+                head: [{transform:'none', offset:0},{transform:'translateY(1.4%) rotate(-1.6deg)', offset:.42},{transform:'translateY(0.2%) rotate(-0.25deg)', offset:.72},{transform:'none', offset:1}] },
+    shake:    { label: '摇头',     desc: '不同意 / 不知道',  emote: 'speechless', fx: null,       dur: 820,
+                head: [{transform:'none', offset:0},{transform:'rotate(-3.4deg)', offset:.22},{transform:'rotate(3.0deg)', offset:.5},{transform:'rotate(-1.5deg)', offset:.74},{transform:'none', offset:1}] },
     tilt:     { label: '歪头',     desc: '好奇 / 疑惑',      emote: 'thinking',   fx: 'question', dur: 1100,
-                head: [{transform:'none', offset:0},{transform:'rotate(5deg)', offset:.3},{transform:'rotate(5deg)', offset:.7},{transform:'none', offset:1}] },
+                head: [{transform:'none', offset:0},{transform:'rotate(4deg)', offset:.3},{transform:'rotate(4deg)', offset:.7},{transform:'none', offset:1}] },
     bounce:   { label: '蹦跳',     desc: '开心 / 兴奋',      emote: 'happy',      fx: 'sparkle',  dur: 950,  body: true },
     cheer:    { label: '加油',     desc: '鼓励 / 打气',      emote: 'happy',      fx: 'sparkle',  dur: 1150, body: true },
     surprise: { label: '后仰',     desc: '惊讶 / 吓一跳',    emote: 'surprised',  fx: 'exclaim',  dur: 750,  body: true,
-                head: [{transform:'none', offset:0},{transform:'translateY(1.6%) rotate(2.2deg)', offset:.25},{transform:'translateY(1%) rotate(1.2deg)', offset:.6},{transform:'none', offset:1}] },
+                head: [{transform:'none', offset:0},{transform:'translateY(1.1%) rotate(1.6deg)', offset:.26},{transform:'translateY(.7%) rotate(.9deg)', offset:.62},{transform:'none', offset:1}] },
     shy:      { label: '害羞躲闪', desc: '被夸 / 心动',      emote: 'shy',        fx: 'heart',    dur: 1150, body: true,
-                head: [{transform:'none', offset:0},{transform:'rotate(-3.6deg) translateX(-1%)', offset:.25},{transform:'rotate(-3.6deg) translateX(-1%)', offset:.7},{transform:'none', offset:1}] },
-    think:    { label: '托腮思考', desc: '思考 / 斟酌',      emote: 'thinking',   fx: 'question', dur: 1500,
-                head: [{transform:'none', offset:0},{transform:'rotate(-5.5deg) translateY(1%)', offset:.25},{transform:'rotate(-5.5deg) translateY(1%)', offset:.78},{transform:'none', offset:1}] },
-    lean:     { label: '凑近',     desc: '认真听 / 悄悄话',  emote: 'smile',      fx: null,       dur: 1000, body: true },
-    sway:     { label: '摇摆',     desc: '开心哼歌 / 得意',  emote: 'happy',      fx: 'music',    dur: 1500, body: true },
+                head: [{transform:'none', offset:0},{transform:'rotate(-2.5deg) translateX(-.7%)', offset:.26},{transform:'rotate(-2.5deg) translateX(-.7%)', offset:.7},{transform:'none', offset:1}] },
+    think:    { label: '托腮思考', desc: '思考 / 斟酌',      emote: 'thinking',   fx: 'question', dur: 1400,
+                head: [{transform:'none', offset:0},{transform:'rotate(-4.2deg) translateY(.7%)', offset:.25},{transform:'rotate(-4.2deg) translateY(.7%)', offset:.78},{transform:'none', offset:1}] },
+    lean:     { label: '凑近',     desc: '认真听 / 悄悄话',  emote: 'smile',      fx: null,       dur: 900, body: true },
+    sway:     { label: '摇摆',     desc: '开心哼歌 / 得意',  emote: 'happy',      fx: 'music',    dur: 1400, body: true },
     doze:     { label: '打盹',     desc: '犯困 / 晚安',      emote: 'sleepy',     fx: 'zzz',      dur: 2600, body: true,
-                head: [{transform:'none', offset:0},{transform:'rotate(3.5deg) translateY(1.6%)', offset:.3},{transform:'rotate(5.2deg) translateY(2.6%)', offset:.65},{transform:'none', offset:1}] },
+                head: [{transform:'none', offset:0},{transform:'rotate(2.4deg) translateY(1.1%)', offset:.3},{transform:'rotate(3.4deg) translateY(1.9%)', offset:.65},{transform:'none', offset:1}] },
     peek:     { label: '探头',     desc: '出现 / 上线',      emote: 'smile',      fx: null,       dur: 1100, body: true }
+  };
+
+  /* P6.10 身体动作关键帧（WAAPI 驱动，替代原 CSS act-* 类）：
+   * 统一走 startSmoothAnim，可读取当前计算矩阵从当前姿态接替，杜绝中途切换时硬跳回 none。
+   * 幅度整体较旧版收敛（bounce -34→-20px、cheer -26→-16px、lean 1.09→1.05、sway ±6°→±4°）。 */
+  const BODY_MOTION = {
+    bounce:   { dur: 950, easing: 'cubic-bezier(.3,.7,.4,1)', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(-20px) scale(1.008,.994)', offset:.2},
+      {transform:'translateY(0) scale(.992,1.008)', offset:.4},
+      {transform:'translateY(-9px)', offset:.6},
+      {transform:'translateY(0) scale(.996,1.004)', offset:.78},
+      {transform:'none', offset:1}] },
+    cheer:    { dur: 1150, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(-16px) rotate(-2.5deg)', offset:.15},
+      {transform:'translateY(0) rotate(2deg)', offset:.32},
+      {transform:'translateY(-13px) rotate(-2deg)', offset:.48},
+      {transform:'translateY(0) rotate(1.2deg)', offset:.64},
+      {transform:'translateY(-5px)', offset:.8},
+      {transform:'none', offset:1}] },
+    surprise: { dur: 750, easing: 'cubic-bezier(.2,.8,.3,1)', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(11px) scale(.982) rotate(1deg)', offset:.26},
+      {transform:'translateY(7px) scale(.987) rotate(.6deg)', offset:.6},
+      {transform:'none', offset:1}] },
+    shy:      { dur: 1150, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateX(-7px) rotate(2.4deg) scale(.98)', offset:.26},
+      {transform:'translateX(-7px) rotate(2.4deg) scale(.98)', offset:.7},
+      {transform:'none', offset:1}] },
+    lean:     { dur: 900, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'scale(1.05) translateY(6px)', offset:.36},
+      {transform:'scale(1.05) translateY(6px)', offset:.68},
+      {transform:'none', offset:1}] },
+    sway:     { dur: 1400, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'rotate(-4deg)', offset:.2},
+      {transform:'rotate(4deg)', offset:.4},
+      {transform:'rotate(-3.2deg)', offset:.6},
+      {transform:'rotate(2.4deg)', offset:.8},
+      {transform:'none', offset:1}] },
+    doze:     { dur: 2600, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'rotate(2.2deg) translateY(6px)', offset:.3},
+      {transform:'rotate(3.4deg) translateY(11px)', offset:.65},
+      {transform:'none', offset:1}] },
+    peek:     { dur: 1100, easing: 'cubic-bezier(.2,.8,.3,1)', frames: [
+      {transform:'translateX(36%) rotate(2.2deg)', opacity:.25, offset:0},
+      {transform:'translateX(-2.5%) rotate(-1.2deg)', opacity:1, offset:.55},
+      {transform:'none', opacity:1, offset:1}] }
   };
 
   const FX = {
@@ -75,73 +130,39 @@
 
   /* P5.3 句级轻量微动作：只动头部、短促、不改表情/状态/特效（P6.5 起走独立 microWrap 图层，可与动作叠加） */
   const MICRO = {
-    nod:  { dur: 320, easing: 'ease-in-out', head: [
+    nod:  { dur: 360, easing: 'ease-in-out', head: [
       {transform:'none', offset:0},
-      {transform:'translateY(1.5%) rotate(-1.2deg)', offset:.4},
+      {transform:'translateY(1.05%) rotate(-0.85deg)', offset:.42},
+      {transform:'translateY(0.15%) rotate(-0.12deg)', offset:.72},
       {transform:'none', offset:1}] },
     tilt: { dur: 460, easing: 'ease-in-out', head: [
       {transform:'none', offset:0},
-      {transform:'rotate(2.4deg)', offset:.45},
+      {transform:'rotate(1.6deg)', offset:.45},
       {transform:'none', offset:1}] },
     sway: { dur: 520, easing: 'ease-in-out', head: [
       {transform:'none', offset:0},
-      {transform:'rotate(-1.6deg)', offset:.3},
-      {transform:'rotate(1.6deg)', offset:.65},
+      {transform:'rotate(-1.1deg)', offset:.3},
+      {transform:'rotate(1.1deg)', offset:.65},
       {transform:'none', offset:1}] }
   };
 
-  /* P6.5 待机持续生命感：不说话时自动播放的视线（faceGaze 层）与倾听/待机头部微动（headLife 层）。
-   * 幅度刻意小于句级 micro / 主动作，且各占独立图层，不会覆盖动作或表情帧。 */
-  const LIFE = {
-    gazeLeft:  { layer: 'gaze', dur: 1900, easing: 'ease-in-out', frames: [
-      {transform:'none', offset:0},
-      {transform:'translateX(-0.55%) rotate(-0.45deg)', offset:.35},
-      {transform:'translateX(-0.55%) rotate(-0.45deg)', offset:.65},
-      {transform:'none', offset:1}] },
-    gazeRight: { layer: 'gaze', dur: 1900, easing: 'ease-in-out', frames: [
-      {transform:'none', offset:0},
-      {transform:'translateX(0.55%) rotate(0.45deg)', offset:.35},
-      {transform:'translateX(0.55%) rotate(0.45deg)', offset:.65},
-      {transform:'none', offset:1}] },
-    gazeUp:    { layer: 'gaze', dur: 2300, easing: 'ease-in-out', frames: [
-      {transform:'none', offset:0},
-      {transform:'translateY(-0.38%) rotate(-0.6deg)', offset:.35},
-      {transform:'translateY(-0.38%) rotate(-0.6deg)', offset:.7},
-      {transform:'none', offset:1}] },
-    listenNod:  { layer: 'head', dur: 2300, easing: 'ease-in-out', frames: [
-      {transform:'none', offset:0},
-      {transform:'translateY(1.0%) rotate(-0.9deg)', offset:.3},
-      {transform:'translateY(0.2%) rotate(-0.2deg)', offset:.55},
-      {transform:'none', offset:1}] },
-    listenTilt: { layer: 'head', dur: 2800, easing: 'ease-in-out', frames: [
-      {transform:'none', offset:0},
-      {transform:'rotate(1.4deg)', offset:.35},
-      {transform:'rotate(1.4deg)', offset:.65},
-      {transform:'none', offset:1}] },
-    listenSway: { layer: 'head', dur: 3000, easing: 'ease-in-out', frames: [
-      {transform:'none', offset:0},
-      {transform:'rotate(-1.0deg)', offset:.3},
-      {transform:'rotate(1.0deg)', offset:.65},
-      {transform:'none', offset:1}] }
-  };
-
-  /* P6.7 倾听态反馈：用户说话时在 headLife 层播放比待机更明显、更密的点头/歪头/轻晃；
+  /* P6.10 倾听态反馈（headLife 只用于倾听时）：幅度较 P6.7 再收敛，待机不再自动播放任何整头 LIFE 动画。
    * 只动 headLife 独立图层，不改 emote/act 状态，也不遮挡句级 micro/主动作。 */
   const LISTEN = {
     nod:  { dur: 1300, easing: 'ease-in-out', frames: [
       {transform:'none', offset:0},
-      {transform:'translateY(1.6%) rotate(-1.5deg)', offset:.35},
-      {transform:'translateY(0.4%) rotate(-0.3deg)', offset:.6},
+      {transform:'translateY(1.0%) rotate(-1.0deg)', offset:.35},
+      {transform:'translateY(0.2%) rotate(-0.2deg)', offset:.6},
       {transform:'none', offset:1}] },
     tilt: { dur: 2200, easing: 'ease-in-out', frames: [
       {transform:'none', offset:0},
-      {transform:'rotate(2.0deg)', offset:.32},
-      {transform:'rotate(1.4deg)', offset:.66},
+      {transform:'rotate(1.5deg)', offset:.32},
+      {transform:'rotate(1.0deg)', offset:.66},
       {transform:'none', offset:1}] },
     sway: { dur: 2000, easing: 'ease-in-out', frames: [
       {transform:'none', offset:0},
-      {transform:'rotate(-1.4deg) translateY(0.5%)', offset:.28},
-      {transform:'rotate(1.2deg) translateY(0.4%)', offset:.62},
+      {transform:'rotate(-1.1deg) translateY(0.3%)', offset:.28},
+      {transform:'rotate(0.9deg) translateY(0.25%)', offset:.62},
       {transform:'none', offset:1}] }
   };
   const LISTEN_CYCLE = ['nod', 'tilt', 'sway', 'nod', 'tilt'];
@@ -162,7 +183,8 @@
     blink:      { dur: '4.8s', y: '-3px' }
   };
 
-  const BLINKABLE = ['smile', 'neutral', 'talk', 'thinking']; // 其他表情闭眼帧不匹配，跳过
+  /* P6.10：blink 帧改为只取双眼眼睑的蒙版叠加（见 rig.css），可与所有表情底帧叠加，不再因整脸笑嘴穿帮而限制表情 */
+  const BLINKABLE = ['smile', 'neutral', 'happy', 'shy', 'surprised', 'sad', 'angry', 'thinking', 'speechless', 'sleepy', 'talk'];
 
   /* ===== DOM 绑定 ===== */
   const $id = (id) => document.getElementById(id);
@@ -198,16 +220,16 @@
   let actionTimer = null;
   let bodyTimer = null;
   let activeBody = null;
+  let bodyAnim = null;
   let shownExpr = null;
   const leaveTimers = new Map();
   let blinkTimer = null;
   let lifeTimer = null;
-  let lifeCount = 0;
   let listenCount = 0;
   let headAnim = null;
   let microAnim = null;
+  let microTimer = null;
   let lifeAnim = null;
-  let gazeAnim = null;
   let catalog = null;
 
   function cancelAnim(anim) {
@@ -355,7 +377,12 @@
     clearTimeout(actionTimer);
     actionTimer = null;
     // P6.5：micro 在独立 microWrap 图层，不再随动作清除；动作自身只管理 headWrap / body 层。
-    // P6.9：body 动画由独立 bodyTimer 负责收尾，头动新动作不打断仍在播放的身体动作。
+    // P6.9：body 动画独立 bodyTimer 收尾，头动新动作不打断仍在播放的身体动作。
+    // P6.10：身体动作改 WAAPI 后同样独立收尾；同动作幂等避免重复重启。
+  }
+
+  function headActionActive() {
+    return !!(actionTimer && state.actId && ACTIONS[state.actId] && ACTIONS[state.actId].head);
   }
 
   // 读取图层当前计算 transform，用于在途动画被接替时“从当前姿态接住”，避免 cancel 瞬间跳回 none
@@ -380,6 +407,22 @@
     return el.animate(kf, opts);
   }
 
+  // 头部主动作开始时，把在途 micro 从当前姿态 140ms 收拢回 none，避免两个头部动作叠加成大幅上下抖
+  function settleMicro() {
+    const e = bind();
+    if (!e || !e.microWrap || !microAnim) return;
+    clearTimeout(microTimer);
+    microTimer = null;
+    const settled = startSmoothAnim(e.microWrap, microAnim, [
+      {transform:'none', offset:0},
+      {transform:'none', offset:1}], { duration: 140, easing: 'ease-out', fill: 'none' });
+    microAnim = settled;
+    if (!settled) return;
+    microTimer = setTimeout(() => {
+      if (microAnim === settled) { microAnim = null; microTimer = null; }
+    }, 160);
+  }
+
   function playAction(id) {
     const A = ACTIONS[id];
     const e = bind();
@@ -388,19 +431,22 @@
     if (state.actId === id && actionTimer) return;
     clearAction();
     const my = seq;
-    if (A.body) {
-      ACTION_KEYS.forEach((k) => e.motion.classList.remove('act-' + k));
-      void e.motion.offsetWidth;
-      e.motion.classList.add('act-' + id);
+    if (A.head) {
+      settleMicro();               // 在途句级微动作先收拢，不与头部主动作叠加
+      cancelLifeAnims();           // 倾听反馈让位给主动作，动作结束后由倾听循环自然接续
+    }
+    const BM = BODY_MOTION[id];
+    if (A.body && BM && e.motion && typeof e.motion.animate === 'function') {
+      bodyAnim = startSmoothAnim(e.motion, bodyAnim, BM.frames, { duration: BM.dur, easing: BM.easing, fill: 'none' });
       activeBody = id;
       clearTimeout(bodyTimer);
       bodyTimer = setTimeout(() => {
         bodyTimer = null;
         if (activeBody === id) {
-          e.motion.classList.remove('act-' + id);
           activeBody = null;
+          bodyAnim = null;
         }
-      }, A.dur + 20);
+      }, BM.dur + 20);
     }
     if (A.head && e.headWrap) {
       headAnim = startSmoothAnim(e.headWrap, headAnim, A.head, { duration: A.dur, easing: 'ease-in-out', fill: 'none' });
@@ -423,46 +469,27 @@
     const M = MICRO[id];
     const e = bind();
     if (!M || !e || !e.microWrap || typeof e.microWrap.animate !== 'function') return false;
+    // P6.10：头部主动作在途时抑制新 micro，避免两个头部图层叠加成连续上下点头
+    if (headActionActive()) return false;
+    clearTimeout(microTimer);
+    microTimer = null;
     microAnim = startSmoothAnim(e.microWrap, microAnim, M.head, { duration: M.dur, easing: M.easing, fill: 'none' });
+    const cur = microAnim;
+    if (cur) {
+      microTimer = setTimeout(() => {
+        if (microAnim === cur) { microAnim = null; microTimer = null; }
+      }, M.dur + 20);
+    }
     return true;
   }
 
-  /* ===== P6.5 待机生命感（呼吸由 CSS 动画持续驱动，这里负责视线与倾听微动） ===== */
-  function canIdleLife() {
-    return !state.talking && state.act === '待机中' && state.emote !== 'sleepy';
-  }
-
-  function pickLifeKey() {
-    if (state.emote === 'thinking') {
-      return (lifeCount++ % 2 === 0) ? 'gazeUp' : 'listenTilt';
-    }
-    const cycle = ['gazeLeft', 'listenNod', 'gazeRight', 'listenTilt', 'listenSway'];
-    return cycle[(lifeCount++) % cycle.length];
-  }
-
-  function playLifeEvent() {
-    const e = bind();
-    if (!e) return false;
-    const ev = LIFE[pickLifeKey()];
-    if (!ev) return false;
-    if (ev.layer === 'gaze') {
-      if (!e.faceGaze || typeof e.faceGaze.animate !== 'function') return false;
-      gazeAnim = startSmoothAnim(e.faceGaze, gazeAnim, ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
-      return true;
-    }
-    if (!e.headLife || typeof e.headLife.animate !== 'function') return false;
-    lifeAnim = startSmoothAnim(e.headLife, lifeAnim, ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
-    return true;
-  }
-
-  /* P6.7 倾听态：进入时立即取消在途待机动画，避免侧目/旧微动残留；退出时也清理在途点头 */
+  /* ===== P6.10 倾听态生命感（待机静养：不再自动播放整头 LIFE 动画，headLife 只留给倾听） ===== */
   function cancelLifeAnims() {
     lifeAnim = cancelAnim(lifeAnim);
-    gazeAnim = cancelAnim(gazeAnim);
   }
 
   function canListenLife() {
-    return state.listening && !state.talking && state.emote !== 'sleepy';
+    return state.listening && !state.talking && state.emote !== 'sleepy' && !headActionActive();
   }
 
   function playListenEvent() {
@@ -474,19 +501,22 @@
     return true;
   }
 
-  function scheduleLife() {
+  function scheduleListen() {
     clearTimeout(lifeTimer);
     lifeTimer = null;
-    const delay = state.listening ? (1200 + Math.random() * 900) : (2600 + Math.random() * 2000);
+    if (!state.listening) return;
+    const delay = 1200 + Math.random() * 900;
     lifeTimer = setTimeout(() => {
       lifeTimer = null;
-      if (state.listening) {
-        if (canListenLife()) playListenEvent();
-      } else if (canIdleLife()) {
-        playLifeEvent();
-      }
-      scheduleLife();
+      if (!state.listening) return;
+      if (canListenLife()) playListenEvent();
+      scheduleListen();
     }, delay);
+  }
+
+  function stopListenLoop() {
+    clearTimeout(lifeTimer);
+    lifeTimer = null;
   }
 
   /* ===== 对外：apply ===== */
@@ -497,8 +527,11 @@
     if (typeof cmd.listen === 'boolean' && cmd.listen !== state.listening) {
       state.listening = cmd.listen;
       cancelLifeAnims();
-      if (cmd.listen) listenCount = 0;
-      scheduleLife();
+      stopListenLoop();
+      if (cmd.listen) {
+        listenCount = 0;
+        scheduleListen();
+      }
     }
     if (cmd.tilt !== undefined && cmd.tilt !== null && cmd.tilt !== '' && !isNaN(Number(cmd.tilt))) {
       setTilt(Number(cmd.tilt));
@@ -523,10 +556,10 @@
   function setTalking(on) {
     on = !!on;
     if (state.talking === on) return;
-    if (on && state.listening) {
+    if (on) {
       state.listening = false;
-      cancelLifeAnims();
-      scheduleLife();
+      cancelLifeAnims();       // P6.10：进入说话无条件取消在途倾听/待机头部动画，避免拖进开场
+      stopListenLoop();
     }
     state.talking = on;
     state.mouthOpen = on;          // 进入说话会话先默认张嘴；音量驱动器每帧会按 RMS 校正
@@ -569,7 +602,6 @@
     applyBreath();
     setEmotion('smile');
     scheduleBlink();
-    scheduleLife();
   }
 
   if (document.readyState === 'loading') {

@@ -852,3 +852,22 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 视觉：`/tmp/hp_p69_accept.png`、`/tmp/hp_p69_mouth_close2.png`、`/tmp/hp_p69_states_sheet.png`；输出 `/tmp/hp_p69_accept.out`、`/tmp/hp_p69_result.json`。
 
 **结论：P6.9 PASS**（独立口型覆盖层 + 表情叠层交接 + 眨眼叠加 + 平滑姿态接续 + 动作幂等；Python 294/Node 87 全绿，真实页面 0 JS 报错）。新增 D32。
+
+
+## P6.10 待机静养与动作衔接（2027-01-01）
+
+**背景/目标**：真实用户反馈待机时「头上上下下、时不时闪现 1 帧笑、动作衔接奇怪」。基线探针确认：`rig-head-blink.webp` 是闭眼大笑整脸，待机 `LIFE` 每 2.6–4.6s 轮转 5 个动作里 3 个是整头动作，`breathe` 幅度 -3px/scale 1.004，`nod` 旧关键帧双峰上下；`setTalking(true)` 在 thinking 时不取消 lifeAnim。
+
+**实现**（红测 `ecd08f9` → 实现转绿）：
+- `rig.css`：`.head[data-expr="blink"]` 双椭圆眼睑软蒙版（7.9%×4.9% @41.6% 35.3% + 8.2%×4.9% @58.4% 36.0%，82% 实心）；`breathe` 改为 `translateY(calc(var(--breath-y, -3px) * .5)) scale(1.0022)`；删除旧 `.act-*` 关键帧。
+- `rig.js`：删除待机 `LIFE`/`gazeAnim`/`scheduleLife`，`headLife` 只保留倾听循环；`setTalking(true)` 无条件取消头部生活动画；`BLINKABLE` 扩为除 blink 外 11 个表情；`ACTIONS`/`MICRO`/`LISTEN` 幅度与时长收敛（nod 820ms 单次下垂、shake 820ms、think 1400ms、lean 900ms）；新增 8 个 `BODY_MOTION` 走 `charMotion` WAAPI，动作接替 `startSmoothAnim` 读矩阵续接、`bodyTimer` 收尾；头部动作开始时 `settleMicro` 140ms 收拢在途 micro，`headActionActive()` 期间拒绝新 micro。
+- `index.html`：静态资源 `?v=20270101-12`。
+- 测试：`test_rig_lifecycle.js` 19/19；Node 89/89；Python 非 live 288；全量 297（49.36s，含 live 9）。
+
+**真实 8790 验收**（重启 PID 1752；`/tmp/hp_p610_idle_accept.py`、`/tmp/hp_p610_accept.py`，0 JS 报错）：
+- 待机 12.5s：自动眨眼 3 次全叠 neutral（`base=neutral`），smile 帧可见 0 帧（基线每次眨眼整脸闪笑）；`headLife/faceGaze/headWrap/microWrap` 动画 **0** 次（基线 16s 内 4 次眨眼 + 4 次整头 life/gaze）；呼吸 `translateY -1.4~0 / scale 1~1.0022`，`faceGaze` top 峰峰值 **2.62px**。
+- 真实安慰回合：60ms `think`（`headWrap` 1400ms）→ 5887ms 说话 → 5914ms `sad` → 6610ms `lean`（`charMotion` WAAPI 900ms）→ 7759ms 停声 → 7762ms `nod`（`headWrap` 820ms，单次下垂关键帧）→ idle；全程无待机/倾听整头动画，0 JS 报错。
+- 接替：lean@300ms `scale 1.02871/ty 3.54401` → sway@35ms `1.02867/3.53919`（平移差 0.005px，无回弹）；micro nod@167ms → 头部 nod：microWrap 140ms 收拢到 none，随后 `micro:tilt` 未产生新动画。
+- 视觉：`/tmp/hp_p610_accept.png`、`/tmp/hp_p610_face_zoom.png`（7 表情眼睑特写）、`/tmp/hp_p610_blink_sheet.png`。
+
+**结论：P6.10 PASS**（待机静养 0 整头动画、眨眼眼睑蒙版不闪笑、动作单峰舒缓且可平滑接替；Python 297/Node 89 全绿，真实页面 0 JS 报错）。新增 D33。
