@@ -741,3 +741,25 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 输出：`/tmp/hp_p64_accept.out`、`/tmp/hp_p64_result.json`、`/tmp/hp_p64_accept.png`。
 
 **结论：P6.4 PASS**（词级时间戳双通道采集 + sidecar + `/api/tts/meta` + 前端音频加载并行取词 + 按词起点调度 + 比例估时降级；Python 284/Node 75 全绿，真实页面 0 JS 报错）。**剩余**：P6.5 持续生命感与分层 rig（呼吸/视线/倾听 + 骨骼分层叠加）；旧缓存 mp3 无 sidecar 只能回退比例估时（重新合成即生成）；Edge 词起点较感知起音略早约 70–100ms 属源数据特性，未加魔法补偿。新增 D27。
+
+
+## P6.5 持续生命感与分层 rig（2027-01-01）
+
+**背景/目标**：P6.4 后角色仍只在台词节拍/随机眨眼时动；待机只有固定 4.8s 的 CSS 呼吸，主动作和句级 micro 共用 `headWrap` 而互斥。本节点把舞台拆成独立图层，让不说话时也有呼吸、视线与倾听微动，并让动作/微动作/待机生命感可以叠加收尾。
+
+**实现**（红测 `43aef30` → 实现转绿）：
+- `app/static/index.html` + `rig.css`：舞台分层 `#charFloat`（身体呼吸）→ `#charMotion`（身体动作 + `--voice`）→ `#headTilt` → `#headLife` → `#headWrap` → `#microWrap` → `#faceGaze` → `.head` 表情帧；所有头内层共用 `inset:0` 与颈顶支点 `48.12% 55%`。`.char-breathe` 用 `var(--breath-dur)`，`breathe` 关键帧用 `var(--breath-y)`；静态资源升 `?v=20270101-7`。
+- `app/static/rig.js`：`playAction` 只操作 `headWrap`/身体；`playMicro` 改走 `microWrap`，主动作进行中不再跳过（独立图层叠加）；新增 `LIFE`（gazeLeft/gazeRight/gazeUp + listenNod/listenTilt/listenSway）与 `scheduleLife`（2.6–4.6s 轮转，仅不说话、无主动作、非困倦时播放；说话中暂停、停声恢复；不改 emote/act 状态）；新增 `BREATH` 按表情写 `--breath-dur`/`--breath-y`（默认 4.8s/-3px、happy 4.2s、sad 5.8s、thinking 5.4s、sleepy 6.6s/-4.2px）。`window.rig` 仍只暴露 5 个方法。
+- 测试：`test_rig_lifecycle.js` 假 DOM 扩成多层并记录 `animate` 目标，更新 micro 分层用例，新增待机生命感/说话暂停恢复/呼吸变量 3 条；`test_catalog_consistency.py` 新增 `test_index_stage_has_layered_rig` 检查 DOM 嵌套顺序、CSS 变量、图层绑定。
+
+**自动化测试**：
+- 非 live **276 passed, 9 deselected**（8.12s）；全量 **285 passed**（39.16s，含 live 9）。
+- Node **78/78**（`test_rig_lifecycle.js` 10/10）。
+
+**真实 8790 验收**（重启为 PID 90783；`/tmp/hp_p65_accept.py`，headless Chromium + 真实 Gateway + 真实 `Element.prototype.animate` 记录）：
+- 分层/呼吸：`charFloat/charMotion/headTilt/headLife/headWrap/microWrap/faceGaze` 7 层链与嵌套正确，`#faceGaze` 内 12 张 `.head`；加载 `rig.js?v=20270101-7`；初始 `--breath-dur=4.8s`、`--breath-y=-3px`、`charFloat.animationDuration=4.8s`；`rig.apply({emote:'sleepy'})` 后 `--breath-dur` 与真实 computed `animationDuration` 同步变 `6.6s`，切回 `smile` 恢复 `4.8s`。
+- 待机 11s：`faceGaze` 4.585s 左看（1900ms），`headLife` 8.919s 轻点头（2300ms）；状态时间线始终只有「微笑 smile / 头部 -10°」，待机微动不写状态；0 JS 报错。
+- 真实回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：`sad@0 + lean@3` 正常分镜；`headWrap` 11.277s 托腮思考（1500ms），17.402s 切 sad，18.081s 凑近（1000ms，action 收尾 19.162s）；说话播放窗口内无待机动画；19.162s `talking=false` 后待机动画 20.062s 起恢复（10s 观察窗内 5 次 `headLife`/`faceGaze`），最终状态「难过 sad / 头部 -10°」、呼吸 5.8s；本回合 gateway `run.completed`/status idle 残尾 35.033s 才到（既有独立链路问题），收尾 nod 随之触发，不影响 P6.5 结论；0 JS 报错。
+- 输出：`/tmp/hp_p65_accept.out`、`/tmp/hp_p65_result.json`、`/tmp/hp_p65_accept.png`。
+
+**结论：P6.5 PASS**（分层 rig + 待机呼吸/眨眼/视线/倾听微动 + 动作/micro 叠加；Python 285/Node 78 全绿，真实页面 0 JS 报错）。**剩余/边界**：现有素材无独立眼睛/嘴唇图层，eyes/lips 暂由 `faceGaze` 整体视线微移 + talk/底色换帧表达；模型/网关残尾 20s 级延迟仍是独立待处理问题。新增 D28。

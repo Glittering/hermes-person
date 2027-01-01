@@ -232,21 +232,27 @@
         <div class="char-motion" id="charMotion">
           <!-- 身体层（完整颈部 + 肩胸 + 白裙；头沿下颌线切走） -->
           <img class="lyr body" alt="" src="assets/rig-body.webp">
-          <!-- 头部层：绕颈部支点旋转 -->
+          <!-- 头部层：headTilt 负责倾角，headLife 负责待机呼吸/倾听微动，headWrap 负责动作，microWrap 负责句级微动作，faceGaze 负责视线 -->
           <div class="head-tilt" id="headTilt">
-            <div class="head-wrap" id="headWrap">
-              <img class="lyr head on" data-expr="smile" alt="微笑" src="assets/rig-head-smile.webp">
-              <img class="lyr head" data-expr="neutral" alt="平静" src="assets/rig-head-neutral.webp">
-              <img class="lyr head" data-expr="happy" alt="开心" src="assets/rig-head-happy.webp">
-              <img class="lyr head" data-expr="shy" alt="害羞" src="assets/rig-head-shy.webp">
-              <img class="lyr head" data-expr="surprised" alt="惊讶" src="assets/rig-head-surprised.webp">
-              <img class="lyr head" data-expr="sad" alt="难过" src="assets/rig-head-sad.webp">
-              <img class="lyr head" data-expr="angry" alt="生气" src="assets/rig-head-angry.webp">
-              <img class="lyr head" data-expr="thinking" alt="思考" src="assets/rig-head-thinking.webp">
-              <img class="lyr head" data-expr="speechless" alt="无语" src="assets/rig-head-speechless.webp">
-              <img class="lyr head" data-expr="sleepy" alt="困倦" src="assets/rig-head-sleepy.webp">
-              <img class="lyr head" data-expr="talk" alt="说话" src="assets/rig-head-talk.webp">
-              <img class="lyr head" data-expr="blink" alt="眨眼" src="assets/rig-head-blink.webp">
+            <div class="head-life" id="headLife">
+              <div class="head-wrap" id="headWrap">
+                <div class="micro-wrap" id="microWrap">
+                  <div class="face-gaze" id="faceGaze">
+                    <img class="lyr head on" data-expr="smile" alt="微笑" src="assets/rig-head-smile.webp">
+                    <img class="lyr head" data-expr="neutral" alt="平静" src="assets/rig-head-neutral.webp">
+                    <img class="lyr head" data-expr="happy" alt="开心" src="assets/rig-head-happy.webp">
+                    <img class="lyr head" data-expr="shy" alt="害羞" src="assets/rig-head-shy.webp">
+                    <img class="lyr head" data-expr="surprised" alt="惊讶" src="assets/rig-head-surprised.webp">
+                    <img class="lyr head" data-expr="sad" alt="难过" src="assets/rig-head-sad.webp">
+                    <img class="lyr head" data-expr="angry" alt="生气" src="assets/rig-head-angry.webp">
+                    <img class="lyr head" data-expr="thinking" alt="思考" src="assets/rig-head-thinking.webp">
+                    <img class="lyr head" data-expr="speechless" alt="无语" src="assets/rig-head-speechless.webp">
+                    <img class="lyr head" data-expr="sleepy" alt="困倦" src="assets/rig-head-sleepy.webp">
+                    <img class="lyr head" data-expr="talk" alt="说话" src="assets/rig-head-talk.webp">
+                    <img class="lyr head" data-expr="blink" alt="眨眼" src="assets/rig-head-blink.webp">
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -281,18 +287,18 @@
   </section>
 </main>
 
-<script src="rig.js?v=20270101-6"></script>
-<script src="mouth.js?v=20270101-6"></script>
-<script src="reconnect.js?v=20270101-6"></script>
-<script src="playback.js?v=20270101-6"></script>
-<script src="stage.js?v=20270101-6"></script>
-<script src="voice.js?v=20270101-6"></script>
+<script src="rig.js?v=20270101-7"></script>
+<script src="mouth.js?v=20270101-7"></script>
+<script src="reconnect.js?v=20270101-7"></script>
+<script src="playback.js?v=20270101-7"></script>
+<script src="stage.js?v=20270101-7"></script>
+<script src="voice.js?v=20270101-7"></script>
 <script>
   // 状态条可收起（纯 UI，不参与协议）
   document.getElementById('statusClose').addEventListener('click', function () {
     document.getElementById('statusBar').classList.add('hidden');
   });
 </script>
-<script src="app.js?v=20270101-6"></script>
+<script src="app.js?v=20270101-7"></script>
 </body>
 </html>

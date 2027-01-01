@@ -293,3 +293,20 @@
   - C_question：回复「周末要不要一起出门？」；words 4 个，clipStart 167.98ms，durationMs 1540ms，`thinking@0 + think@357ms`；页面 26110ms 开播，26470ms（+360ms）触发托腮思考；0 JS 报错。
   - 验收输出：`/tmp/hp_p64_accept.out`、`/tmp/hp_p64_result.json`、`/tmp/hp_p64_accept.png`。
 - 结论：**P6.4 PASS**。Edge WordBoundary 词级时间戳已在长连接池与库回退双路径采集并缓存 sidecar，前端并行取 meta 并在舞台时钟按词起点执行，缺省/旧缓存保留比例估时降级；Python 284/Node 75 全绿，真实页面 0 JS 报错。下一步按计划进入 P6.5 持续生命感与分层 rig（呼吸/视线/倾听 + 骨骼分层叠加）。
+
+## D28（P6.5 定稿，2027-01-01）：分层 rig + 待机持续生命感（呼吸/视线/倾听微动）
+
+- 背景/问题：P6.3/P6.4 已让分镜按词级音频时钟逐拍触发，但角色「不说话时」只有固定 4.8s 的 CSS 呼吸和 2.4–5.0s 随机眨眼；`rig.js` 只有一个 `headWrap` 骨骼层，主动作和句级 micro 共用它（micro 在 `state.act !== '待机中'` 时直接跳过），无法叠加；现有素材只有整身图 + 12 张头部表情帧，没有独立眼/脸/嘴图层。目标是让待机时也持续有「活着」的微动，并把动作/微动作/待机生命感拆到独立图层，同时保持 `window.rig` 对外 5 方法不变、服务端协议不变。
+- 决定：
+  - **分层 DOM**（`app/static/index.html` + `rig.css`）：`#charFloat`（身体呼吸 CSS 动画）→ `#charMotion`（身体动作 + `--voice` 音量跟随）→ `#headTilt`（头角度）→ `#headLife`（待机生命感）→ `#headWrap`（主动作）→ `#microWrap`（句级 micro）→ `#faceGaze`（视线）→ `.head` 表情帧（face/lips 由 talk↔底色换帧 + `--voice` 表达）。新增的 `headLife`/`microWrap`/`faceGaze` 都是 `position:absolute; inset:0; transform-origin:48.12% 55%`，与 `headTilt` 共用颈顶支点，不改动图片坐标；素材没有独立眼睛/嘴唇图，因此 eyes/lips 暂以 `faceGaze` 整体视线微移 + 换帧实现，未来有拆件素材可直接替换 `faceGaze` 内部而不改调度器。
+  - **独立 micro 层**（`rig.js`）：`playAction` 只动 `headWrap`/身体；`playMicro` 改在 `microWrap` 上播放，取消「主动作期间跳过」限制（`clearAction` 不再取消 micro），动作与句级 micro 可同时存在、各自收尾。P5.3 旧断言「主动作期间跳过」按分层设计有意改为「叠加播放」，Node 用例同步更新。
+  - **待机生命感调度**（`rig.js`）：新增 `LIFE` 六种低幅度动画——`gazeLeft/gazeRight/gazeUp` 在 `faceGaze` 上（±0.55% 平移 + ±0.45° 转动，1.9–2.3s），`listenNod/listenTilt/listenSway` 在 `headLife` 上（≤1.4°，2.3–3.0s）；`scheduleLife` 每 2.6–4.6s 触发一次，按 `gazeLeft → listenNod → gazeRight → listenTilt → listenSway` 轮转；`thinking` 底色时交替 `gazeUp` 与 `listenTilt`。仅在 `!state.talking && state.act==='待机中' && state.emote!=='sleepy'` 时播放：说话中暂停、停声后自动恢复，困倦只保留慢呼吸；待机微动不写 status，不改 emote/act，不打断主动作或 micro（独立图层）。
+  - **表情化呼吸**（`rig.js` + `rig.css`）：`BREATH` 表在 `setEmotion` 时写根变量 `--breath-dur`/`--breath-y`（默认 4.8s/-3px、happy 4.2s/-3.4px、sad 5.8s/-2.1px、thinking 5.4s/-2.3px、sleepy 6.6s/-4.2px），`.char-breathe` 动画改为 `breathe var(--breath-dur, 4.8s)`，关键帧读取 `var(--breath-y,-3px)`；呼吸节奏随底色变化且不占 JS 定时器。静态资源版本升到 `?v=20270101-7`。
+- 原因/取舍：待机微动与句级 micro、主动作必须分图层才能同时收尾；共用 `headWrap` 时只能互斥或互相 `cancel()`。把「持续生命感」放在独立 `headLife`/`faceGaze` 并限制幅度小于句级 micro，避免一直乱动抢台词语气；说话中暂停是防止口型/动作期间叠加头部晃动。没有独立脸部/眼睛/嘴唇素材，不造假图层，先以 `faceGaze` + 帧切换把分层骨架跑通；后续若补充拆件素材，只需替换最内层 image 结构。`window.rig` 不新增方法（`test_catalog_consistency.py::test_rig_js_public_surface` 守护），前端接线零改动。
+- 自动化：红测 `43aef30`（`test_rig_lifecycle.js` 扩展假 DOM 为多层并记录 `animate` 目标，更新 micro 分层用例，新增待机生命感/说话暂停恢复/呼吸变量 3 条；`test_catalog_consistency.py` 新增 `test_index_stage_has_layered_rig` 守护 DOM 嵌套顺序、CSS 变量与 `rig.js` 图层绑定）。实现后定向测试转绿，非 live **276 passed, 9 deselected**（8.12s）；全量 **285 passed**（39.16s，含 live 9）；Node **78/78**（`test_rig_lifecycle.js` 10/10）。
+- 真实 8790 验收（重启为 PID 90783；`/tmp/hp_p65_accept.py`，headless Chromium + 真实 Gateway + 真实 `Element.prototype.animate` 记录，0 JS 报错）：
+  - 分层结构：7 个 id 全在且嵌套正确，`#faceGaze` 内 12 个 `.head` 帧；加载 `rig.js?v=20270101-7`；初始 `--breath-dur=4.8s`、`--breath-y=-3px`、`charFloat.animationName=breathe`、`animationDuration=4.8s`；调用 `rig.apply({emote:'sleepy'})` 后 `--breath-dur` 与真实 computed `animationDuration` 同步变为 `6.6s`，切回 `smile` 恢复 `4.8s`。
+  - 待机 11s：`faceGaze` 于 4.585s 播放左看（1900ms），`headLife` 于 8.919s 播放轻点头（2300ms）；状态时间线只有一条「微笑 smile / 头部 -10°」，证明待机生命感不改写状态；0 JS 报错。
+  - 真实回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：服务端 `sad@0 + lean@3` 正常分镜；`headWrap` 在 11.277s 播放托腮思考（1500ms），17.402s 切 sad，18.081s 播放凑近（1000ms，fade 19.162s 结束）；说话播放窗口内没有待机动画；19.162s 后 `talking=false`，20.062s/23.155s/27.170s/30.963s 待机 `headLife`/`faceGaze` 自动恢复（共 5 次），最终状态「难过 sad / 头部 -10°」、呼吸变量 5.8s；本回合 gateway `run.completed`/status idle 残尾到 35.033s 才回来（既有独立链路问题，收尾 nod 在 35.033s 触发），不影响待机生命感与分层验收。
+  - 验收输出：`/tmp/hp_p65_accept.out`、`/tmp/hp_p65_result.json`、`/tmp/hp_p65_accept.png`。
+- 结论：**P6.5 PASS**。舞台已升级为分层叠加（身体呼吸/动作、头部角度/待机生命感/主动作/句级 micro、faceGaze 视线、face+lips 换帧），待机持续呼吸/眨眼/视线/倾听微动在真实页面跑通，动作期间 micro 可叠加；Python 285/Node 78 全绿，真实页面 0 JS 报错。

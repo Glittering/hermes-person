@@ -70,7 +70,7 @@
     flower:   { char: '🌸', n: 4 }
   };
 
-  /* P5.3 句级轻量微动作：只动头部、短促、不改表情/状态/特效；主动作进行中跳过 */
+  /* P5.3 句级轻量微动作：只动头部、短促、不改表情/状态/特效（P6.5 起走独立 microWrap 图层，可与动作叠加） */
   const MICRO = {
     nod:  { dur: 320, easing: 'ease-in-out', head: [
       {transform:'none', offset:0},
@@ -85,6 +85,57 @@
       {transform:'rotate(-1.6deg)', offset:.3},
       {transform:'rotate(1.6deg)', offset:.65},
       {transform:'none', offset:1}] }
+  };
+
+  /* P6.5 待机持续生命感：不说话时自动播放的视线（faceGaze 层）与倾听/待机头部微动（headLife 层）。
+   * 幅度刻意小于句级 micro / 主动作，且各占独立图层，不会覆盖动作或表情帧。 */
+  const LIFE = {
+    gazeLeft:  { layer: 'gaze', dur: 1900, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateX(-0.55%) rotate(-0.45deg)', offset:.35},
+      {transform:'translateX(-0.55%) rotate(-0.45deg)', offset:.65},
+      {transform:'none', offset:1}] },
+    gazeRight: { layer: 'gaze', dur: 1900, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateX(0.55%) rotate(0.45deg)', offset:.35},
+      {transform:'translateX(0.55%) rotate(0.45deg)', offset:.65},
+      {transform:'none', offset:1}] },
+    gazeUp:    { layer: 'gaze', dur: 2300, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(-0.38%) rotate(-0.6deg)', offset:.35},
+      {transform:'translateY(-0.38%) rotate(-0.6deg)', offset:.7},
+      {transform:'none', offset:1}] },
+    listenNod:  { layer: 'head', dur: 2300, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(1.0%) rotate(-0.9deg)', offset:.3},
+      {transform:'translateY(0.2%) rotate(-0.2deg)', offset:.55},
+      {transform:'none', offset:1}] },
+    listenTilt: { layer: 'head', dur: 2800, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'rotate(1.4deg)', offset:.35},
+      {transform:'rotate(1.4deg)', offset:.65},
+      {transform:'none', offset:1}] },
+    listenSway: { layer: 'head', dur: 3000, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'rotate(-1.0deg)', offset:.3},
+      {transform:'rotate(1.0deg)', offset:.65},
+      {transform:'none', offset:1}] }
+  };
+
+  /* P6.5 按表情调节呼吸节奏与幅度（写入 CSS 变量，身体呼吸层单独持有一个 transform） */
+  const BREATH = {
+    smile:      { dur: '4.8s', y: '-3px' },
+    neutral:    { dur: '5.0s', y: '-2.8px' },
+    happy:      { dur: '4.2s', y: '-3.4px' },
+    shy:        { dur: '4.2s', y: '-3.1px' },
+    surprised:  { dur: '4.4s', y: '-3px' },
+    sad:        { dur: '5.8s', y: '-2.1px' },
+    angry:      { dur: '4.4s', y: '-2.8px' },
+    thinking:   { dur: '5.4s', y: '-2.3px' },
+    speechless: { dur: '5.0s', y: '-2.6px' },
+    sleepy:     { dur: '6.6s', y: '-4.2px' },
+    talk:       { dur: '4.4s', y: '-3px' },
+    blink:      { dur: '4.8s', y: '-3px' }
   };
 
   const BLINKABLE = ['smile', 'neutral', 'talk', 'thinking']; // 其他表情闭眼帧不匹配，跳过
@@ -102,7 +153,10 @@
     els = {
       stage: stage,
       motion: stage.querySelector('#charMotion'),
+      headLife: stage.querySelector('#headLife'),
       headWrap: stage.querySelector('#headWrap'),
+      microWrap: stage.querySelector('#microWrap'),
+      faceGaze: stage.querySelector('#faceGaze'),
       fxLayer: stage.querySelector('#fxLayer'),
       headEls: headEls,
       statusPill: $id('statusPill'),
@@ -118,9 +172,27 @@
   let seq = 0;
   let actionTimer = null;
   let blinkTimer = null;
+  let lifeTimer = null;
+  let lifeCount = 0;
   let headAnim = null;
   let microAnim = null;
+  let lifeAnim = null;
+  let gazeAnim = null;
   let catalog = null;
+
+  function cancelAnim(anim) {
+    if (anim) { try { anim.cancel(); } catch (err) {} }
+    return null;
+  }
+
+  /* P6.5 呼吸参数：按当前底色表情更新 CSS 变量（身体层 CSS 动画读取） */
+  function applyBreath() {
+    const b = BREATH[state.emote] || BREATH.smile;
+    const style = document.documentElement.style;
+    if (!style || typeof style.setProperty !== 'function') return;
+    style.setProperty('--breath-dur', b.dur);
+    style.setProperty('--breath-y', b.y);
+  }
 
   /* ===== 头部角度（骨骼） ===== */
   function setTilt(v) {
@@ -142,6 +214,7 @@
   function setEmotion(id) {
     if (!EMOTIONS[id]) return false;
     state.emote = id;
+    applyBreath();
     renderHead();
     updateStatus();
     return true;
@@ -210,7 +283,7 @@
     seq++;
     clearTimeout(actionTimer);
     actionTimer = null;
-    if (microAnim) { try { microAnim.cancel(); } catch (err) {} microAnim = null; }
+    // P6.5：micro 在独立 microWrap 图层，不再随动作清除；动作自身只管理 headWrap / body 层。
   }
 
   function playAction(id) {
@@ -222,7 +295,7 @@
     ACTION_KEYS.forEach((k) => e.motion.classList.remove('act-' + k));
     void e.motion.offsetWidth;
     if (A.body) e.motion.classList.add('act-' + id);
-    if (headAnim) { try { headAnim.cancel(); } catch (err) {} headAnim = null; }
+    headAnim = cancelAnim(headAnim);
     if (A.head && e.headWrap && e.headWrap.animate) {
       headAnim = e.headWrap.animate(A.head, { duration: A.dur, easing: 'ease-in-out', fill: 'none' });
     }
@@ -242,11 +315,50 @@
   function playMicro(id) {
     const M = MICRO[id];
     const e = bind();
-    if (!M || !e || !e.headWrap || typeof e.headWrap.animate !== 'function') return false;
-    if (state.act !== '待机中') return false;          // 主表演优先，不和动作抢头部骨骼
-    if (microAnim) { try { microAnim.cancel(); } catch (err) {} microAnim = null; }
-    microAnim = e.headWrap.animate(M.head, { duration: M.dur, easing: M.easing, fill: 'none' });
+    if (!M || !e || !e.microWrap || typeof e.microWrap.animate !== 'function') return false;
+    microAnim = cancelAnim(microAnim);                  // P6.5：独立 microWrap 层，主动作期间也可叠加
+    microAnim = e.microWrap.animate(M.head, { duration: M.dur, easing: M.easing, fill: 'none' });
     return true;
+  }
+
+  /* ===== P6.5 待机生命感（呼吸由 CSS 动画持续驱动，这里负责视线与倾听微动） ===== */
+  function canIdleLife() {
+    return !state.talking && state.act === '待机中' && state.emote !== 'sleepy';
+  }
+
+  function pickLifeKey() {
+    if (state.emote === 'thinking') {
+      return (lifeCount++ % 2 === 0) ? 'gazeUp' : 'listenTilt';
+    }
+    const cycle = ['gazeLeft', 'listenNod', 'gazeRight', 'listenTilt', 'listenSway'];
+    return cycle[(lifeCount++) % cycle.length];
+  }
+
+  function playLifeEvent() {
+    const e = bind();
+    if (!e) return false;
+    const ev = LIFE[pickLifeKey()];
+    if (!ev) return false;
+    if (ev.layer === 'gaze') {
+      if (!e.faceGaze || typeof e.faceGaze.animate !== 'function') return false;
+      gazeAnim = cancelAnim(gazeAnim);
+      gazeAnim = e.faceGaze.animate(ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
+      return true;
+    }
+    if (!e.headLife || typeof e.headLife.animate !== 'function') return false;
+    lifeAnim = cancelAnim(lifeAnim);
+    lifeAnim = e.headLife.animate(ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
+    return true;
+  }
+
+  function scheduleLife() {
+    clearTimeout(lifeTimer);
+    lifeTimer = null;
+    lifeTimer = setTimeout(() => {
+      lifeTimer = null;
+      if (canIdleLife()) playLifeEvent();
+      scheduleLife();
+    }, 2600 + Math.random() * 2000);
   }
 
   /* ===== 对外：apply ===== */
@@ -317,6 +429,7 @@
     setTilt(TILT.def);
     setEmotion('smile');
     scheduleBlink();
+    scheduleLife();
   }
 
   if (document.readyState === 'loading') {
