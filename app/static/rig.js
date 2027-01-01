@@ -2,7 +2,7 @@
  *
  * 对外只暴露：window.rig = { apply(cmd), setTalking(bool), setCatalog(c), setMouthLevel(v), setMouthOpen(bool) }
  *   - apply({emote?, act?, fx?, tilt?, listen?})  执行一条表演指令：
- *       P5.1 情绪生命周期：emote 更新“当前底色”并保持到下一次显式 emote；
+ *       P5.1/P6.11 情绪生命周期：emote 更新“当前底色”并保持到下一次显式 emote（对话级余温回落由 presence.js 管）；
  *       act 只负责一次性动作（+动作自带 fx），不再覆盖表情底色，动作结束也不自动回 smile；
  *       tilt 会 clamp 到白名单范围并保持；
  *       P6.7 listen:true/false 进入/退出倾听态（只切换 headLife 反馈节奏与动画，不改 emote/act 状态）
@@ -214,7 +214,7 @@
   }
 
   /* ===== 状态 ===== */
-  const state = { emote: 'smile', act: '待机中', actId: null, tilt: TILT.def,
+  const state = { emote: 'neutral', act: '待机中', actId: null, tilt: TILT.def,
     talking: false, mouthOpen: false, voice: 0, listening: false };
   let seq = 0;
   let actionTimer = null;
@@ -239,7 +239,7 @@
 
   /* P6.5 呼吸参数：按当前底色表情更新 CSS 变量（身体层 CSS 动画读取） */
   function applyBreath() {
-    const b = BREATH[state.emote] || BREATH.smile;
+    const b = BREATH[state.emote] || BREATH.neutral;
     const style = document.documentElement.style;
     if (!style || typeof style.setProperty !== 'function') return;
     style.setProperty('--breath-dur', b.dur);
@@ -600,7 +600,7 @@
     if (!e) return;
     setTilt(TILT.def);
     applyBreath();
-    setEmotion('smile');
+    setEmotion('neutral');
     scheduleBlink();
   }
 

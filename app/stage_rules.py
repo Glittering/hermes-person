@@ -254,7 +254,7 @@ def sentence_beat(
     """
     t = (text or "").strip()
     p = dict(base_plan or {})
-    cur = current_emote or p.get("emote") or "smile"
+    cur = current_emote or p.get("emote") or "neutral"
     local = None
     if not is_first and t and is_complete_sentence(t):
         local = classify_performance(t)
@@ -279,7 +279,7 @@ def build_stage_cues(text: str, plan: dict | None = None, *, emote: str | None =
     if not t.strip():
         return []
     p = dict(plan or classify_performance(t) or {})
-    em = emote or p.get("emote") or "smile"
+    em = emote or p.get("emote") or "neutral"
     cues: list[dict] = [{"kind": "emote", "value": em, "offset": 0}]
     fx = p.get("fx")
     if fx:

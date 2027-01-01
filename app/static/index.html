@@ -8,7 +8,7 @@
   // P3.2 置顶小窗：Electron 壳加载 ?mini=1 时立即给 <html> 加 mini 类（先于首帧渲染，避免闪动）
   if (new URLSearchParams(location.search).get('mini') === '1') document.documentElement.classList.add('mini');
 </script>
-<link rel="stylesheet" href="rig.css?v=20270101-12">
+<link rel="stylesheet" href="rig.css?v=20270101-13">
 <style>
   :root{
     --bg:#f7f1e8; --card:#fffdf9; --ink:#4a3d36; --muted:#9a8a80;
@@ -214,7 +214,7 @@
 <header class="topbar" id="statusBar">
   <span class="brand">白裙少女<span class="brand-sub"> · Hermes 陪伴端</span></span>
   <div class="status-pill" id="statusPill">
-    <span id="statusEmote">微笑 smile</span><span class="sep">·</span><span id="statusAct">待机中</span>
+    <span id="statusEmote">平静 neutral</span><span class="sep">·</span><span id="statusAct">待机中</span>
   </div>
   <button type="button" class="status-close" id="statusClose" title="收起状态条" aria-label="收起状态条">×</button>
   <div class="win-controls" id="winControls" role="group" aria-label="窗口控制">
@@ -238,8 +238,8 @@
               <div class="head-wrap" id="headWrap">
                 <div class="micro-wrap" id="microWrap">
                   <div class="face-gaze" id="faceGaze">
-                    <img class="lyr head on" data-expr="smile" alt="微笑" src="assets/rig-head-smile.webp">
-                    <img class="lyr head" data-expr="neutral" alt="平静" src="assets/rig-head-neutral.webp">
+                    <img class="lyr head" data-expr="smile" alt="微笑" src="assets/rig-head-smile.webp">
+                    <img class="lyr head on" data-expr="neutral" alt="平静" src="assets/rig-head-neutral.webp">
                     <img class="lyr head" data-expr="happy" alt="开心" src="assets/rig-head-happy.webp">
                     <img class="lyr head" data-expr="shy" alt="害羞" src="assets/rig-head-shy.webp">
                     <img class="lyr head" data-expr="surprised" alt="惊讶" src="assets/rig-head-surprised.webp">
@@ -289,18 +289,19 @@
   </section>
 </main>
 
-<script src="rig.js?v=20270101-12"></script>
-<script src="mouth.js?v=20270101-12"></script>
-<script src="reconnect.js?v=20270101-12"></script>
-<script src="playback.js?v=20270101-12"></script>
-<script src="stage.js?v=20270101-12"></script>
-<script src="voice.js?v=20270101-12"></script>
+<script src="rig.js?v=20270101-13"></script>
+<script src="mouth.js?v=20270101-13"></script>
+<script src="reconnect.js?v=20270101-13"></script>
+<script src="playback.js?v=20270101-13"></script>
+<script src="stage.js?v=20270101-13"></script>
+<script src="presence.js?v=20270101-13"></script>
+<script src="voice.js?v=20270101-13"></script>
 <script>
   // 状态条可收起（纯 UI，不参与协议）
   document.getElementById('statusClose').addEventListener('click', function () {
     document.getElementById('statusBar').classList.add('hidden');
   });
 </script>
-<script src="app.js?v=20270101-12"></script>
+<script src="app.js?v=20270101-13"></script>
 </body>
 </html>

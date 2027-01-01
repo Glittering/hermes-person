@@ -871,3 +871,23 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 视觉：`/tmp/hp_p610_accept.png`、`/tmp/hp_p610_face_zoom.png`（7 表情眼睑特写）、`/tmp/hp_p610_blink_sheet.png`。
 
 **结论：P6.10 PASS**（待机静养 0 整头动画、眨眼眼睑蒙版不闪笑、动作单峰舒缓且可平滑接替；Python 297/Node 89 全绿，真实页面 0 JS 报错）。新增 D33。
+
+
+## P6.11 对话表情基线与余温回落（2027-01-01）
+
+**背景/目标**：用户反馈刚打开咧嘴笑、说完保持最后表情尴尬。把面对面聊天的在场景节奏抽成 `presence.js`：neutral 基线、长思考 2.6s 回神、说完按情绪 0.9–2.0s 余温回 neutral、取消跨轮 mood、新轮/倾听/停止取消旧定时器。
+
+**实现**（红测 `e87ff21` + 对齐 `1119fbb` → 实现转绿）：
+- 新增 `app/static/presence.js`（UMD 纯逻辑，7 条 Node 单测）；`rig.js` 初始/init/呼吸兜底 neutral；`index.html` 初始 on 帧/状态文案 neutral、先加载 presence.js、资源 `?v=20270101-13`。
+- `app.js`：`presence` 实例 + `applyRig` 统一入口；`submitChat`/`status:thinking`/`resume.ok` 驱动 thinking，音频真正开播 `onPlayStart`/`onplay` 才 `enterSpeaking`，`status:idle` 驱动余温，倾听/审批/stop/resume.miss 各自接管。
+- `director.py`：删除 `MOOD_*`/`_mood`/`_remember_mood` 跨轮染色；中性无规则默认 `neutral`（保留规则与显式合法 emote）。`stage_rules.py` 两处兜底改 neutral。
+- 测试：Node **96/96**（presence 7/7、rig_lifecycle 19/19）；Python 非 live **290 passed, 9 deselected**（11.40s）；全量 **299 passed**（58.37s，含 live 9）。
+
+**真实 8790 验收**（重启 PID 5388；`/tmp/hp_p611_accept.py`，0 JS 报错）：
+- 初始：386ms 连接、emote「平静 neutral」、head=neutral、smileOn=false；待机 3.2s 状态不变，3176ms 一次眨眼叠 neutral，smile opacity 0。
+- 安慰回合：click 3411 → 3480 think → 6080 等待回 neutral（+约 2.6s，旧版会冻到 10s 后开播）→ 10063 TTS `sad@0/lean@3` → 10071 开播应用 sad → 10772 lean → 11924 nod+idle → 13931 neutral（idle +2007ms）。
+- 中性话题：click 14426 → 17031 等待回 neutral（+2605ms）→ 20456 status:speaking（TTS 未到，无提前清等待）→ 21930 TTS `neutral@0` → 24853 idle；14426 之后 0 次 sad 应用，旧情绪不跨轮。
+- 问候：click 26579 → 29181 等待回 neutral → 32403 TTS `smile@0/nod@0` → 32609 smile+nod → 33544 idle → 34951 neutral（idle +1407ms）。
+- 视觉：`/tmp/hp_p611_initial.png`、`/tmp/hp_p611_accept.png`；输出 `/tmp/hp_p611_accept.json`、`/tmp/hp_p611_accept.log`。
+
+**结论：P6.11 PASS**（neutral 基线不尬笑、长等待回神、说完余温回落、跨话题不带旧情绪；Python 299/Node 96 全绿，真实页面 0 JS 报错）。新增 D34。

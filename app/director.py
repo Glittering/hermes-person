@@ -8,7 +8,7 @@
   stop→status idle + rig emote neutral
 - P5.2 语义导演：首句末/16 字处用 app.stage_rules 分类器按正文定表演方案（正文优先，可纠正模型
   错误 emote/重复 act），流终无线索且模型没给合法 emote 则默认 emote:smile；emote 别名归一 thinking。
-- P5.3 自然化：跨轮 mood 延续/衰减（强情绪结束后中性回复保留短暂余色，默认 TTL=2 轮）；长回复
+- P5.3→P6.11 自然化：表情情绪只属于当前话语，不再跨轮/跨话题延续（轮后短余温回落 neutral 由前端 presence.js 负责）；长回复
   后续段在真正开播时触发轻量 micro 动作（nod/tilt/sway）；审批允许/拒绝后点头/摇头反馈。
 - P6.1 剧本锚点：提示词要求模型把标签紧贴触发短语之前；解析时把合法标签记成
   `{"kind","value","offset"}` 时间表（offset = 干净正文中的字符起点，别名归一、前导空格跳过），
@@ -48,8 +48,6 @@ APPROVAL_COMMAND_MAX = 600
 APPROVAL_DESC_MAX = 300
 EMOTE_ALIASES = {"question": "thinking", "think": "thinking", "疑问": "thinking"}
 _SENTENCE_END_RE = re.compile(r"[。！？!?~～…\n]")
-MOOD_CARRY_TURNS = 2
-MOOD_EMOTES = ("sad", "happy", "shy", "angry", "surprised", "sleepy")
 
 
 def _tool_move(tool: str) -> dict:
@@ -98,9 +96,6 @@ class Director:
         self._stage_plan: dict | None = None  # P6.2：服务端具身导演定下的整轮表演方案
         self._stage_emote_sent: str | None = None  # P6.2：已通过 TTS 段下发的表情底色（变化时在段首补发）
         self._stage_act_emitted = False       # P6.2：整轮主 act 是否已经挂到某段 TTS
-        self._mood: str | None = None       # P5.3：跨轮情绪余韵（底色）
-        self._mood_left = 0                  # 还能延续几个中性回合
-        self._mood_carried = False           # 本轮是否用了延续 mood 作为默认表情
         self._last_lean: float | None = None
         self.approval_request_id: str | None = None   # P3.1：当前待用户确认的审批请求号
         self._resolved_approvals: set[str] = set()    # 本轮已处理过的审批号（去重 approvals.responded）
@@ -125,7 +120,6 @@ class Director:
         self._stage_plan = None
         self._stage_emote_sent = None
         self._stage_act_emitted = False
-        self._mood_carried = False
         self._last_lean = None
         self.approval_request_id = None
         self._resolved_approvals = set()
@@ -370,18 +364,11 @@ class Director:
         if plan is None:
             if not force:
                 return []
-            low_conf_model_tag = self._saw_emote and self._last_emote in ("smile", "neutral")
-            if self._saw_emote and not (self._mood and self._mood_left > 0 and low_conf_model_tag):
+            if self._saw_emote:
                 self._stage_plan = {"emote": self._last_emote}
                 self._fallback_done = True
-                return []                 # 模型自身的合法强 emote 保留，不覆盖
-            if self._mood and self._mood_left > 0:
-                # P5.3：中性回复延续上一轮情绪余韵；模型不确定时默认贴的 smile/neutral
-                # 视为低置信标签，不冲掉上一轮 mood
-                plan = {"emote": self._mood}
-                self._mood_carried = True
-            else:
-                plan = {"emote": "smile"}
+                return []                 # 模型自身的合法显式 emote 保留，不覆盖
+            plan = {"emote": "neutral"}   # P6.11：中性/闲聊默认平静 neutral（基线），不默认露齿笑
         plan = dict(plan)
         self._stage_plan = plan
         cmd: dict = {}
@@ -403,18 +390,6 @@ class Director:
             return []
         return self._content_rig(**cmd)
 
-    def _remember_mood(self) -> None:
-        """P5.3：一轮正常收尾后记录/衰减跨轮情绪余韵（不用于 stop/error/failed）。"""
-        emote = self._last_emote
-        if self._mood_carried or emote not in MOOD_EMOTES:
-            if self._mood and self._mood_left > 0:
-                self._mood_left -= 1
-                if self._mood_left <= 0:
-                    self._mood = None
-            return
-        self._mood = emote
-        self._mood_left = MOOD_CARRY_TURNS
-
     def micro_for_segment(self, seq: int, text: str, *, has_act: bool = False) -> str | None:
         """P5.3/P6.3：多段回复第 seq 段开播时的轻量微动作（server 写入 tts.segment.micro）。
 
@@ -434,12 +409,10 @@ class Director:
                 return dict(self._stage_plan)
         plan = classify_performance(self._clean_text.strip() or text)
         if plan is None:
-            if self._saw_emote and self._last_emote not in ("thinking", "neutral", None):
+            if self._saw_emote and self._last_emote not in ("thinking", None):
                 em = self._last_emote
-            elif self._mood and self._mood_left > 0:
-                em = self._mood
             else:
-                em = "smile"
+                em = "neutral"
             plan = {"emote": em}
         return dict(plan)
 
@@ -457,7 +430,7 @@ class Director:
             return []
         plan = self._plan_for_stage_segment(text)
         current = self._stage_emote_sent
-        base_em = plan.get("emote") or self._last_emote or "smile"
+        base_em = plan.get("emote") or self._last_emote or "neutral"
         is_first = current is None
         beat = sentence_beat(text, plan, current or base_em, is_first=is_first)
         cues: list[dict] = []
@@ -583,12 +556,10 @@ class Director:
         if text:
             plan = self._stage_plan or classify_performance(text)
             if plan is None:
-                if self._saw_emote and self._last_emote not in ("thinking", "neutral", None):
+                if self._saw_emote and self._last_emote not in ("thinking", None):
                     em = self._last_emote
-                elif self._mood and self._mood_left > 0:
-                    em = self._mood
                 else:
-                    em = "smile"
+                    em = "neutral"
                 plan = {"emote": em}
             cues = build_stage_cues(text, dict(plan))
             if cues:
@@ -600,7 +571,6 @@ class Director:
         out = self._close_pending_approval("completed") + self._flush()
         fb = self._maybe_fallback(force=True)
         out += fb
-        self._remember_mood()
         fb_has_act = any("act" in (m.get("cmd") or {}) for m in fb)
         done = self._done_msg()
         if self.tts_enabled and self.tts_segments > 0:

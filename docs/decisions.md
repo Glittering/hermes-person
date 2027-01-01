@@ -412,3 +412,25 @@
   - 动作接替诊断（真实页）：lean 300ms 时矩阵 `matrix(1.02871, 0, 0, 1.02871, 0, 3.54401)`，切 sway 35ms 后 `matrix(1.02867, -9.77e-05, 9.77e-05, 1.02867, 0, 3.53919)`（平移差 0.005px、无回弹）；micro nod 在途 167ms 时切头部 `nod`：microWrap 收拢动画 140ms 从当前矩阵到 none，头部动作期间新 `micro:'tilt'` 不再创建新动画；0 JS 报错。
   - 视觉：`/tmp/hp_p610_accept.png`（真实回合后 sad + 闭眼眼睑）；`/tmp/hp_p610_face_zoom.png`（7 个表情 + 眼睑蒙版特写拼图）；`/tmp/hp_p610_blink_sheet.png`；输出 `/tmp/hp_p610_idle_result.json`、`/tmp/hp_p610_turn_after.json`。
 - 结论：**P6.10 PASS**。待机不再整头上下、眨眼不再闪笑、动作舒缓且可在中途平滑接替；Python 297/Node 89 全绿，真实页面 0 JS 报错。
+
+
+## D34（P6.11 定稿，2027-01-01）：对话在场节奏自然化（neutral 基线 + 长等待回神 + 说完余温回落 + 取消跨轮 mood）
+
+- 背景/问题（用户反馈）：
+  1. **刚打开就一直咧嘴笑很尴尬**：`rig.js` 初始 `state.emote='smile'`、`init()` `setEmotion('smile')`、呼吸兜底 `BREATH.smile`，`index.html` 初始 on 帧与状态文案也是 smile；`smile` 素材是露齿笑，高强度社交信号被当成默认底色。
+  2. **说完话一直保持最后一个表情很尴尬**：P5.1 rig 契约“emote 保持到下一次显式 emote”，服务端 `Director.on_playback_done` 只发 `act:nod + status idle` 没有回落；P5.3 的跨轮 mood 余韵（`MOOD_CARRY_TURNS=2`）还会把 sad/happy 带进下一轮中性回复；未命中规则的中性正文默认 `emote:"smile"`（director 4 处 + stage_rules 2 处兜底），导致日常闲聊反复咧嘴笑。
+  3. 等待回复时 `on_chat` 立刻 `act:think, emote:thinking`，模型/TTS 首包可能 3–12s，思考脸长时间冻住；审批等待也没有切回 neutral。
+- 决定（按“两个人面对面聊天”的场景拆解，完整场景表见 `docs/dialogue-presence.md`）：
+  - **基线 neutral 化**：`rig.js` 初始 state/init/呼吸兜底、`index.html` 初始 on 帧与状态文案、服务端中性无规则正文默认 emote 全部改 `neutral`（规则明确命中的 smile/happy/sad 等与模型显式合法 emote 保留）。
+  - **取消跨轮 mood**：删除 `MOOD_CARRY_TURNS`/`MOOD_EMOTES`/`_mood`/`_mood_left`/`_mood_carried`/`_remember_mood` 及相关分支；每轮按本轮内容重新分类，情绪只属于当前话语，轮后由前端短余温回落。
+  - **新增纯逻辑 `app/static/presence.js`（UMD，`window.hpPresence` + CommonJS）**：`DEFAULT_EMOTE='neutral'`、`WAIT_RELAX_MS=2600`、`SETTLE_MS={neutral:0,thinking:900,smile:1400,surprised:1500,speechless:1500,sleepy:1600,happy:1800,shy:1800,sad:2000,angry:2000}`、未知非空 1600、空/neutral 0；`createPresence({apply,setTimer,clearTimer,waitMs,initialEmote})` 提供 `enterThinking()`（2.6s 后若仍 thinking 则 apply neutral）、`enterSpeaking()`（清 wait/settle）、`enterListening()`、`enterIdle()`（按当前 emote 余温后回落，回调校验 state/emote 未变）、`noteEmote()`（更新当前 emote；idle 时重排余温；speaking/listening 清 wait；thinking 保留 wait 但 emote 变了会 no-op）、`reset()`、`getState()/getEmote()`；已 neutral 不重复下发，旧定时器不得覆盖新状态。
+  - **app.js 接线**：`presence` 实例 initialEmote neutral；所有 `rig.apply` 收敛到 `applyRig(cmd)` 统一先 `presence.noteEmote(cmd.emote)` 再驱动 rig；`submitChat`/`status:thinking`/`resume.ok:thinking` → `enterThinking()`；**只有音频真正开播**（`ensurePlaybackEngine().onPlayStart` 与 fallback `audio.onplay`）才 `enterSpeaking()`，避免 `status:speaking` 文本先到、TTS 未开播时过早取消等待保护；`status:idle`/`resume.ok:idle`/录音结束 → `enterIdle()`；`applyListeningPreset()` → `enterListening()`；审批 request → `applyRig({emote:'neutral'})` 专注等待（不改服务端既有 `act:tilt` 协议）；stop 按钮 → `applyRig({emote:'neutral'})` + `presence.reset('neutral')`；`resume.miss` reset；静态资源统一 `?v=20270101-13`。
+- 原因/取舍：表情是“当下这句话的瞬时天气”，neutral 才是“我在听/我在等你”的家；余温要盖住收尾 nod 820ms 又不能让用户觉得表情不散，因此按情绪给 0.9–2.0s，强情绪 2.0s、笑 1.4s、思考 0.9s。思考等待 2.6s 是“短思考不闪回、长等待不冻脸”的折中。若在 `status:speaking` 就 enterSpeaking，TTS 首段延迟 1–2s 时仍会冻着思考脸，所以用真实开播作为发言起点。跨轮情绪会让新话题被旧情绪染色，故服务端不做多轮 mood，改由前端短余温制造人味。
+- 自动化：红测 `e87ff21`（`app/tests/test_presence.js` 7 条；`test_rig_lifecycle.js` 初始 neutral/呼吸/眨眼/叠层断言；`test_rig_transition_markup.py` 2 条 P6.11 契约；`test_director.py` 5 条 mood 新契约；`test_stage_director.py`/`test_ws_flow.py` neutral 断言）+ 对齐 `1119fbb`（`test_ws_voice.py`/`test_resume.py`/`test_playback_wiring.py`）。实现后 Node 全部 **96/96**（presence 7/7、rig_lifecycle 19/19）；Python 非 live **290 passed, 9 deselected**（11.40s）；全量 **299 passed**（58.37s，含 live 9）。
+- 真实 8790 验收（重启 PID 5388；`/tmp/hp_p611_accept.py`，headless Chromium，0 JS 报错）：
+  - 开页：资源全部 `?v=20270101-13`，`presence.js` 在 `app.js` 前加载；初始 `head=neutral`、`smileOn=false`；待机 3.2s 状态条保持「平静 neutral」，一次眼睑眨眼叠在 neutral（3176ms），smile 可见 0 帧。
+  - 安慰回合「别哭，我陪着你。」：click 3411ms → 3480ms `thinking` → **6080ms 等待回神 neutral（约 2.6s）** → TTS 首段 10063ms 带 `sad@0 / lean@3`、10071ms 开播才应用 sad（证明等待保护未被提前取消）→ 10772ms lean → 11924ms `nod` + `status idle` → **13931ms 回 neutral（idle 后 +2007ms，余温内完成 820ms 收尾 nod）**。
+  - 中性话题「今天周五，多云转晴。」：click 14426ms → 17031ms 等待回 neutral（+2605ms）→ status:speaking 20456ms（TTS 未到，保持 neutral）→ TTS 段 21930ms `cues=[emote:neutral@0]` → idle 24853ms；**全程 14426ms 之后无任何 sad 应用**，上一轮情绪不跨话题；assistant.done 文本精确为「今天周五，多云转晴。」、cues neutral。
+  - 问候「你好呀！」：click 26579ms → 29181ms 等待回 neutral → TTS 段 32403ms `smile@0 / nod@0` → 32609ms 应用 smile+nod → idle 33544ms → **34951ms 回 neutral（idle 后 +1407ms）**；显式规则情绪仍保留，余温按 smile 表回落。
+  - 视觉：`/tmp/hp_p611_initial.png`（打开 3.2s 后待机 neutral）、`/tmp/hp_p611_accept.png`（三轮结束余温回落后的 neutral）；输出 `/tmp/hp_p611_accept.json`、`/tmp/hp_p611_accept.log`。
+- 结论：**P6.11 PASS**。基线不再咧嘴笑、长等待不再冻思考脸、说完有短暂余温后自然回落 neutral、话题间不携带旧情绪；Python 299/Node 96 全绿，真实页面 0 JS 报错。

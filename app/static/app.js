@@ -80,6 +80,21 @@
   let assistantDone = false;       // 本轮 assistant.done 已到（P4.1.1：队列空闲才发 playback.done，避免标点间提前收口）
   let pendingLocalDrain = false;   // 音频先播完但 assistant.done 未到：等 done 再发 playback.done
 
+  /* P6.11：对话在场节奏（基线 neutral / 长思考回神 / 说完余温回落）。纯逻辑在 presence.js，Node 单测覆盖 */
+  const presence = (window.hpPresence && typeof window.hpPresence.createPresence === 'function')
+    ? window.hpPresence.createPresence({
+        apply: function (cmd) { if (window.rig) rig.apply(cmd); },
+        initialEmote: 'neutral'
+      })
+    : null;
+
+  // 所有 rig.apply 统一入口：先把 emote 变化告诉 presence，再驱动表演层
+  function applyRig(cmd) {
+    if (presence && cmd && typeof cmd.emote === 'string') presence.noteEmote(cmd.emote);
+    if (window.rig) return rig.apply(cmd);
+    return false;
+  }
+
   /* ---------------- 气泡 ---------------- */
   function removeEmpty() {
     if (emptyHint && emptyHint.parentNode) emptyHint.remove();
@@ -342,7 +357,7 @@
     stopSegmentStage();
     if (!seg || !window.hpStage || typeof window.hpStage.createRunner !== 'function') return;
     stageRunner = window.hpStage.createRunner(function (cmd) {
-      if (window.rig) rig.apply(cmd);
+      applyRig(cmd);
     });
     stageRunner.start(seg, Number(durationMs) || 0, { clipStartMs: Number(clipStartMs) || 0 });
   }
@@ -359,7 +374,8 @@
       trim: pcfg.trim,
       onPlayStart: function (seg, clip) {
         // P5.3：该段真正开播时触发句级轻量微动作（首段无 micro；主动作期间 rig 会跳过）
-        if (window.rig && seg && seg.micro) rig.apply({ micro: seg.micro });
+        if (presence) presence.enterSpeaking();
+        if (window.rig && seg && seg.micro) applyRig({ micro: seg.micro });
         // P6.2：按裁剪后的音频时长启动段内表演分镜（offset 0 的表情/特效立即生效）
         // P6.4：把裁剪起点交给舞台时钟，用它把 seg.words 的原始 mp3 词时间戳换算到裁剪后时间轴
         const durMs = (clip && isFinite(clip.start) && isFinite(clip.end))
@@ -525,7 +541,8 @@
     }
     if (routed) startMouth(); else stopMouth();
     audio.onplay = function () {
-      if (window.rig && seg.micro) rig.apply({ micro: seg.micro });
+      if (presence) presence.enterSpeaking();
+      if (window.rig && seg.micro) applyRig({ micro: seg.micro });
       const durMs = (isFinite(audio.duration) && audio.duration > 0) ? audio.duration * 1000 : 0;
       startSegmentStage(seg, durMs);
       if (window.rig) rig.setTalking(true);
@@ -648,15 +665,17 @@
     clearSttWatchdog();
     setVoiceUI('idle');
     clearListeningPreset();
+    if (presence) presence.enterIdle();
   }
 
   /* P6.7 倾听态：用户开口时用 neutral 专注表情 + 凑近 + 加密点头/歪头，不再切无语侧目 */
   function applyListeningPreset() {
-    if (window.rig) rig.apply({ listen: true, act: 'lean', emote: 'neutral' });
+    if (presence) presence.enterListening();
+    applyRig({ listen: true, act: 'lean', emote: 'neutral' });
   }
 
   function clearListeningPreset() {
-    if (window.rig) rig.apply({ listen: false });
+    applyRig({ listen: false });
   }
 
   function beginVoice() {
@@ -730,6 +749,7 @@
     const stream = voice.stream;
     voice.recording = false;
     clearListeningPreset();
+    if (presence) presence.enterIdle();
     voice.mr = null;
     voice.stream = null;
     if (stream) stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
@@ -866,6 +886,7 @@
       cont.speaking = false;
       setContUI();
       clearListeningPreset();
+      if (presence) presence.enterIdle();
       if (info && info.discarded && info.reason === 'too_short' && (info.peakRms || 0) >= 0.04) {
         // 有明显人声却不足 400ms：明确告诉用户没发出去，而不是静默回到待机
         showContNote('刚才太短了，请再说一次', 1600);
@@ -1053,6 +1074,11 @@
       case 'resume.ok':
         pendingResume = false;
         curState = msg.state || 'idle';
+        if (presence) {
+          if (msg.state === 'thinking') presence.enterThinking();
+          else if (msg.state === 'speaking') presence.enterSpeaking();
+          else presence.enterIdle();
+        }
         if (msg.state === 'idle') {
           runActive = false;
           setBusy(false);
@@ -1083,7 +1109,8 @@
         stopPlayback(false);
         finishCharBubble();
         seqTracker.reset();
-        if (window.rig) rig.apply({ emote: 'neutral' });
+        applyRig({ emote: 'neutral' });
+        if (presence) presence.reset('neutral');
         addSys('连接已恢复，但上一轮回复中断了');
         restoreConn();
         break;
@@ -1094,7 +1121,11 @@
         if (msg.state === 'idle') {
           runActive = false;
           if (pendingApproval) hideApproval();
-        } else runActive = true;
+          if (presence) presence.enterIdle();
+        } else {
+          runActive = true;
+          if (msg.state === 'thinking' && presence) presence.enterThinking();
+        }
         setBusy(msg.state !== 'idle');
         if (msg.state === 'thinking') {
           assistantDone = false;
@@ -1108,7 +1139,7 @@
         else restoreConn();
         break;
       case 'rig':
-        if (window.rig && msg.cmd) rig.apply(msg.cmd);
+        if (msg.cmd) applyRig(msg.cmd);
         break;
       case 'assistant.delta':
         if (!curCharBubble) {
@@ -1137,6 +1168,7 @@
         break;
       case 'approval':
         if (msg.phase === 'request') {
+          applyRig({ emote: 'neutral' });
           showApproval(msg);
           setConn('等待你确认…');
         } else if (msg.phase === 'resolved') {
@@ -1297,6 +1329,7 @@
     curRunId = null;
     pendingResume = false;
     runActive = true;
+    if (presence) presence.enterThinking();
     addBubble('user', text);
     saveHistory('user', text);
     input.value = '';
@@ -1313,6 +1346,8 @@
     sendJson({ type: 'stop' });
     hideApproval();
     stopPlayback();               // 立即静音 + 清队列 + 收 talk 帧
+    applyRig({ emote: 'neutral' });
+    if (presence) presence.reset('neutral');
     finishCharBubble();
     cancelContinuousSpeech();     // 连续模式下丢弃当前半句，麦克风保持监听
     clearSttWatchdog();
