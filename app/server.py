@@ -49,14 +49,16 @@ def _configure_diag_logging() -> None:
     """P4.3：HERMES_PERSON_DIAG=1 时把语音/播放诊断日志（INFO）输出到 stderr，便于排查真实设备问题。"""
     if os.environ.get("HERMES_PERSON_DIAG", "").strip().lower() not in ("1", "true", "yes", "on"):
         return
-    if any(getattr(h, "_hp_diag", False) for h in log.handlers):
+    # 挂在包日志器上，让 hermes_person.stt / director / tts 等子模块的 INFO/WARNING 也能输出。
+    pkg_log = logging.getLogger("hermes_person")
+    if any(getattr(h, "_hp_diag", False) for h in pkg_log.handlers):
         return
     handler = logging.StreamHandler()
     handler._hp_diag = True
     handler.setFormatter(logging.Formatter("[hermes-person] %(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
-    log.addHandler(handler)
-    log.setLevel(logging.INFO)
-    log.propagate = False
+    pkg_log.addHandler(handler)
+    pkg_log.setLevel(logging.INFO)
+    pkg_log.propagate = False
 
 
 _configure_diag_logging()

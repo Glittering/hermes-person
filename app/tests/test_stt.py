@@ -100,14 +100,15 @@ def test_transcribe_bytes_uses_project_small_model_kwargs_and_opencc(monkeypatch
     assert "initial_prompt" not in kw, "initial_prompt 实测会让首句丢失，不能默认加"
 
 
-def test_transcribe_joins_segments_and_drops_confident_silence(monkeypatch):
+def test_transcribe_joins_segments_and_drops_confident_silence(monkeypatch, tmp_path):
     fake = _FakeModel([
         _Seg("第一段话"),
         _Seg(" 第二段话"),
         _Seg("幻听", no_speech_prob=0.95, avg_logprob=-1.5),
     ])
     monkeypatch.setattr(stt_mod, "_create_whisper_model", lambda *a, **k: fake)
-    assert transcribe_file("/tmp/x.wav") == "第一段话 第二段话"
+    wav = tmp_path / "x.wav"; wav.write_bytes(b"RIFF")
+    assert transcribe_file(wav) == "第一段话 第二段话"
 
 
 def test_fallback_to_base_when_small_unavailable_and_caches_fallback(monkeypatch, caplog):
@@ -138,13 +139,15 @@ def test_all_models_fail_raises_stt_error(monkeypatch, caplog):
             transcribe_bytes(b"x", "audio/webm")
 
 
-def test_transcribe_exception_wrapped_and_empty_transcript_allowed(monkeypatch):
+def test_transcribe_exception_wrapped_and_empty_transcript_allowed(monkeypatch, tmp_path):
+    wav = tmp_path / "x.wav"; wav.write_bytes(b"RIFF")
     monkeypatch.setattr(stt_mod, "_create_whisper_model", lambda *a, **k: _FakeModel([], exc=RuntimeError("bad audio")))
     with pytest.raises(STTError, match="bad audio"):
-        transcribe_file("/tmp/x.wav")
+        transcribe_file(wav)
 
+    stt_mod.reset_model_cache()
     monkeypatch.setattr(stt_mod, "_create_whisper_model", lambda *a, **k: _FakeModel([]))
-    assert transcribe_file("/tmp/x.wav") == ""
+    assert transcribe_file(wav) == ""
     with pytest.raises(STTError):
         transcribe_bytes(b"", "audio/webm")
 

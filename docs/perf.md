@@ -909,3 +909,28 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 视觉：`/tmp/hp_p612_think.png`、`/tmp/hp_p612_doze.png`、`/tmp/hp_p612_stretch.png`、对比图 `/tmp/hp_p612_compare.png`；输出 `/tmp/hp_p612_accept.json`、`/tmp/hp_p612_accept.log`。
 
 **结论：P6.12 PASS**（闲时自处有呼吸感、不重复、不弹多余特效、任何互动立即收回；Python 300/Node 107 全绿，真实页面 0 JS 报错）。新增 D35。
+
+
+## P6.13 口语 STT 升级：项目内直连 faster-whisper small（2027-01-01）
+
+**背景/目标**：用户反馈口语语音转文字一堆错别字、甚至语意错误。旧链路走 Hermes 全局 `stt.local.model=base`（且语言为空触发自动检测）；本节点改为项目内直连 `small` + 显式 `zh` + `beam 3` + VAD + `condition_on_previous_text=False` + `local_files_only=True` + OpenCC t2s，缺失回退 `base`，不改 Hermes 配置。
+
+**选型基准**（6 条 16k 单声道 TTS 口语样本 s0–s5，5–7s；n0–n5 为叠加 12dB 白噪版；同用项目 `transcribe_file` + opencc 后处理）：
+
+| 模型 | 干净 CER | 噪声 CER | 平均耗时（干净 / 噪声） |
+| --- | --- | --- | --- |
+| `base`（旧默认） | 9.32% | 14.18% | 608ms / 520ms |
+| `small`（新默认，beam 3） | **2.99%** | **7.09%** | 1534ms / 1441ms |
+| `large-v3-turbo`（已放弃） | 4.14%* | — | ~5700ms |
+
+\* turbo 为早期对照（原始 CER），更慢且语义错更糟（「网又断了」→「是不是往右断了」），不采用。`small` 同类错误从「晚饭都没赶上→改善」「瞅瞅→丑丑」「网又断了→网友断了」「你先听我说完→你先替我说完」「一会儿得出去→一会儿图腾得出去」降为少量「拖到→托到」「冻感冒→动感冒」。beam 1 更快但把「微信语音」听成「微信女音」；beam 5 噪声 CER 与 beam 3 持平但更慢；`initial_prompt` 实测会丢首句，不加。
+
+**自动化**：红测 `b49ce45`；`test_stt.py` **9 passed**（7 非 live + 2 live）；live 25 字 `今天天气不错…` 相似度 **1.000**、1749ms（含首次加载）；live 口语长句相似度 **0.961**、1959ms（含首次加载；输出「哎,我跟你说啊,昨晚上我本来想早点睡,结果刷手机刷到凌晨一点多,今儿早上差点没起来。」）。Python 非 live **295 passed, 10 deselected**；live 全套 **10 passed, 295 deselected**；Node **107/107**。合并全量一次 304 passed / 1 failed（已知偶发 `test_live_stop_run` 状态竞争，单跑与 live 全套通过）。
+
+**真实 8790 验收**（PID 12690；日志 `STT 模型已加载: small（cpu_threads=8, compute=int8, language=zh）`、`STT warm-up done in 475ms`）：
+- 真实 WS `/ws?client_id=p613-accept`，`voice.start → voice.chunk(base64) → voice.end`：
+  - 干净样本 s1（179,022 bytes，约 5.6s）：**1364ms** 返回 transcript「你帮我瞅瞅呗 我这个微信语音怎么半天发不出去啊 是不是网又断了」——逐字正确。
+  - 12dB 白噪样本 n1（178,988 bytes）：**1364ms** 返回「你帮我瞅瞅呗 我这个微信语音怎么半天发不出去啊 是不是网就断了」——仅「又→就」1 字差异。
+- 页面冒烟（`/tmp/hp_p613_page_check.py`）：`已连接 · Hermes`、`sendBtn.disabled=false`、全部脚本 `?v=20270101-14`、window 异常 0、CDP 异常 0。
+
+**结论：P6.13 PASS**（干净 CER 9.32%→2.99%，噪声 14.18%→7.09%；真实 WS 5.6s 口语 1.36s 返回且语义保留；代价是平均 +0.93s，可用 `HERMES_PERSON_STT_MODEL=base` 或 `HERMES_PERSON_STT_BEAM=1` 自行换速度）。新增 D36。

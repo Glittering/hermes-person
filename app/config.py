@@ -16,6 +16,8 @@ DEFAULT_SESSION_ID = "hermes-person-web"  # D1
 DEFAULT_APP_HOST = "127.0.0.1"
 DEFAULT_APP_PORT = 8790
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxuanNeural"  # D5：edge_tts 直连，与 cute 脚本同音色
+DEFAULT_STT_MODEL = "small"  # P6.13：口语中文识别从 base 升到 small（项目内直连 faster-whisper，不改 Hermes 全局配置）
+DEFAULT_STT_BEAM_SIZE = 3  # P6.13：beam 3 比 5 快 ~0.1–0.2s，噪声样本准确率持平
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -71,9 +73,12 @@ class Settings:
     tts_command: str | None = None
     tts_command_timeout: float = 30.0
     tts_voice: str = DEFAULT_TTS_VOICE
-    # STT（P2 用）
+    # STT（P2 用；P6.13 默认 faster-whisper small + 项目级覆盖）
     stt_provider: str = "local"
     stt_language: str = "zh"
+    stt_model: str = DEFAULT_STT_MODEL
+    stt_beam_size: int = DEFAULT_STT_BEAM_SIZE
+    stt_cpu_threads: int = 0
     # 本地服务
     app_host: str = DEFAULT_APP_HOST
     app_port: int = DEFAULT_APP_PORT
@@ -124,6 +129,15 @@ def load_settings(hermes_home: str | os.PathLike | None = None) -> Settings:
 
     stt = cfg.get("stt") if isinstance(cfg.get("stt"), dict) else {}
 
+    def env_int(default: int, *keys: str, minimum: int = 0) -> int:
+        raw = env_get(*keys, default=str(default))
+        try:
+            return max(minimum, int(str(raw).strip()))
+        except (TypeError, ValueError):
+            return default
+
+    stt_model = str(env_get("HERMES_PERSON_STT_MODEL", default=DEFAULT_STT_MODEL)).strip() or DEFAULT_STT_MODEL
+
     return Settings(
         hermes_home=home,
         api_host=str(host),
@@ -135,6 +149,9 @@ def load_settings(hermes_home: str | os.PathLike | None = None) -> Settings:
         tts_voice=env_get("HERMES_TTS_VOICE", default=DEFAULT_TTS_VOICE),
         stt_provider=str(stt.get("provider") or "local"),
         stt_language=str(stt.get("language") or "zh"),
+        stt_model=stt_model,
+        stt_beam_size=env_int(DEFAULT_STT_BEAM_SIZE, "HERMES_PERSON_STT_BEAM", minimum=1),
+        stt_cpu_threads=env_int(0, "HERMES_PERSON_STT_THREADS", minimum=0),
         app_host=os.environ.get("HERMES_PERSON_HOST", DEFAULT_APP_HOST),
         app_port=int(os.environ.get("HERMES_PERSON_PORT", DEFAULT_APP_PORT)),
     )

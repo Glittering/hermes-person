@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-300%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-305%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -43,7 +43,13 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 
 打开 <http://127.0.0.1:8790>。第一次按住说话或点「连续」开启连续对话时，浏览器会询问一次麦克风权限。
 
-> 找不到 Hermes 的 Python？用 `HERMES_PY=/path/to/python bash app/run.sh` 指定一个装有 `fastapi`、`uvicorn`、`yaml`、`edge_tts` 和 Hermes `speech.transcription.transcriber` 的环境。
+> 找不到 Hermes 的 Python？用 `HERMES_PY=/path/to/python bash app/run.sh` 指定一个装有 `fastapi`、`uvicorn`、`yaml`、`edge_tts`、`faster_whisper` 和 `huggingface_hub` 的环境（复用 Hermes 的 venv 最省事）。
+>
+> **STT 模型**：默认用本机缓存的 `faster-whisper small`（约 473MB，口语识别比 `base` 准很多）。没缓存会自动回退 `base` 并在启动日志警告准确率下降；可提前用国内镜像下载（`HERMES_PY` 换成你的 Hermes venv Python）：
+>
+> ```bash
+> HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 "$HERMES_PY" -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small', allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.txt'])"
+> ```
 
 ---
 
@@ -87,7 +93,7 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 | **事件驱动表演** | 思考时托腮、工具调用时凑近/探头、说完点头；失败时无语 + 汗滴；全部映射自 Hermes 事件流，状态机统一管理 |
 | **模型标签协议** | 模型可输出 `[emote:happy][act:bounce][fx:sparkle]` 主动表演；白名单校验 + 流式剥离，不污染气泡和 TTS |
 | **流式文字对话** | 走 Hermes Gateway Runs API（`/v1/runs` + SSE）；支持停止、连续发消息、会话续聊；聊天记录存 `localStorage`，刷新后还在 |
-| **按住说话** | 浏览器录音（`webm/opus` 分片上传）→ Hermes 本地 `faster-whisper` 转写 + OpenCC 繁转简 → 自动作为消息发给 Hermes；松手到收到转写实测 **376.6ms** |
+| **按住说话** | 浏览器录音（`webm/opus` 分片上传）→ 项目内直连 `faster-whisper small` 转写 + OpenCC 繁转简 → 自动作为消息发给 Hermes；真实口语语音（约 5.6s / 179KB）松手到收到转写实测 **1.36s**，口语 CER 从 `base` 的 **9.3% → 3.0%** |
 | **连续对话（P4.3）** | 麦克风右边的「连续」开关：长驻麦克风 + WebAudio 能量 VAD 自动断句（开口 160ms 确认、静音 700ms 且累计语音 ≥400ms 自动提交，覆盖「你好」等短句、单段 ≤15s 兜底），录成 WAV 走现有本地 STT → Hermes → 流式 TTS 闭环；播报期才抬高起始门限 ×2.2 防回声（停播后再守 400ms 回声尾），思考/识别期恢复正常门限可轻声插话；开口即发 `stop` 打断并进入下一轮；按钮底部实时电平条、标签标题 `[连续]`/`[听你说]`、太短/识别超时明确提示并自动恢复；关闭/断线自动释放麦克风 |
 | **流式语音播报** | 首段按 ≥6 字逗号子句即时切出抢首声；后续按整句合成保留自然语调（长句 ≥16 字才保底在逗号切）；WebAudio 整段解码后裁掉首尾静音（每段省约 1.0s），按逗号 220ms / 句号 460ms 自然停顿；嘴型由真实音频驱动，打断先 25ms 淡出再放弃未播；**文字→首声实测 1.26–1.68s**（门槛 ≤2.5s），首声可在文本生成完成前开始；edge_tts 首块前偶发失败/3s 超时先在进程内快速重试一次，无终止符残尾静默 0.9s 提前合成；**P4.5 起维护 Edge TTS 长连接池**（启动/聊天/录音时后台预握手，合成直接复用热连接，省掉每次约 0.8s 握手，热连接首块 0.20–0.30s，隔离真机文字→首段 **0.42s**）；**P4.6 起语气波浪号 `~`/`～` 视同句末即时切句**（数字/字母范围 `10~20`、`a~b` 不误切），「好呀~」这类短回复文字→首段 **0.37–0.43s** |
 | **工具细分表演** | `terminal → lean`、`read_file / search_files / web_search → peek`、`write_file / patch → nod`、`browser → thinking`、`image_gen → sparkle`；未命中的工具默认 `lean` |
@@ -188,17 +194,18 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 待机静养与动作舒缓（P6.10） | 真实 8790 待机 12.5s：`faceGaze`/`headLife` 整头待机动画 **0** 次（旧版每 2.6–4.6s 一次头动）；3 次自动眨眼全部叠在 neutral 底帧、smile 帧可见 **0** 帧（旧 blink 整脸会闪笑）；呼吸峰峰值 **2.62px**（幅度减半）；安慰回合 `think` 1400ms → `lean` WAAPI 900ms → `nod` 820ms 单次下垂，lean→sway 中途接替矩阵平移差 **0.005px**、无回弹，在途 micro 140ms 收拢并抑制头部动作期间新 micro；0 JS 报错 |
 | 对话表情基线与余温回落（P6.11） | 真实 8790 三轮验收：开页与待机 3.2s 仅 `neutral` + 眼睑眨眼，露齿 `smile` 可见 **0** 帧；安慰回合等待 2.6s 自动从思考脸回 `neutral`（旧版顶思考脸冻 6s+），音频开播才演 `sad+lean`，idle 后保留余温 **2007ms** 回 `neutral`（收尾 nod 820ms 在余温内）；下一轮中性话题全程不携带旧 `sad`，TTS 分镜 `emote neutral`；问候回合 `smile+nod` → idle 后 **1407ms** 回 `neutral`；0 JS 报错（详见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)） |
 | 闲时自处小活动（P6.12） | 真实 8790（默认节奏，仅固定调度随机序列）：连上后 **9.0s** 首次 `think`（思考脸+托腮，问号特效 0）→ **12.0s** 回 `neutral` → **28.0s** `doze`（困倦脸+打盹，Zzz 特效 0，身体动画运行）→ **31.2s** `neutral` → **47.2s** `stretch`（平静脸+身体轻抬舒展 2.6s，`charMotion` 动画 226 次采样）→ **49.8s** 回 `neutral`；**65.9s** 再次 `think`，**66.2s** 发消息立即 `idle:stop` 收回并进入真实回合，回合后余温回落 neutral；0 JS 报错（详见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)） |
+| 口语 STT 升级（P6.13） | 6 条 TTS 口语样本（含 12dB 白噪版）：同链路换用 `base` 干净 CER **9.32%** / 噪声 **14.18%**，新默认 `small`（项目内直连 + opencc）干净 **2.99%** / 噪声 **7.09%**；`small` 平均耗时 1.53s（5–7s 音频均值 6.1s，base 0.61s，+0.93s）；真实 8790 WS `voice.end`→`transcript` **1.36s**（干净样本逐字正确，噪声样本仅「又→就」1 字）；live 25 字相似度 **1.000**、口语长句相似度 **0.961**；0 JS 报错 |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
-| 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
+| 按住说话松手 → 收到转写 | 真实口语语音（约 5.6s）**1.36s**（P6.13 `small`；5–7s 样本旧 `base` 平均 0.61s）；25 字 live 样本 **1.75s**（含首次加载，相似度 1.000；验收门槛 ≤ 2.0s） |
 | 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
 | 语义导演覆盖（离线回放 60 条） | 有合法表演 **28/60 → 60/60**；其中语义规则命中 50/60、默认微笑 10/60；20 条无标签消息中 13 条命中规则 |
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **300 passed**（非 live 291 + live 9）；Node 单测 **107/107**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/待机静养/动作衔接 20/20、对话在场节奏 9/9、闲时自处调度 8/8、舞台时钟 8/8） |
+| 自动化测试 | 全量 **305 passed**（非 live 295 + live 10）；Node 单测 **107/107**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/待机静养/动作衔接 20/20、对话在场节奏 9/9、闲时自处调度 8/8、舞台时钟 8/8） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D35），对话在场节奏场景分析与闲时自处见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D36），对话在场节奏场景分析与闲时自处见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)。
 
 ---
 
@@ -209,8 +216,8 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 - 本机已安装 Hermes Agent，并运行 Gateway / API Server：
   - 默认地址 `http://127.0.0.1:8642`
   - `~/.hermes/.env` 中配置 `API_SERVER_KEY`
-- Python 环境：`bash app/run.sh` 会自动搜索 `~/.hermes/installs/*/environments/*/venv/bin/python`；需要 `fastapi`、`uvicorn`；语音链路还需要 `yaml`、`edge_tts`、`speech.transcription.transcriber`
-- 语音：TTS 默认使用 `edge_tts` 的 `zh-CN-XiaoxuanNeural`（需要联网）；STT 使用 Hermes 本地 `faster-whisper`，启动时后台预热
+- Python 环境：`bash app/run.sh` 会自动搜索 `~/.hermes/installs/*/environments/*/venv/bin/python`；需要 `fastapi`、`uvicorn`；语音链路还需要 `yaml`、`edge_tts`、`faster_whisper`、`huggingface_hub`
+- 语音：TTS 默认使用 `edge_tts` 的 `zh-CN-XiaoxuanNeural`（需要联网）；STT 项目内直连 `faster-whisper small`（模型 `Systran/faster-whisper-small`，约 473MB，需本机已缓存；缺失时自动回退 Hermes 自带的 `base`），启动时后台预热
 - Electron 小窗需要 Node.js / npm（实测 Node v22.23.2、Electron 45.8.3）
 - 浏览器：支持 WebSocket、MediaRecorder、AudioContext（连续对话还需 `getUserMedia` + `ScriptProcessor`）；Chrome / Chromium 系实测通过，连续对话目前仅在 Chromium 验收
 
@@ -223,6 +230,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | `HERMES_PERSON_HOST` | `127.0.0.1` | 陪伴端监听地址 |
 | `HERMES_PERSON_PORT` | `8790` | 陪伴端端口 |
 | `HERMES_PERSON_STT_WARMUP` | `1` | 设为 `0` 关闭启动时 STT 预热 |
+| `HERMES_PERSON_STT_MODEL` | `small` | STT 模型；设为 `base` 回退旧模型（快约 0.9s/句，但口语错别字明显更多） |
+| `HERMES_PERSON_STT_BEAM` | `3` | faster-whisper beam size；`1` 最快但准确率略降，`5` 更慢 |
+| `HERMES_PERSON_STT_THREADS` | `0` | CPU 线程数；`0` = 自动取 `min(8, CPU 核数)` |
 | `HERMES_PERSON_TTS_WARMUP` | `1` | 设为 `0` 关闭 Edge TTS 长连接池预热（合成仍可走冷连接/库回退） |
 | `HERMES_PERSON_DIAG` | `1`（`run.sh` 默认开启） | 设为 `0` 关闭 `[hermes-person]` 语音/播放诊断日志（`voice.start`、`voice.end bytes`、`STT ok 耗时`、`playback.done`、`ws stop`） |
 | `HERMES_TTS_VOICE` | `zh-CN-XiaoxuanNeural` | TTS 音色 |
@@ -289,7 +299,7 @@ hermes-person/
 │   ├── director.py           # 事件/文本 → 表演指令 + 标签剥离 + 状态机
 │   ├── hermes_runs.py        # Runs API 客户端（创建、SSE 解析、stop）
 │   ├── catalog.py            # 表情/动作/特效/工具映射白名单（唯一来源）
-│   ├── tts.py / stt.py       # edge_tts 按句合成缓存（WordBoundary 词时间 sidecar）/ 本地 faster-whisper
+│   ├── tts.py / stt.py       # edge_tts 按句合成缓存（WordBoundary 词时间 sidecar）/ faster-whisper small（回退 base）
 │   └── static/               # rig.js/rig.css、app.js、playback.js、voice.js（连续语音 VAD）、assets/rig-*.webp
 ├── desktop/                  # Electron 45.8.3 置顶小窗（main.js / preload.js / offline.html）
 ├── plugin/                   # Hermes Dashboard 原生插件（零构建 IIFE + manifest）
@@ -308,7 +318,7 @@ app/server.py  FastAPI :8790
   ├─ stage_rules.py    语义分类 / 句级微动作 / 动作触发词锚点
   ├─ hermes_runs.py    Runs API 客户端
   ├─ tts.py            edge_tts 按句合成 + WordBoundary 词时间 sidecar + 本地缓存
-  └─ stt.py            faster-whisper → OpenCC t2s
+  └─ stt.py            faster-whisper small（回退 base） → OpenCC t2s
         │  HTTP + SSE（Bearer API_SERVER_KEY）
         ▼
 Hermes Gateway · API Server :8642
@@ -325,14 +335,14 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 291 passed, 9 deselected
+# 295 passed, 10 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 300 passed
+# 305 passed
 ```
 
 **Node 单测**
@@ -354,11 +364,11 @@ node --test app/tests/test_stage_clock.js   # 舞台分镜按音频时钟/词边
 
 ## 🧭 已知边界
 
-- **连续对话不是全双工实时语音流**：P4.3 已把「连续」开关打磨到日常可用（VAD 自动断句、400ms 短句可提交、播报中开口打断、思考/识别期可轻声插话、太短/超时提示并自动恢复、实时电平与标题状态、回声尾 400ms），但底层仍是「说完一段 → WAV 上传 → 本地 faster-whisper → Hermes → 流式 TTS」，不是边说边流式识别/边生成的全双工实时引擎（方案 B 仍待评估）。**电视/影视对白/旁人说话等环境背景音会被 VAD 当成用户语音自动提交**（本轮真实排查就遇到连续提交 5 轮背景影视对白），当前未做声纹或唤醒词过滤，建议戴耳机、不用时关「连续」；Safari 曾真实触发连续采集与回复链路，但自动化验收仅在 Chromium 完成，Safari 连续采集未单独验收。
+- **连续对话不是全双工实时语音流**：P4.3 已把「连续」开关打磨到日常可用（VAD 自动断句、400ms 短句可提交、播报中开口打断、思考/识别期可轻声插话、太短/超时提示并自动恢复、实时电平与标题状态、回声尾 400ms），但底层仍是「说完一段 → WAV 上传 → 本地 faster-whisper small → Hermes → 流式 TTS」，不是边说边流式识别/边生成的全双工实时引擎（方案 B 仍待评估）。**电视/影视对白/旁人说话等环境背景音会被 VAD 当成用户语音自动提交**（本轮真实排查就遇到连续提交 5 轮背景影视对白），当前未做声纹或唤醒词过滤，建议戴耳机、不用时关「连续」；Safari 曾真实触发连续采集与回复链路，但自动化验收仅在 Chromium 完成，Safari 连续采集未单独验收。
 - **依赖本机 Hermes**：这是一个本地前端，不是云端托管服务；需要本机 Gateway 与 8790 后端在线。Electron 只是轻壳，服务没起时会先显示离线页并自动探测恢复。
 - **Dashboard 形态**：Hermes v1.1.2 推荐迁移到 Gateway Webapp，Dashboard 顶部有弃用横幅；当前 Dashboard 插件仍正常可用，Webapp 版适配尚未做。
 - **Electron 分发**：当前是开发态 `npm start`，未做安装包打包、签名与公证；不注册系统开机自启。
-- **语音依赖**：TTS 走 `edge_tts` 需要联网；离线时文字聊天与表情动作仍可用，语音合成会失败。STT 依赖 Hermes 本地的 `faster-whisper` 模型。
+- **语音依赖**：TTS 走 `edge_tts` 需要联网；离线时文字聊天与表情动作仍可用，语音合成会失败。STT 复用 Hermes venv 里的 `faster-whisper` 包但不走 Hermes 转写配置，默认 `small`（`Systran/faster-whisper-small` 模型需在本机缓存，约 473MB；未缓存自动回退 `base`，启动日志会提示）。`small` 比 `base` 平均慢约 0.9s/句（5–7s 口语样本实测 1.53s vs 0.61s），口语 CER 从 9.3% 降到 3.0%；如嫌慢可设 `HERMES_PERSON_STT_MODEL=base` 或 `HERMES_PERSON_STT_BEAM=1`。
 - **表演规则边界**：情绪与微动作由服务端纯规则 + 模型标签增强决定（P5.1–P5.3），不是深层语义模型；P6.11 起取消跨轮 mood 染色，改为本轮短余温回落 neutral；P6.12 闲时活动只用现有立绘表情/动作（想事情、打盹、伸懒腰），因立绘没有手臂/手掌/手机素材，暂未实现「刷手机」；长回复微动作仅在主动作结束时生效（主动作进行中跳过），反讽/复合情绪与更细的节奏留待后续。
 - **立绘素材**：仓库自带一套白裙少女 2D 分层素材（`app/static/assets/`）；替换角色需要按现有 `rig-body.webp` + `rig-head-<表情>.webp` 命名与对位关系替换，并同步调整 `rig.js` / `rig.css`。
 

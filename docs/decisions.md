@@ -458,3 +458,31 @@
   - 视觉：`/tmp/hp_p612_think.png`、`/tmp/hp_p612_doze.png`、`/tmp/hp_p612_stretch.png`；对比图 `/tmp/hp_p612_compare.png`；输出 `/tmp/hp_p612_accept.json`、`/tmp/hp_p612_accept.log`。
 - 遗留/边界：「刷手机」未做——现有素材没有手臂/手/手机，需新增美术资产或新立绘帧后单开节点；本轮不修改版权素材，不伪造手机动作。
 - 结论：**P6.12 PASS**。闲下来不再只是干等：9–14s 后开始想事情/打盹/伸懒腰，间隔 16–32s、相邻不重复、做完回 neutral，任何互动立刻收回；Python 300/Node 107 全绿，真实页面 0 JS 报错。
+
+## D36（P6.13 定稿，2027-01-01）：口语 STT 升级为项目内直连 faster-whisper small（不改 Hermes 全局配置、离线优先、缺失回退 base）
+
+- 背景/问题（用户反馈）：口语语音转文字「每次一堆错别字，甚至语意都是错的」。旧实现 `app/stt.py` 调 Hermes 的 `speech.transcription.transcriber.transcribe_audio(path, source="hermes-person")`，实际走 `~/.hermes/config.yaml` 的 `stt.local.model=base`，且 `local.language` 为空触发自动语种检测，另有 confidence gate 可能丢首段；旧模型实测把「晚饭都没赶上」听成「晚饭都没改善」、「瞅瞅」→「丑丑」、「网又断了」→「网友断了」、「你先听我说完」→「你先替我说完」、「一会儿得出去」→「一会儿图能得出去」，语义直接反转或丢失。
+- 选型基准（6 条男声 TTS 口语样本 s0–s5，16k 单声道 5–7s；另生成 12dB 白噪版 n0–n5；CER 按去标点/空白后的字错误率）：
+  - `base`（Hermes 默认，同等 opencc 后处理）：干净 CER **9.32%**、噪声 **14.18%**，平均 **608ms / 520ms**。
+  - `small`（`Systran/faster-whisper-small`，项目内直连 + 显式 zh + opencc）：干净 CER **2.99%**、噪声 **7.09%**，平均 **1534ms / 1441ms**（约 +0.93s）。典型错字只剩「拖到→托到」「冻感冒→动感冒」「事儿→事」等；噪声样本从「网友断了/微信云音/往右断了」恢复到「微信语音…网又断了/网就断了」。
+  - `large-v3-turbo`（1.5GB）虽然个别样本 CER 4.14%，但每条 ~5.7s 且出现更糟语义错（「网又断了」→「是不是往右断了」），慢 4 倍且不更准，**放弃**。
+  - `small` + `beam_size=3` 为折中；`beam_size=1` 快约 0.3s/句但实测把「微信语音」听成「微信女音」；`beam_size=5` 噪声 CER 与 beam 3 持平但更慢。`initial_prompt` 实测会让首句整段丢失，**不加**。`cpu_threads` 用 `min(8, os.cpu_count())` 实测比 4 略快。
+  - 关键坑：`WhisperModel(..., local_files_only=False)` 在直连 huggingface.co 超时的机器上会卡 **75s**；必须 `local_files_only=True`，缺失缓存立刻失败走回退，绝不在语音链路里联网下载。国内预下载用 `HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1`（README 已给命令）。
+- 决定：
+  - **不改 `~/.hermes/config.yaml`**，也不改 Hermes 其他通道的 STT 行为；项目自己 import Hermes venv 已装的 `faster_whisper` 包，按项目配置直连模型。
+  - `app/config.py`：新增 `DEFAULT_STT_MODEL="small"`、`DEFAULT_STT_BEAM_SIZE=3`，`Settings` 增加 `stt_model / stt_beam_size / stt_cpu_threads`；环境变量 `HERMES_PERSON_STT_MODEL`（默认 `small`）、`HERMES_PERSON_STT_BEAM`（默认 3，最小 1）、`HERMES_PERSON_STT_THREADS`（默认 0=自动 `min(8, cpu_count)`，负数/非法回默认）。
+  - `app/stt.py`：
+    - 删除 Hermes `transcribe_audio` 调用；`_create_whisper_model(name, cpu_threads)` 用 `WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=..., local_files_only=True)`；模型缓存按 `requested:threads` 记录，`small` 缺失/加载失败警告一次并回退 `base`（回退成功后把 base 记在请求键下，后续不重试缺失的 small；两者都失败则每次仍报 STTError）；两者都失败抛 `STTError("STT 模型不可用: ...")`。
+    - `transcribe_file`：`language="zh"`（不用 auto）、`beam_size=settings.stt_beam_size`、`vad_filter=True`、`vad_parameters={"min_silence_duration_ms":500}`、`condition_on_previous_text=False`、`no_speech_threshold=0.6`、`log_prob_threshold=-1.0`、不加 `initial_prompt`；先 `list(segments)` 触发惰性解码；`_join_segments` 用 AND 门过滤 `no_speech_prob>0.6 && avg_logprob<-1.0` 的静音幻听段；最后 `opencc t2s` 归一；异常统一包 `STTError("STT 识别失败: ...")`，空转写返回 `""`；临时文件/清理逻辑不变。
+    - `warm_up` 仍用 0.3s 静音 WAV 走完整 `transcribe_bytes` 预热，失败只 warning 不阻塞服务。
+  - `app/server.py`：诊断日志 handler 从 `hermes_person.server` 改挂到包日志器 `hermes_person`，让 `hermes_person.stt` 等子模块的 INFO/WARNING（模型已加载/回退 base）真正输出；日志前缀与格式不变。
+  - README 增加 HF 镜像预下载命令、三个环境变量与「small 未缓存回退 base」边界；提醒 small 比 base 慢约 0.9s/句，嫌慢可设 `HERMES_PERSON_STT_MODEL=base` 或 `HERMES_PERSON_STT_BEAM=1`。
+- 原因/取舍：准确率优先于那 ~0.9s——用户反馈的核心是「语意都错」，base 的错字会直接让 Agent 答错；small 在 5–7s 口语样本上 1.4–1.5s，仍能维持连续对话的自然节奏。离线优先保证不会因网络把整个语音链路卡死；回退 base 保证没下过 small 的机器仍可用。不触碰 Hermes 全局配置，避免影响 Hermes 终端/其他通道的 STT。`turbo` 又慢又可能更错，直接排除。
+- 自动化：红测 `b49ce45`（重写 `app/tests/test_stt.py`，7 条非 live 契约 + 2 条 live）；实现转绿（仅对齐测试夹具：临时文件用 `tmp_path`、两次 fake 之间清模型缓存），`test_stt.py` **9 passed**（25 字 live 相似度 **1.000** / 1749ms 含首次加载；口语长句「哎，我跟你说啊，昨儿晚上…」相似度 **0.961** / 1959ms 含首次加载）。Python 非 live **295 passed, 10 deselected**；live 套件 **10 passed, 295 deselected**；Node **107/107**。合并全量跑一次 304 passed / 1 failed（已知偶发 `test_live_stop_run` 收到 `run.cancelled` 而非 `run.completed`；单跑通过，live 全套 10/10 通过）。
+- 真实 8790 验收（重启 PID 12690；启动日志 `STT 模型已加载: small（cpu_threads=8, compute=int8, language=zh）`、`STT warm-up done in 475ms`；`/tmp/hp_p613_ws_accept.py` 走真实 `/ws` `voice.start → base64 voice.chunk → voice.end`，0 JS 报错 `/tmp/hp_p613_page_check.py`）：
+  - 干净样本 s1（179,022 bytes，约 5.6s）：`voice.end`→`transcript` **1364ms**，文本「你帮我瞅瞅呗 我这个微信语音怎么半天发不出去啊 是不是网又断了」逐字正确。
+  - 12dB 噪声样本 n1（178,988 bytes）：**1364ms**，文本仅「又→就」1 字差异：「…是不是网就断了」。
+  - 页面加载冒烟：`已连接 · Hermes`、`sendBtn.disabled=false`、全部静态资源 `?v=20270101-14`、window/error/CDP 异常均 0。
+  - 产物：`/tmp/hp_p613_bench_base.json`、`/tmp/hp_p613_bench_small.json`、`/tmp/hp_p613_bench.py`、`/tmp/hp_p613_ws_accept.py`、`/tmp/hp_p613_ws_accept.json`、`/tmp/hp_p613_page_check.py`、`/tmp/hp_p613_page_check.json`。
+- 边界：默认 small 模型需预先缓存（约 473MB）；未缓存会回退 base 并警告，准确率回到旧水平。仍不是流式语音识别（整段说完再转写，small 较 base 增加约 0.9s）；唤醒词/声纹过滤、`刷手机` 等美术素材不在本节点范围。
+- 结论：**P6.13 PASS**。口语识别从「一堆错别字、语义错」提升到高相似度（干净 CER 3.0%、噪声 7.1%），真实 8790 WS 5.6s 口语 1.36s 返回且语义正确；Python 非 live 295 + live 10、Node 107 全绿，真实页面 0 JS 报错。
