@@ -156,3 +156,14 @@
   - 可见性：连续按钮底部 3px 实时电平条（80ms 更新，`rms/0.15` 钳制）；`document.title` 连续监听前缀 `[连续] `、开口 `[听你说] `、关闭恢复。
   - 诊断：`app/server.py` 的 `_configure_diag_logging()` 仅在 `HERMES_PERSON_DIAG=1/true/yes/on` 时给 `hermes_person.server` 挂 StreamHandler（`[hermes-person] HH:MM:SS LEVEL ...`，`propagate=False`），记录 `ws chat/stop/playback.done`、`ws voice.start`、`voice.end mime/bytes`、`STT ok 耗时/字数`、丢弃过期结果、STT 失败；`app/run.sh` 默认 `HERMES_PERSON_DIAG=1`。
 - 原因/取舍：短句提交阈值下调到 400ms 仍高于 160ms 起始确认与 700ms 静音断句，能过滤偶发短噪声同时不丢「你好」；回声只跟真实播放走，解决「思考时用户轻声插话没反应」；看门狗/失败校验保证任何一环异常都不会卡在「识别中…」；诊断日志只加开关默认开、不落库。**开放限制**：当前能量 VAD 无法区分用户与环境背景音（电视/旁人说话仍会被连续提交），本节点不做声纹/唤醒词过滤，建议戴耳机、不用时关「连续」；仍是半双工轮次（方案 B 未做）；Safari 连续采集仅真实使用中触发过，自动化验收只在 Chromium 完成。
+
+
+## D17（P4.4 定稿，2027-01-01）：语音首声稳定性——edge_tts 首块前进程内快速重试 + 无终止符残尾静默提前切分
+
+- 背景/证据：用户反馈「语音反应又特别慢了，字都出来好一会了才有声音」。现场取证（`/tmp/hermes-person-run.log.pre-p44`、`~/.hermes/logs/agent.log` 14:20–14:26）：14:21:05 轮文字 14:21:09.160 显示，首句「您好！」edge_tts 流式报 `NoAudioReceived` 后降级启动 `tts_cute_voice.sh` CLI 子进程，缓存文件 mtime 14:21:14（1.344s），首声约 14:21:14.2——文字→首声约 **5.1s**；edge_tts 直连压测 24/24 成功（单句首块 0.92–1.10s，8 并发 3 轮无失败）说明失败偶发但 CLI 降级代价极高。另查明 Hermes gateway `voice.auto_tts: true` 每轮重复合成语音 2–3.5s（产物被丢弃）并把 SSE `run.completed` 拖后 2.0–3.2s；我们的 `_RunTTS` 只在 `run.completed` 才 flush 无终止符残尾（「~」等），导致最后一句额外等待 gateway。gateway 未改配置/未重启。
+- 决定：
+  - `app/tts.py` 新增 `EDGE_FIRST_CHUNK_TIMEOUT_S=3.0`、`EDGE_RETRY_ATTEMPTS=2`、`TAIL_IDLE_S=0.9`。
+  - `_iter_edge_audio_retry()`：仅对「首块产出前」的失败（异常或超过 3.0s 超时）在进程内立即重试一次（0.02s 间隔），保持对 `_iter_edge_audio` 的 monkeypatch 入口；已产出任何音频块后失败不重试（避免重复音频），原样抛出；两次都失败才抛出交 `_run_stream_job` 原有 `_synth_command` 降级。
+  - `IncrementalSplitter(tail_idle_s=0.9)`：`idle_remaining()` 取软停顿 idle（前缀 ≥ `min_len`）与尾句静默 deadline 的最早值；`tick()` 先按原软停顿规则切（若满足），否则到 `tail_idle_s` 时 `flush()` 整段残余提前合成；`_RunTTS.TAIL_IDLE_S` 透传；`run.completed` 仍 `flush()` 兜底。
+- 原因/取舍：edge_tts 偶发 `NoAudioReceived` 更适合「同进程重建一次握手」（约 1.0–1.3s）而不是「起 CLI 子进程再失败/再合成」（2–4s+）；3.0s 首块超时高于实测正常首块 0.92–1.40s 的 2 倍余量，只在真正卡死时兜底，不误杀正常请求；0.9s 残尾静默大于正常 token 间隔，能解开「无终止符尾句等 gateway 自动语音」的吊尾——隔离真机：无软停顿「好啦~」首 delta +3.31s → seq0 +5.22s（早于 `assistant.done` +5.27s 发出），「现在14点30分呢~」seq0 早于 `assistant.done` 1.13s；模拟首块前失败重试时文字→首段 1.28s、日志两次 `第 1/2 次失败…立即重试`。代价：若 LLM 在句中无标点停顿超过 0.9s，残余会先切出一段单独合成（多一次段间衔接，但文本不丢、不重复）；Safari 仍按既有策略等整句落盘（短句多约 0.2–0.3s）。**剩余优化**：gateway `auto_tts` 每轮重复合成 2–3.5s 未动，需改 `~/.hermes/gateway_voice_mode.json` 并重启 gateway，待用户决定。
+- 自动化：`test_tts_stream.py` 2 条重试/超时新测 + 更新降级断言；`test_tts.py` 3 条尾句静默切分新测；非 live 162 + live 9 绿、Node 57/57。

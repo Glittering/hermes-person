@@ -499,3 +499,29 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - **诊断日志实拍**（`/tmp/hermes-person-run.log`，新 server）：`02:22:00 INFO ws voice.start mime=audio/wav`、`voice.end mime=audio/wav bytes=118828`、`02:22:01 INFO STT ok 1139ms chars=2`、`02:22:09 INFO ws playback.done run_id=run_c431…`；插话场景 `02:22:31 INFO ws stop`、`voice.end bytes=286764`、`STT ok 639ms chars=10`、`playback.done run_id=run_9902…`。
 
 **结论：P4.3 PASS**（红测 `41debf0` → 实现 `1a9afa8`；非 live 157 + live 9 绿、Node 57/57；真实 Chromium：约 0.52s「你好」可自动提交并经真实 STT 1.14s 回复、电平峰值 1.0、标题 `[连续]/[听你说]` 切换、0.28s 短句提示、吞 `voice.end` 1s 看门狗提示并恢复、安静回声 0 误打断、大声插话仍打断并接新回复、0 JS 报错；诊断日志实拍落地）。新增 D16。
+
+
+## P4.4 语音首声提速：edge_tts 首块前快速重试 + 残尾静默提前切分（2027-01-01）
+
+**背景/取证**：用户反馈「语音反应又特别慢了，字都出来好一会了才有声音」。查 `/tmp/hermes-person-run.log`（备份 `/tmp/hermes-person-run.log.pre-p44`）与 `~/.hermes/logs/agent.log`：
+- 14:21:05 一轮连续语音：`response ready` 14:21:09.160（模型 TTFB 约 3.7s，整段文本一次性输出）→ 文字立即显示；我们的 `_RunTTS` 对首句「您好！」流式调用 edge_tts 报 `NoAudioReceived` → 降级 `command` 模板（新起 Python 进程跑 `tts_cute_voice.sh` 再调一次 edge_tts CLI）→ 缓存「您好！」mtime 14:21:14（1.344s / 8064B），首次出声约 **14:21:14.2，文字→首声约 5.1s**。第二轮同样回复仅约 0.7s；edge_tts 直连压测（单句首块 0.92–1.10s、4 并发 1.04–2.06s、8 并发×3 轮 24/24 成功）说明 `NoAudioReceived` 是偶发，但一旦命中，现有 CLI 降级代价很高。
+- 两个结构性拖尾：① Hermes gateway `~/.hermes/config.yaml` 的 `voice.auto_tts: true` 在每轮 API 回复后仍做一遍重复语音合成（日志 `tools.tts_tool: Generating speech with command TTS provider 'cute'...`，每轮 2–3.5s，产物因 `send_voice fallback: native audio send unavailable` 被丢弃），与我们的 TTS 争用 edge_tts，并把 SSE `run.completed` 拖后约 2.0–3.2s（SSE 直探：`message.delta` +3.78s，`run.completed` +5.84s）；② 我们的 `_RunTTS` 只在 `run.completed` 才 `flush()` 无终止符残尾（如「~」结尾），于是最后一句要等 gateway 自动语音跑完才开始合成。API 发 `/voice off` 不被当命令处理（只得到文字回复），gateway 进程 PID 30274 未重启、本轮未改其配置。
+
+**实现**（`app/tts.py`、`app/server.py`）：
+- `EDGE_FIRST_CHUNK_TIMEOUT_S = 3.0`、`EDGE_RETRY_ATTEMPTS = 2`；新增 `_iter_edge_audio_retry()` 包装模块级 `_iter_edge_audio`（保持可 monkeypatch）：单次尝试仅在「尚未产出任何音频块」前套 `asyncio.timeout(3.0)`；首块前失败（`NoAudioReceived`/网络错误/首块超时）进程内立即重试一次（间隔 0.02s），两次都失败才抛最后一次异常交给 `_run_stream_job` 原有 command 模板降级；已产出音频块后失败不重试（避免重复音频）；`aclose()` 收尾、`CancelledError` 原样上抛。
+- `TAIL_IDLE_S = 0.9`；`IncrementalSplitter` 新增 `tail_idle_s` 参数：`idle_remaining()` 同时考虑软停顿 idle（前缀 ≥ `min_len` 且 `idle_s` 到点）与尾句静默窗口（缓冲非空白且 `last_delta + tail_idle_s` 到点）取最早；`tick()` 到点且软停顿候选满足时仍优先走原软停顿切分（保留整句语调），否则 `flush()` 整段残尾提前合成。`_RunTTS.TAIL_IDLE_S` 透传，`flush()` 仍在 `run.completed` 兜底。
+
+**自动化测试**（红测 `fc4aef2` → 实现 `7618aa6`）：
+- `test_tts_stream.py`：改既有降级用例断言 edge 先被调 2 次再降级；新增 `test_start_stream_retries_edge_once_before_command_fallback`（首次 `RuntimeError("NoAudioReceived")` → 第二次成功，command 0 次，缓存字节正确）、`test_start_stream_retries_edge_after_first_chunk_timeout`（`EDGE_FIRST_CHUNK_TIMEOUT_S=0.05`、首次卡 5s → 0.05s 触发重试，总耗时 <1s，command 0 次）。
+- `test_tts.py`：5 个既有 idle 测试显式 `tail_idle_s=10**9` 保留原意；新增 3 条——无软停顿残尾「心情自然美美的~」静默 0.9s 切出且 `flush()` 空；新 delta 重置静默计时；软停顿 idle（0.8s）仍先于尾句窗口（0.9s）按软停顿切分。
+- 结果：非 live **162 passed, 9 deselected**（7.68s）；live **9 passed**（32.79s）；Node 6 文件 **57/57**（0 fail）。
+
+**隔离实例真机时序实测**（8791 `/tmp/hp_latency_srv.py`，会话 `hp-latency-test-0101`，真实 Hermes Gateway + 真实 edge_tts + 真实 8790 同代码；探针 `/tmp/hp_latency_probe.py`，同轮测 Safari/Chrome UA `/api/tts/stream`）：
+- 轮 A「请用一句简短的话回复我，句尾带上波浪号~」：首 delta +2.77s「既然关了语音，那我就用文字和你聊，哈~」→ seq0「既然关了语音，」+4.00s（**文字→首段 1.23s**）→ `assistant.done` +4.69s → seq1「那我就用文字和你聊，哈~」+5.14s；Safari 首段 req +4.00s / hdr +4.25s。
+- 轮 B「再简短说一句，也带波浪号~」：首 delta +3.31s「好啦~」→ seq0 +5.22s（**文字→首段 1.91s**，含 0.9s 静默窗口 + 短句合成约 1.0s）→ `assistant.done` +5.27s；seq0 早于 `run.completed` 0.05s 发出，证明无软停顿残尾不再等 gateway（旧逻辑只能等 done 后才开始合成）。
+- 轮 C「现在几点了？用一句很短的话回答，句尾带波浪号~」（带工具调用）：首 delta +4.23s「现在14点30分呢~」→ seq0 +6.27s（文字→首段 2.04s）→ `assistant.done` +7.40s，seq0 比 done 早 1.13s（旧路径要等 done 才开始合成，会再晚约 1.0–1.2s）。
+- **retry 端到端模拟**（`/tmp/hp_retry_srv.py`：monkeypatch 每个文本首次 `_iter_edge_audio` 立刻抛 `NoAudioReceived`，第二次走真实 edge_tts；日志出现两条 `edge_tts 流式第 1/2 次失败（RuntimeError: NoAudioReceived: No audio was received.），立即重试`）：首 delta +2.98s「你今日状态好好，特别会聊天呢~」→ seq0 +4.26s（**文字→首段 1.28s**，含首次失败重试）、Safari 首音频 +4.55s → `assistant.done` +4.92s → 残尾 seq1「特别会聊天呢~」+5.01s；对照旧 CLI 降级路径（14:21 现场约 4.7s）单次瞬时失败不再拖出秒级空窗。说明：该模拟只替代首次失败注入，其余网关/edge_tts/流式接口/前端拉流全为真实链路。
+
+**服务重启**：旧 8790（PID 93965）`kill` 后未退出、新进程绑定失败（`Errno 48`），`kill -9` 后重启成功（新 PID 43181，`/tmp/hermes-person-run.log`：`Uvicorn running on http://127.0.0.1:8790`、Safari 旧页面自动重连 `WebSocket /ws accepted`、`STT warm-up done in 996ms`）。8791 隔离实例已清理。
+
+**结论：P4.4 PASS**（红测 `fc4aef2` → 实现 `7618aa6`；非 live 162 + live 9 绿、Node 57/57；隔离真机实测文字→首段 1.23–1.28s、残尾在 `run.completed` 前发出、模拟首块前 `NoAudioReceived` 时 1.28s 恢复首声）。**仍未动 gateway 的重复 auto-TTS**（`voice.auto_tts: true` 每轮 2–3.5s 且拖后 `run.completed`）；如后续授权把 `gateway_voice_mode.json` 增加 `api_server:hermes-person-web: off` 并重启 gateway，可再省掉每轮重复合成与 edge_tts 争用。新增 D17。
