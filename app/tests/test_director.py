@@ -33,7 +33,7 @@ def test_chat_start_triggers_thinking_and_think_act():
     msgs = d.on_chat("你好")
     assert msgs == [
         {"type": "status", "state": "thinking", "run_id": None},
-        {"type": "rig", "cmd": {"act": "think"}},
+        {"type": "rig", "cmd": {"act": "think", "emote": "thinking"}},
     ]
     assert d.state == "thinking"
 
@@ -50,8 +50,9 @@ def test_delta_speaking_once_then_completed_sequence():
     # run.started（实测流里没有）不产生重复消息
     assert d.on_frame({"event": "run.started", "run_id": "r1"}) == []
     m = d.on_frame({"event": "run.completed", "run_id": "r1", "output": "你好呀，今天"})
+    # 无模型 emote 标签：服务端语义兜底给“微笑+点头”，本轮已有 act 则不再补收尾 nod
     assert m == [
-        {"type": "rig", "cmd": {"act": "nod"}},
+        {"type": "rig", "cmd": {"emote": "smile", "act": "nod"}},
         {"type": "assistant.done", "text": "你好呀，今天"},
         {"type": "status", "state": "idle", "run_id": "r1"},
     ]
@@ -98,10 +99,10 @@ def test_unclosed_tail_flushed_at_stream_end():
     m1 = d.on_frame({"event": "message.delta", "delta": "前缀 [emo"})
     assert deltas(m1) == "前缀 "
     m2 = d.on_frame({"event": "run.completed", "run_id": "r1"})
-    # 流终 flush 的残尾先作为 delta 吐出，再 nod / done / idle
-    assert types(m2) == ["assistant.delta", "rig", "assistant.done", "status"]
+    # 流终 flush 的残尾先作为 delta 吐出，再补默认微笑 / nod / done / idle
+    assert types(m2) == ["assistant.delta", "rig", "rig", "assistant.done", "status"]
     assert m2[0]["delta"] == "[emo"
-    assert m2[2]["text"] == "前缀 [emo"
+    assert m2[3]["text"] == "前缀 [emo"
 
 
 def test_long_unclosed_or_long_value_released_as_text():
@@ -255,7 +256,11 @@ def test_tts_enabled_waits_for_playback_done():
     d.note_tts_segment()
     d.on_frame({"event": "message.delta", "delta": "第一句。第二句。"})
     m = d.on_frame({"event": "run.completed", "run_id": "r1"})
-    assert m == [{"type": "assistant.done", "text": "第一句。第二句。"}]  # 不立刻 nod/idle
+    # 中性文本流终补默认微笑底色；不立刻 nod/idle
+    assert m == [
+        {"type": "rig", "cmd": {"emote": "smile"}},
+        {"type": "assistant.done", "text": "第一句。第二句。"},
+    ]
     assert d.state == "speaking"
 
     assert d.on_playback_done("other_run") == []   # 非本轮忽略
@@ -274,3 +279,72 @@ def test_tts_enabled_without_segments_finishes_immediately():
     d.set_run_id("r1")
     m = d.on_frame({"event": "run.completed", "run_id": "r1"})
     assert types(m) == ["rig", "assistant.done", "status"]
+
+
+# ---------------------------------------------------------------- P5.2 服务端语义兜底
+
+def test_fallback_fills_missing_model_tags_on_first_sentence():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta", "delta": "我的眼角有点热，主人你别哭呀。"})
+    assert types(m) == ["status", "assistant.delta", "rig"]
+    assert rigs(m) == [{"emote": "sad", "act": "shake", "fx": "sweat"}]
+    # 后续句子不再重复发兜底表演
+    assert rigs(d.on_frame({"event": "message.delta", "delta": "我会陪着你的。"})) == []
+    done = d.on_frame({"event": "run.completed", "run_id": "r1"})
+    assert rigs(done) == [{"act": "nod"}]
+    assert done[-1] == {"type": "status", "state": "idle", "run_id": "r1"}
+
+
+def test_fallback_waits_until_sentence_end_or_16_chars():
+    d = started_director()
+    assert rigs(d.on_frame({"event": "message.delta", "delta": "我的眼角"})) == []
+    assert rigs(d.on_frame({"event": "message.delta", "delta": "有点热"})) == []
+    m = d.on_frame({"event": "message.delta", "delta": "，真的好难过。"})
+    assert rigs(m) == [{"emote": "sad", "act": "lean", "fx": "sweat"}]
+
+
+def test_explicit_emote_blocks_semantic_fallback():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta", "delta": "[emote:smile] 我的眼角有点热，主人你别哭呀。"})
+    assert rigs(m) == [{"emote": "smile"}]
+    done = d.on_frame({"event": "run.completed", "run_id": "r1"})
+    assert rigs(done) == [{"act": "nod"}]       # 模型显式 emote 优先，不被 sad 兜底覆盖
+
+
+def test_invalid_emote_aliases_question_and_think_are_normalized():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta", "delta": "[emote:question] 你好呀。"})
+    assert rigs(m) == [{"emote": "thinking"}]    # 别名转成合法 thinking，且视为已有显式 emote
+    d.on_frame({"event": "run.completed", "run_id": "r1"})
+
+    d2 = started_director()
+    m2 = d2.on_frame({"event": "message.delta", "delta": "[emote:think] 你好呀。"})
+    assert rigs(m2) == [{"emote": "thinking"}]
+
+
+def test_explicit_act_without_emote_gets_fallback_emote_only():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta", "delta": "[act:bounce] 好呀！"})
+    assert rigs(m) == [{"act": "bounce"}, {"emote": "happy"}]   # act 已被模型用掉，不再补 act/fx
+
+
+def test_neutral_reply_gets_default_smile_at_completion():
+    d = started_director()
+    assert rigs(d.on_frame({"event": "message.delta", "delta": "今天周五，多云转晴。"})) == []
+    m = d.on_frame({"event": "run.completed", "run_id": "r1"})
+    assert rigs(m) == [{"emote": "smile"}, {"act": "nod"}]
+
+
+def test_short_reply_fallback_at_completion_skips_duplicate_nod():
+    d = started_director()
+    assert rigs(d.on_frame({"event": "message.delta", "delta": "好的"})) == []
+    m = d.on_frame({"event": "run.completed", "run_id": "r1"})
+    assert rigs(m) == [{"emote": "smile", "act": "nod"}]        # 兜底已含 nod，不立刻再 nod 一次
+    assert types(m) == ["rig", "assistant.done", "status"]
+
+
+def test_fallback_triggers_at_16_chars_without_sentence_end():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta", "delta": "今天心情真的超级特别开心呀好想和你分享"})
+    assert len(d.text) == 20
+    assert rigs(m) == [{"emote": "happy", "act": "bounce"}]
