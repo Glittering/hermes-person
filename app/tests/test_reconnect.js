@@ -135,7 +135,9 @@ test('heartbeat 默认配置 15s 探活 / 5s 超时，非法配置回退默认',
   });
   hb.start();
   assert.deepEqual(pings, [1]);                 // 建连后立即探活
-  T.tick(14999);
+  T.tick(100);
+  hb.onSeen();                                  // 服务端 hello.ok / pong 到达，首轮探活通过
+  T.tick(14899);
   assert.deepEqual(pings, [1]);
   T.tick(1);                                    // 15s 到：第二次探活
   assert.deepEqual(pings, [1, 2]);
