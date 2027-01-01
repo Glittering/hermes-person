@@ -145,6 +145,7 @@ def test_ws_approval_request_respond_resolved_and_continue(monkeypatch):
                                   "execution_generation": 2}]
         types = [m["type"] for m in tail]
         assert tail[0] == {"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "once"}
+        assert tail[1] == {"type": "rig", "cmd": {"act": "nod"}}   # P5.3：允许后点头确认
         res_i = 0
         tool_i = next(i for i, m in enumerate(tail) if m["type"] == "tool" and m.get("phase") == "completed")
         assert res_i < tool_i, "resolved 应先于 run 继续执行后的 tool.completed 发出"
@@ -188,6 +189,7 @@ def test_ws_approval_invalid_choice_and_wrong_request_id(monkeypatch):
         ws.send_json({"type": "approval.respond", "request_id": "p1", "choice": "deny"})
         tail = recv_until(ws, lambda ms: any(m.get("type") == "status" and m.get("state") == "idle" for m in ms))
         assert tail[0] == {"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "deny"}
+        assert tail[1] == {"type": "rig", "cmd": {"act": "shake"}}   # P5.3：拒绝后摇头
         assert len(resolve_calls) == 1 and resolve_calls[0]["choice"] == "deny"
 
 

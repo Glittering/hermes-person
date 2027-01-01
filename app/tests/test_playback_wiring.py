@@ -39,3 +39,17 @@ def test_app_js_has_interrupt_fade_and_configurable_playback():
     assert "pauses:" in js and "trim:" in js
     # 停止时不再立即 stop(0)+disconnect，而是排到淡出之后
     assert "src.stop(now + fadeS" in js or "src.stop(t + fadeS" in js
+
+
+def test_playback_start_applies_segment_micro_beat():
+    """P5.3：播放引擎/降级 audio 在该段真正开播时应用 tts.segment.micro。"""
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "onPlayStart: function (seg)" in js
+    assert "seg.micro" in js
+    assert "rig.apply({ micro: seg.micro })" in js
+    # 旧 <audio> 降级路径同样在 onplay 时触发
+    assert "audio.onplay" in js and js.count("seg.micro") >= 2
+    rig = (STATIC / "rig.js").read_text(encoding="utf-8")
+    assert "const MICRO" in rig
+    assert "function playMicro" in rig
+    assert "cmd.micro" in rig

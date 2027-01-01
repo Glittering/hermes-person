@@ -2,7 +2,7 @@
 import pytest
 
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS
-from app.stage_rules import classify_performance
+from app.stage_rules import classify_performance, pick_micro
 
 
 @pytest.mark.parametrize(
@@ -75,3 +75,35 @@ def test_comfort_reply_beats_greeting_happy_word():
     # 不能因为“好呀”判成开心蹦跳，应识别成安慰（难过底色 + 凑近）
     plan = classify_performance("好呀，主人，靠一靠～我在这儿。")
     assert plan == {"emote": "sad", "act": "lean"}
+
+
+# ---------------------------------------------------------------- P5.3 句级微动作
+
+@pytest.mark.parametrize(
+    ("seq", "text", "emote", "want"),
+    [
+        (0, "你想继续吗？", "thinking", None),      # 首段由整轮主表演负责
+        (1, "", "happy", None),
+        (1, "嗯", "happy", None),
+        (1, "晚安，做个好梦。", "sleepy", None),    # 困倦时不做轻快小动作
+        (1, "你想继续吗？", "thinking", "tilt"),
+        (1, "好不好？", "sad", "tilt"),             # 疑问语气优先于情绪
+        (1, "我会一直陪着你。", "sad", "nod"),
+        (2, "太好了！", "happy", "nod"),
+        (1, "人家害羞啦。", "shy", "tilt"),
+        (2, "哼，不理你了！", "angry", "nod"),
+        (1, "今天周五，多云转晴。", None, "nod"),
+        (2, "明天也是周末。", None, "tilt"),
+        (3, "后天还能休息。", None, "sway"),
+        (4, "大后天也轻松。", None, "nod"),
+    ],
+)
+def test_pick_micro_actions(seq, text, emote, want):
+    assert pick_micro(seq, text, emote) == want
+
+
+def test_pick_micro_outputs_are_known_whitelist():
+    for seq in range(0, 8):
+        for text in ("你想继续吗？", "太好了！", "我会一直陪着你。", "今天周五。"):
+            v = pick_micro(seq, text, None)
+            assert v in (None, "nod", "tilt", "sway")

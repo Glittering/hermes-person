@@ -323,3 +323,26 @@ def test_ws_empty_chat_ignored(monkeypatch):
         msg = ws.receive_json()
         assert msg["type"] == "hello.ok"   # 空 chat 无任何回复，下一条就是 hello.ok
         assert calls == []
+
+
+def test_ws_tts_second_segment_carries_micro_beat(monkeypatch):
+    """P5.3：多句回复的第 2 段 tts.segment 带轻量 micro 指令，首段不带。"""
+    script = {
+        "run_m": [
+            {"event": "message.delta", "run_id": "run_m", "delta": "我会一直陪着你。你想继续吗？", "_seq": 1},
+            {"event": "run.completed", "run_id": "run_m", "_seq": 2},
+        ]
+    }
+    synth_calls = []
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_m"], synth_calls=synth_calls)
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "安慰我"})
+        msgs = recv_until(ws, lambda ms: any(m.get("type") == "assistant.done" for m in ms)
+                          and sum(1 for m in ms if m["type"] == "tts.segment") >= 2)
+        segs = [m for m in msgs if m["type"] == "tts.segment"]
+
+    assert [s["seq"] for s in segs] == [0, 1]
+    assert [s["text"] for s in segs] == ["我会一直陪着你。", "你想继续吗？"]
+    assert "micro" not in segs[0]
+    assert segs[1].get("micro") == "tilt"

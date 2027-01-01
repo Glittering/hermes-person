@@ -157,8 +157,12 @@ def test_approval_resolved_and_dedupe_sse_frame():
     d = started()
     d.on_frame(approval_frame())
     m = d.on_approval_resolved("p1", "once")
-    assert m == [{"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "once"}]
+    assert m == [
+        {"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "once"},
+        {"type": "rig", "cmd": {"act": "nod"}},       # P5.3：同意 → 轻点头确认
+    ]
     assert d.approval_request_id is None
+    assert d._last_act == "nod"
     # Hermes SSE 随后推来的 approval.responded 与本地 resolved 重复 → 不再发
     assert d.on_frame({"event": "approval.responded", "run_id": "r1", "action": "SELECT", "choice": "once"}) == []
     # 第二次本地 resolved 也去重
@@ -167,8 +171,26 @@ def test_approval_resolved_and_dedupe_sse_frame():
     # 非本客户端处理（比如别处/超时）的 approval.responded 仍能关闭审批条
     d.on_frame(approval_frame(request_id=None, prompt_id="p3", kind="approval"))
     m2 = d.on_frame({"event": "approval.responded", "run_id": "r1", "request_id": "p3", "choice": "deny"})
-    assert m2 == [{"type": "approval", "phase": "resolved", "request_id": "p3", "choice": "deny"}]
+    assert m2 == [
+        {"type": "approval", "phase": "resolved", "request_id": "p3", "choice": "deny"},
+        {"type": "rig", "cmd": {"act": "shake"}},     # P5.3：拒绝/超时 → 摇头
+    ]
     assert d.approval_request_id is None
+
+
+def test_approval_resolved_rig_reacts_by_choice():
+    allowed = Director().on_approval_resolved("p1", "once")
+    assert allowed == [
+        {"type": "approval", "phase": "resolved", "request_id": "p1", "choice": "once"},
+        {"type": "rig", "cmd": {"act": "nod"}},
+    ]
+    denied = Director().on_approval_resolved("p2", "deny")
+    assert denied == [
+        {"type": "approval", "phase": "resolved", "request_id": "p2", "choice": "deny"},
+        {"type": "rig", "cmd": {"act": "shake"}},
+    ]
+    other = Director().on_approval_resolved("p3", "timeout")
+    assert other == [{"type": "approval", "phase": "resolved", "request_id": "p3", "choice": "timeout"}]
 
 
 def test_approval_pending_closed_on_stop_and_reset_on_new_chat():

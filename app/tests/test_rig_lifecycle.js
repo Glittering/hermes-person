@@ -74,6 +74,11 @@ function loadRig() {
   exprKeys.forEach((k) => { heads[k] = makeEl({ dataset: { expr: k } }); });
   const motion = makeEl();
   const headWrap = makeEl();
+  const animCalls = [];
+  headWrap.animate = function (frames, opts) {
+    animCalls.push({ frames, opts });
+    return { cancel() {} };
+  };
   const fxLayer = makeEl();
   const stage = {
     querySelectorAll(sel) { return sel === '.head' ? exprKeys.map((k) => heads[k]) : []; },
@@ -120,6 +125,7 @@ function loadRig() {
     emoteText: () => statusEmote.textContent,
     actText: () => statusAct.textContent,
     statusPill,
+    animCalls,
   };
 }
 
@@ -177,4 +183,41 @@ test('P5.1 动作进行中收到 emote-only 指令：表情更新，动作仍正
   advance(1010);
   assert.equal(actText(), '头部 -10°');             // 动作没有因为 emote-only 卡死
   assert.equal(emoteText(), '惊讶 surprised');       // 收尾回到新的底色
+});
+
+test('P5.3 micro 轻量动作不改变表情/动作状态，主动作期间跳过', () => {
+  const { rig, advance, emoteText, actText, animCalls } = loadRig();
+  rig.apply({ emote: 'sad' });
+  const n0 = animCalls.length;
+  assert.equal(rig.apply({ micro: 'nod' }), true);
+  assert.equal(animCalls.length, n0 + 1);
+  assert.equal(animCalls[n0].opts.duration, 320);
+  assert.equal(emoteText(), '难过 sad');
+  assert.equal(actText(), '头部 -10°');
+
+  // 主动作进行中不做 micro，避免和主表演抢头部骨骼
+  rig.apply({ act: 'nod' });
+  const n1 = animCalls.length;
+  assert.equal(actText(), '动作：点头');
+  assert.equal(rig.apply({ micro: 'tilt' }), true);
+  assert.equal(animCalls.length, n1);
+  assert.equal(emoteText(), '难过 sad');
+
+  // 主动作结束后恢复 micro
+  advance(960);
+  assert.equal(actText(), '头部 -10°');
+  assert.equal(rig.apply({ micro: 'tilt' }), true);
+  assert.equal(animCalls.length, n1 + 1);
+  assert.equal(animCalls[n1].opts.duration, 460);
+  assert.equal(emoteText(), '难过 sad');
+  assert.equal(actText(), '头部 -10°');
+});
+
+test('P5.3 未知 micro 忽略，不改变状态也不抛错', () => {
+  const { rig, emoteText, actText, animCalls } = loadRig();
+  const n0 = animCalls.length;
+  assert.equal(rig.apply({ micro: 'bounce' }), true);
+  assert.equal(animCalls.length, n0);
+  assert.equal(emoteText(), '微笑 smile');
+  assert.equal(actText(), '头部 -10°');
 });

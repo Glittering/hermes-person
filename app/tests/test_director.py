@@ -367,3 +367,75 @@ def test_fallback_triggers_at_16_chars_without_sentence_end():
     m = d.on_frame({"event": "message.delta", "delta": "今天心情真的超级特别开心呀好想和你分享"})
     assert len(d.text) == 19
     assert rigs(m) == [{"emote": "happy", "act": "bounce"}]
+
+
+# ---------------------------------------------------------------- P5.3 跨轮 mood / 句级微动作
+
+def _reply(d, run_id, text):
+    """在同一位 Director 上跑一轮文字回复，返回全部 rig 指令（不启用 TTS）。"""
+    out = d.on_chat("继续")
+    d.set_run_id(run_id)
+    out += d.on_frame({"event": "message.delta", "run_id": run_id, "delta": text})
+    out += d.on_frame({"event": "run.completed", "run_id": run_id})
+    return rigs(out)
+
+
+def test_mood_carries_into_next_neutral_reply_then_decays():
+    d = Director()
+    r1 = _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
+    assert {"emote": "sad"} in r1 and d._mood == "sad" and d._mood_left == 2
+
+    # 下一轮中性内容：不立刻切回微笑，而是延续上一轮难过底色
+    r2 = _reply(d, "r2", "今天周五，多云转晴。")
+    assert {"emote": "sad"} in r2
+    assert {"emote": "smile"} not in r2
+    assert d._mood == "sad" and d._mood_left == 1
+
+    # 第二个中性回合仍保留短暂余韵，随后衰减
+    r3 = _reply(d, "r3", "明天也是周末。")
+    assert {"emote": "sad"} in r3
+    assert d._mood is None and d._mood_left == 0
+
+    # 余韵用尽后回到默认微笑
+    r4 = _reply(d, "r4", "后天也轻松。")
+    assert {"emote": "smile"} in r4
+    assert {"emote": "sad"} not in r4
+
+
+def test_new_strong_emotion_replaces_carried_mood():
+    d = Director()
+    _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
+    assert d._mood == "sad"
+    r2 = _reply(d, "r2", "哈哈，笑得我也跟着乐起来了～")
+    assert {"emote": "happy"} in r2
+    assert d._mood == "happy" and d._mood_left == 2
+    r3 = _reply(d, "r3", "今天周五，多云转晴。")
+    assert {"emote": "happy"} in r3
+    assert {"emote": "smile"} not in r3
+
+
+def test_mood_survives_thinking_phase_and_stop_does_not_set_mood():
+    d = Director()
+    _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
+    d.on_chat("继续")
+    assert d._mood == "sad" and d._mood_left == 2   # 新一轮思考不清空 mood
+    d.set_run_id("r2")
+    d.on_stop()
+    assert d._mood == "sad" and d._mood_left == 2   # stop 不写入新 mood / 不消耗余韵
+    r3 = _reply(d, "r3", "今天周五，多云转晴。")
+    assert {"emote": "sad"} in r3
+
+
+def test_micro_for_segment_uses_seq_text_and_current_emote():
+    d = started_director()
+    assert d.micro_for_segment(0, "我会一直陪着你。") is None
+    assert d.micro_for_segment(1, "你想继续吗？") == "tilt"
+    # 喂入难过语义后，后续陈述句用轻点头安抚
+    d.on_frame({"event": "message.delta", "delta": "我的眼角有点热，主人你别哭呀。"})
+    assert d.micro_for_segment(1, "我会一直陪着你。") == "nod"
+    assert d.micro_for_segment(2, "你先别难过。") == "nod"
+    # 非难过中性文本按 seq 轮换
+    d2 = started_director()
+    assert [d2.micro_for_segment(i, "今天周五，多云转晴。") for i in (1, 2, 3, 4)] == [
+        "nod", "tilt", "sway", "nod",
+    ]
