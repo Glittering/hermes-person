@@ -72,6 +72,58 @@ def test_ignored_event_types_produce_nothing():
         assert d.on_frame({"event": name, "run_id": "r1"}) == []
 
 
+# ---------------------------------------------------------------- P6.1 剧本锚点
+
+def test_script_cues_anchor_to_clean_text_offsets():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta",
+                    "delta": "[emote:sad][act:lean]委屈就说给我听，[emote:shy]我先不急着哭。"})
+    assert deltas(m) == "委屈就说给我听，我先不急着哭。"
+    assert d.cues == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 0},
+        {"kind": "emote", "value": "shy", "offset": 8},
+    ]
+
+
+def test_script_cues_skip_space_normalize_alias_and_drop_invalid(caplog):
+    d = started_director()
+    with caplog.at_level(logging.WARNING, logger="hermes_person.director"):
+        m = d.on_frame({"event": "message.delta",
+                        "delta": "好呀，[emote:question] 我想想 [act:fly][emote:nope] 嗯"})
+    assert deltas(m) == "好呀， 我想想  嗯"
+    # 别名归一为合法 emote；标签后的前导空格不算锚点，偏移指向真正开始的「我」
+    assert d.cues == [{"kind": "emote", "value": "thinking", "offset": 4}]
+    assert any("fly" in r.message or "nope" in r.message for r in caplog.records)
+
+
+def test_script_cues_only_keep_accepted_tags_and_reset_each_turn():
+    d = started_director()
+    d.on_frame({"event": "message.delta", "delta": "[act:nod]你好 [act:sway]再见"})
+    assert d.cues == [{"kind": "act", "value": "nod", "offset": 0}]  # 单轮只采纳第一个 act
+
+    d.on_chat("下一轮")
+    assert d.cues == []
+    d.on_frame({"event": "run.completed"})  # 上一轮的流终帧不影响新一轮
+    d.set_run_id("r2")
+    msgs = d.on_frame({"event": "message.delta", "delta": "收到。"})
+    msgs += d.on_frame({"event": "run.completed", "run_id": "r2"})
+    done = next(m for m in msgs if m["type"] == "assistant.done")
+    assert "cues" not in done            # 本轮没有剧本标签：不改变原 done 协议
+
+
+def test_done_message_carries_script_cue_timeline():
+    d = started_director()
+    d.on_frame({"event": "message.delta", "delta": "[emote:sad]别难过，[act:lean]我陪着你。"})
+    msgs = d.on_frame({"event": "run.completed", "run_id": "r1"})
+    done = next(m for m in msgs if m["type"] == "assistant.done")
+    assert done["text"] == "别难过，我陪着你。"
+    assert done["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 4},
+    ]
+
+
 # ---------------------------------------------------------------- 标签剥离
 
 def test_inline_tags_become_rig_messages_and_strip_from_text():

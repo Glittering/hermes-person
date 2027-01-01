@@ -17,7 +17,8 @@ from app.server import app
 # ---------------------------------------------------------------- 单测：STAGE_INSTRUCTIONS 契约
 
 def test_stage_instructions_contract():
-    assert len(STAGE_INSTRUCTIONS) <= 300, f"STAGE_INSTRUCTIONS 过长: {len(STAGE_INSTRUCTIONS)}"
+    # P6.1：提示词升级为「带锚点的表演剧本」；白名单与隐藏/朗读契约不变
+    assert len(STAGE_INSTRUCTIONS) <= 600, f"STAGE_INSTRUCTIONS 过长: {len(STAGE_INSTRUCTIONS)}"
     for token in MODEL_EMOTIONS + ACTIONS + FX:
         assert token in STAGE_INSTRUCTIONS, f"缺白名单项: {token}"
     assert f"{TILT['min']}~{TILT['max']}" in STAGE_INSTRUCTIONS
@@ -26,6 +27,12 @@ def test_stage_instructions_contract():
         assert marker in STAGE_INSTRUCTIONS
     assert "隐藏" in STAGE_INSTRUCTIONS and "朗读" in STAGE_INSTRUCTIONS
     assert "最多" in STAGE_INSTRUCTIONS and "不确定" in STAGE_INSTRUCTIONS
+    # 剧本化要求：紧贴触发词之前、不要堆在开头，并给出内联示例
+    assert "剧本" in STAGE_INSTRUCTIONS and "舞台指示" in STAGE_INSTRUCTIONS
+    assert "紧贴" in STAGE_INSTRUCTIONS and "之前" in STAGE_INSTRUCTIONS
+    assert "不要全堆在开头" in STAGE_INSTRUCTIONS
+    assert "[emote:sad]" in STAGE_INSTRUCTIONS and "[act:lean]" in STAGE_INSTRUCTIONS
+    assert "每句最多" in STAGE_INSTRUCTIONS
 
 
 # ---------------------------------------------------------------- 单测：标签清洗（计划里的那一条）
@@ -113,6 +120,11 @@ def test_ws_passes_stage_instructions_and_strips_tags_from_tts(monkeypatch, tmp_
     assert deltas == "人家害羞啦。"
     done = next(m for m in msgs if m["type"] == "assistant.done")
     assert done["text"] == "人家害羞啦。"
+    # P6.1：assistant.done 携带本轮剧本锚点时间表（模型显式标签按干净正文偏移记录）
+    assert done["cues"] == [
+        {"kind": "emote", "value": "shy", "offset": 0},
+        {"kind": "act", "value": "shy", "offset": 0},
+    ]
     segs = [m for m in msgs if m["type"] == "tts.segment"]
     assert [s["text"] for s in segs] == ["人家害羞啦。"]       # 朗读文本无标签残留
     assert synth_calls == ["人家害羞啦。"]
