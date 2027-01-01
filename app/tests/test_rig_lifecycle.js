@@ -302,6 +302,9 @@ test('P6.10 待机静养：说话中与停声后都不再自动播放整头动�
 
 test('P6.5 呼吸按表情调节节奏与幅度（CSS 变量）', () => {
   const { rig, rootStyleProps } = loadRig();
+  assert.equal(rootStyleProps['--breath-dur'], '5.0s');
+  assert.equal(rootStyleProps['--breath-y'], '-2.8px');
+  rig.apply({ emote: 'smile' });
   assert.equal(rootStyleProps['--breath-dur'], '4.8s');
   assert.equal(rootStyleProps['--breath-y'], '-3px');
   rig.apply({ emote: 'sleepy' });
@@ -396,14 +399,16 @@ test('P6.9 眨眼作为叠加层：不撤销底帧、不触发整脸淡出', () 
     if (heads.blink.classList.contains('on')) { blinkSeen = true; break; }
   }
   assert.equal(blinkSeen, true, '应能等到一次眨眼');
-  assert.equal(heads.smile.classList.contains('on'), true, '眨眼时底帧 smile 仍保持 on');
+  assert.equal(heads.neutral.classList.contains('on'), true, '眨眼时底帧 neutral 仍保持 on');
+  assert.equal(heads.smile.classList.contains('on'), false);
   advance(140);
   assert.equal(heads.blink.classList.contains('on'), false);
-  assert.equal(heads.smile.classList.contains('on'), true, '眨眼结束底帧仍保持 smile');
+  assert.equal(heads.neutral.classList.contains('on'), true, '眨眼结束底帧仍保持 neutral');
 });
 
 test('P6.9 表情切换采用叠层交接：新帧淡入、旧帧保留在下方淡出，不直接摘掉旧帧', () => {
   const { rig, heads, advance } = loadRig();
+  rig.apply({ emote: 'smile' });
   rig.apply({ emote: 'sad' });
   assert.equal(heads.sad.classList.contains('on'), true);
   assert.equal(heads.smile.classList.contains('leaving'), true, '旧帧 smile 应保留为 leaving 叠层');
