@@ -334,11 +334,12 @@ def test_ws_empty_chat_ignored(monkeypatch):
         assert calls == []
 
 
-def test_ws_tts_second_segment_carries_micro_beat(monkeypatch):
-    """P5.3：多句回复的第 2 段 tts.segment 带轻量 micro 指令，首段不带。"""
+def test_ws_tts_second_segment_emotion_beat_suppresses_micro(monkeypatch):
+    """P6.3：第二句本地语义从安慰转疑问 → 段内新情绪节拍+锚定动作，且不再叠发 micro。"""
+    text = "我会一直陪着你。你想继续吗？"
     script = {
         "run_m": [
-            {"event": "message.delta", "run_id": "run_m", "delta": "我会一直陪着你。你想继续吗？", "_seq": 1},
+            {"event": "message.delta", "run_id": "run_m", "delta": text, "_seq": 1},
             {"event": "run.completed", "run_id": "run_m", "_seq": 2},
         ]
     }
@@ -350,11 +351,62 @@ def test_ws_tts_second_segment_carries_micro_beat(monkeypatch):
         msgs = recv_until(ws, lambda ms: any(m.get("type") == "assistant.done" for m in ms)
                           and sum(1 for m in ms if m["type"] == "tts.segment") >= 2)
         segs = [m for m in msgs if m["type"] == "tts.segment"]
+        done = next(m for m in msgs if m["type"] == "assistant.done")
 
     assert [s["seq"] for s in segs] == [0, 1]
     assert [s["text"] for s in segs] == ["我会一直陪着你。", "你想继续吗？"]
+    assert segs[0]["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 4},
+    ]
+    assert segs[1]["cues"] == [
+        {"kind": "emote", "value": "thinking", "offset": 0},
+        {"kind": "act", "value": "think", "offset": 4},
+    ]
     assert "micro" not in segs[0]
-    assert segs[1].get("micro") == "tilt"
+    assert "micro" not in segs[1]
+    assert done["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 4},
+        {"kind": "emote", "value": "thinking", "offset": text.index("你想继续")},
+        {"kind": "act", "value": "think", "offset": text.index("吗")},
+    ]
+
+
+def test_ws_tts_multi_sentence_cues_include_local_emotion_beat(monkeypatch):
+    """P6.3：多句回复每段 TTS 的分镜与全局 done 分镜保持一致（含第二句情绪节拍）。"""
+    text = "别哭，我陪着你。周末要不要一起出门？"
+    script = {
+        "run_n": [
+            {"event": "message.delta", "run_id": "run_n", "delta": text, "_seq": 1},
+            {"event": "run.completed", "run_id": "run_n", "_seq": 2},
+        ]
+    }
+    install_fake_runs(monkeypatch, script=script, run_ids=["run_n"])
+
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_json({"type": "chat", "text": "安慰我，再约我出门"})
+        msgs = recv_until(ws, lambda ms: any(m.get("type") == "assistant.done" for m in ms)
+                          and sum(1 for m in ms if m["type"] == "tts.segment") >= 2)
+        segs = [m for m in msgs if m["type"] == "tts.segment"]
+        done = next(m for m in msgs if m["type"] == "assistant.done")
+
+    assert [s["text"] for s in segs] == ["别哭，我陪着你。", "周末要不要一起出门？"]
+    assert segs[0]["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 3},
+    ]
+    assert segs[1]["cues"] == [
+        {"kind": "emote", "value": "thinking", "offset": 0},
+        {"kind": "act", "value": "think", "offset": 2},
+    ]
+    assert "micro" not in segs[1]
+    assert done["cues"] == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 3},
+        {"kind": "emote", "value": "thinking", "offset": text.index("周末")},
+        {"kind": "act", "value": "think", "offset": text.index("要不要")},
+    ]
 
 
 def test_ws_stage_director_cues_are_attached_to_tts_segments(monkeypatch):

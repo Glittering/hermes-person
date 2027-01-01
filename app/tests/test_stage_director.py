@@ -91,6 +91,51 @@ def test_segment_cues_emit_emote_change_when_plan_resolves_later():
     ]
 
 
+def test_build_stage_cues_multi_sentence_emotion_shift():
+    """P6.3：安慰后转成疑问，在一轮分镜里产生第二个情绪节拍与锚定动作。"""
+    text = "别哭，我陪着你。周末要不要一起出门？"
+    cues = build_stage_cues(text, {"emote": "sad", "act": "lean"})
+    assert cues == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": text.index("我陪着你")},
+        {"kind": "emote", "value": "thinking", "offset": text.index("周末")},
+        {"kind": "act", "value": "think", "offset": text.index("要不要")},
+    ]
+
+
+def test_segment_cues_switch_emote_on_later_sentence_beat():
+    """P6.3：TTS 分段与 build_stage_cues 的多拍分镜保持一致。"""
+    d = _started(tts_enabled=True)
+    d.on_frame({"event": "message.delta", "delta": "别哭，我陪着你。周末要不要一起出门？"})
+    assert d.segment_cues(0, "别哭，我陪着你。") == [
+        {"kind": "emote", "value": "sad", "offset": 0},
+        {"kind": "act", "value": "lean", "offset": 3},
+    ]
+    assert d.segment_cues(1, "周末要不要一起出门？") == [
+        {"kind": "emote", "value": "thinking", "offset": 0},
+        {"kind": "act", "value": "think", "offset": 2},
+    ]
+
+
+def test_incomplete_comma_clause_does_not_trigger_local_beat():
+    """半句（逗号结尾）不按本地语义另起节拍，避免“好呀，”把安慰底色抢成开心。"""
+    d = _started(tts_enabled=True)
+    d.on_frame({"event": "message.delta", "delta": "别哭，我陪着你。周末要不要一起出门？"})
+    assert d.segment_cues(0, "别哭，") == [{"kind": "emote", "value": "sad", "offset": 0}]
+    assert d.segment_cues(1, "我陪着你。") == [{"kind": "act", "value": "lean", "offset": 0}]
+    assert d.segment_cues(2, "周末要不要一起出门？") == [
+        {"kind": "emote", "value": "thinking", "offset": 0},
+        {"kind": "act", "value": "think", "offset": 2},
+    ]
+
+
+def test_micro_suppressed_when_segment_has_act_cue():
+    """P6.3：本段已有锚定主动作时分镜不再叠发 micro，避免开播即被主动作打断。"""
+    d = _started(tts_enabled=True)
+    assert d.micro_for_segment(2, "周末要不要出门？", has_act=True) is None
+    assert d.micro_for_segment(2, "周末要不要出门？") == "tilt"
+
+
 def test_tts_enabled_defers_content_rig_and_done_carries_stage_cues():
     d = _started(tts_enabled=True)
     d.note_tts_segment()
@@ -127,6 +172,7 @@ def test_stage_cues_always_use_catalog_whitelist():
         "为什么图书馆里最闹？因为书都太沉了，谁也不想碰。", "你好，主人～", "谢谢你呀。",
         "人家才没有害羞呢……", "哼，不理你了！", "哇，真的吗？好厉害！", "晚安，做个好梦。",
         "额，我无语了。", "让我想想，这是为什么呢？", "今天天气不错。",
+        "加油，你一定可以的！", "我来啦，让我看看～",
     ]
     for s in samples:
         d = _started(tts_enabled=True)

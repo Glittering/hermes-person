@@ -2,7 +2,7 @@
 import pytest
 
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS
-from app.stage_rules import classify_performance, pick_micro
+from app.stage_rules import anchor_for_action, classify_performance, pick_micro
 
 
 @pytest.mark.parametrize(
@@ -24,6 +24,13 @@ from app.stage_rules import classify_performance, pick_micro
         ("晚安，做个好梦。", "sleepy", "doze", None),
         ("额，我无语了。", "speechless", None, "sweat"),
         ("让我想想，这是为什么呢？", "thinking", "think", None),
+        # P6.3：动作库里的 cheer / peek 首次接入服务端语义导演
+        ("加油，你一定可以的！", "happy", "cheer", None),
+        ("我来啦，让我看看～", "smile", "peek", None),
+        # P6.3：否定式安慰边界，不能被“难过/生气/担心”抢成负面或生气
+        ("别难过，我一直都在。", "sad", "lean", None),
+        ("别生气啦，我会陪着你的。", "sad", "lean", None),
+        ("不要担心，慢慢来。", "sad", "lean", None),
     ],
 )
 def test_classify_common_cues(text, emote, act, fx):
@@ -107,3 +114,16 @@ def test_pick_micro_outputs_are_known_whitelist():
         for text in ("你想继续吗？", "太好了！", "我会一直陪着你。", "今天周五。"):
             v = pick_micro(seq, text, None)
             assert v in (None, "nod", "tilt", "sway")
+
+
+# ---------------------------------------------------------------- P6.3 分镜语义与锚点边界
+
+def test_anchor_for_action_does_not_match_inside_yaobuyao_question():
+    """“要不要”是疑问，不是否定劝阻的“不要”。"""
+    assert anchor_for_action("周末要不要出门？", "shake") is None
+    assert anchor_for_action("好吧，不要哭。", "shake") == 3
+
+
+def test_comfort_negation_action_anchors_to_phrase():
+    assert anchor_for_action("别难过，我一直都在。", "lean") == 0
+    assert anchor_for_action("别生气啦，我会陪着你的。", "lean") == 0
