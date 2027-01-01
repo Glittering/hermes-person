@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import logging
 import os
 import shlex
 import time
 import uuid
+import weakref
+from collections import deque
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote
@@ -252,8 +255,8 @@ def _cache_dir(settings: Settings) -> Path:
     return Path(settings.tts_cache_dir)
 
 
-async def _iter_edge_audio(text: str, voice: str):
-    """逐块产出 edge_tts 的音频 byte 块（测试可 monkeypatch 本函数）。"""
+async def _iter_edge_library_audio(text: str, voice: str):
+    """edge_tts 库直连（每次新建 ClientSession + WebSocket，冷启动握手约 0.8s）；作回退通道与 synthesize 路径。"""
     import edge_tts  # 延迟导入：缺库/导入失败时走命令模板降级
 
     comm = edge_tts.Communicate(text, voice)
@@ -262,6 +265,350 @@ async def _iter_edge_audio(text: str, voice: str):
             data = chunk.get("data")
             if data:
                 yield data
+
+
+# ---------------------------------------------------------------- P4.5 Edge TTS 长连接池
+
+EDGE_POOL_IDLE_TARGET = 2             # 常驻预热连接数（覆盖同轮并发 2 路）
+EDGE_POOL_MAX_WARMING = 2             # 后台同时预建上限
+EDGE_POOL_CONNECT_COOLDOWN_S = 2.0    # 预建失败后的冷却，避免断网时反复握手
+EDGE_POOL_STALE_S = 45.0              # 空闲连接超过该秒数：下次用户活动时后台换新（模型思考期间建好）
+EDGE_POOL_CONNECT_TIMEOUT_S = 10
+EDGE_POOL_RECV_TIMEOUT_S = 30
+EDGE_POOL_MAX_TEXT_BYTES = 4000       # 超过单条 SSML 安全上限走 edge_tts 库自带分片
+
+
+@functools.lru_cache(maxsize=1)
+def _edge_proto() -> dict:
+    """加载 edge_tts 协议助手与常量（版本不匹配/缺库时抛异常，由 _iter_edge_audio 回退库）。"""
+    import ssl
+
+    import aiohttp
+    import certifi
+    import edge_tts.communicate as ec
+    from edge_tts.constants import SEC_MS_GEC_VERSION, WSS_HEADERS, WSS_URL
+    from edge_tts.data_classes import TTSConfig
+    from edge_tts.drm import DRM
+
+    return {
+        "aiohttp": aiohttp,
+        "ssl_ctx": ssl.create_default_context(cafile=certifi.where()),
+        "WSS_URL": WSS_URL,
+        "WSS_HEADERS": WSS_HEADERS,
+        "SEC_MS_GEC_VERSION": SEC_MS_GEC_VERSION,
+        "DRM": DRM,
+        "TTSConfig": TTSConfig,
+        "connect_id": ec.connect_id,
+        "date_to_string": ec.date_to_string,
+        "escape": ec.escape,
+        "get_headers_and_data": ec.get_headers_and_data,
+        "mkssml": ec.mkssml,
+        "remove_incompatible_characters": ec.remove_incompatible_characters,
+        "ssml_headers_plus_data": ec.ssml_headers_plus_data,
+    }
+
+
+def _edge_config_message(proto: dict) -> str:
+    return (
+        f"X-Timestamp:{proto['date_to_string']()}\r\n"
+        "Content-Type:application/json; charset=utf-8\r\n"
+        "Path:speech.config\r\n\r\n"
+        '{"context":{"synthesis":{"audio":{"metadataoptions":{'
+        '"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"'
+        "},"
+        '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"'
+        "}}}}\r\n"
+    )
+
+
+class _EdgeConn:
+    """一条已握手、已发 speech.config 的 Edge TTS WebSocket 长连接；可串行跑多轮 SSML。"""
+
+    def __init__(self, *, session, ws, voice: str) -> None:
+        self._session = session
+        self._ws = ws
+        self.voice = voice
+        self.created_at = time.monotonic()
+        self._broken = False
+
+    def is_usable(self) -> bool:
+        return not self._broken and not self._ws.closed
+
+    async def close(self) -> None:
+        self._broken = True
+        with contextlib.suppress(Exception):
+            await self._ws.close()
+        with contextlib.suppress(Exception):
+            await self._session.close()
+
+    async def synthesize(self, text: str):
+        proto = _edge_proto()
+        aiohttp = proto["aiohttp"]
+        cfg = proto["TTSConfig"](self.voice, "+0%", "+0%", "+0Hz", "SentenceBoundary")
+        escaped = proto["escape"](proto["remove_incompatible_characters"](text))
+        ssml = proto["mkssml"](cfg, escaped)
+        complete = False
+        try:
+            await self._ws.send_str(proto["ssml_headers_plus_data"](
+                proto["connect_id"](), proto["date_to_string"](), ssml))
+            got_audio = False
+            while True:
+                msg = await self._ws.receive()
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    encoded = str(msg.data).encode("utf-8")
+                    sep = encoded.find(b"\r\n\r\n")
+                    if sep < 0:
+                        raise RuntimeError("edge_tts 文本帧缺少头部分隔")
+                    params, _ = proto["get_headers_and_data"](encoded, sep)
+                    path = params.get(b"Path")
+                    if path == b"turn.end":
+                        if not got_audio:
+                            raise RuntimeError("NoAudioReceived: No audio was received.")
+                        complete = True
+                        return
+                    if path in (b"response", b"turn.start", b"audio.metadata"):
+                        continue
+                    raise RuntimeError(f"edge_tts 未知消息 Path={path!r}")
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    raw = msg.data
+                    if len(raw) < 2:
+                        raise RuntimeError("edge_tts 音频帧缺少头部长度")
+                    header_length = int.from_bytes(raw[:2], "big")
+                    if header_length > len(raw):
+                        raise RuntimeError("edge_tts 音频帧头部长度越界")
+                    params, data = proto["get_headers_and_data"](raw, header_length)
+                    if params.get(b"Path") != b"audio" or not data:
+                        continue
+                    got_audio = True
+                    yield data
+                    continue
+                if msg.type == aiohttp.WSMsgType.ERROR:
+                    raise RuntimeError(f"edge_tts WebSocket 错误: {msg.data!r}")
+                raise RuntimeError(f"edge_tts WebSocket 已关闭（type={msg.type}）")
+        finally:
+            if not complete:
+                self._broken = True
+
+
+async def _connect_edge_conn(voice: str) -> _EdgeConn:
+    """新建并预热一条 Edge TTS 长连接（ws 握手 + speech.config 已发）。"""
+    proto = _edge_proto()
+    aiohttp = proto["aiohttp"]
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=EDGE_POOL_CONNECT_TIMEOUT_S,
+                                    sock_read=EDGE_POOL_RECV_TIMEOUT_S)
+    session = aiohttp.ClientSession(trust_env=True, timeout=timeout)
+    try:
+        url = (f"{proto['WSS_URL']}&ConnectionId={proto['connect_id']()}"
+               f"&Sec-MS-GEC={proto['DRM'].generate_sec_ms_gec()}"
+               f"&Sec-MS-GEC-Version={proto['SEC_MS_GEC_VERSION']}")
+        ws = await session.ws_connect(
+            url, compress=15,
+            headers=proto["DRM"].headers_with_muid(proto["WSS_HEADERS"]),
+            ssl=proto["ssl_ctx"],
+        )
+        await ws.send_str(_edge_config_message(proto))
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await session.close()
+        raise
+    return _EdgeConn(session=session, ws=ws, voice=voice)
+
+
+class _EdgePool:
+    """每个事件循环、每个音色一个的 Edge 长连接池：目标常驻 EDGE_POOL_IDLE_TARGET 条预热连接。"""
+
+    def __init__(self, *, connect, idle_target: int = EDGE_POOL_IDLE_TARGET,
+                 max_warming: int = EDGE_POOL_MAX_WARMING) -> None:
+        self._connect = connect
+        self._idle_target = idle_target
+        self._max_warming = max_warming
+        self._idle: deque = deque()
+        self._warming = 0
+        self._bg: set[asyncio.Task] = set()
+        self._closed = False
+        self._fail_until = 0.0
+
+    def stats(self) -> dict:
+        return {"idle": len(self._idle), "warming": self._warming, "idle_target": self._idle_target}
+
+    def _spawn(self, coro, name: str) -> asyncio.Task:
+        task = asyncio.create_task(coro, name=name)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+        return task
+
+    def _bg_close(self, conn) -> None:
+        self._spawn(self._close_safely(conn), "hermes-person-edge-close")
+
+    @staticmethod
+    async def _close_safely(conn) -> None:
+        with contextlib.suppress(Exception):
+            await conn.close()
+
+    def warm(self, *, stale_after_s: Optional[float] = None) -> int:
+        if self._closed:
+            return 0
+        if stale_after_s is not None and self._idle:
+            now = time.monotonic()
+            fresh: deque = deque()
+            for conn in self._idle:
+                if now - getattr(conn, "created_at", now) > stale_after_s:
+                    self._bg_close(conn)
+                else:
+                    fresh.append(conn)
+            self._idle = fresh
+        if time.monotonic() < self._fail_until:
+            return 0
+        scheduled = 0
+        while len(self._idle) + self._warming < self._idle_target and self._warming < self._max_warming:
+            self._warming += 1
+            scheduled += 1
+            self._spawn(self._warm_one(), "hermes-person-edge-warm")
+        return scheduled
+
+    async def _warm_one(self) -> None:
+        conn = None
+        try:
+            conn = await self._connect()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._fail_until = time.monotonic() + EDGE_POOL_CONNECT_COOLDOWN_S
+            log.debug("edge_tts 长连接预建失败（%s: %s）", type(exc).__name__, exc)
+        finally:
+            self._warming = max(0, self._warming - 1)
+        if conn is None:
+            return
+        if self._closed or not conn.is_usable() or len(self._idle) >= self._idle_target:
+            await self._close_safely(conn)
+            return
+        self._idle.append(conn)
+
+    async def acquire(self):
+        while self._idle:
+            conn = self._idle.popleft()
+            if conn.is_usable():
+                self.warm()
+                return conn
+            self._bg_close(conn)
+        conn = await self._connect()
+        self.warm()
+        return conn
+
+    def release(self, conn) -> None:
+        if self._closed or not conn.is_usable() or len(self._idle) >= self._idle_target:
+            self._bg_close(conn)
+        else:
+            self._idle.append(conn)
+        self.warm()
+
+    def discard(self, conn) -> None:
+        self._bg_close(conn)
+        self.warm()
+
+    async def synthesize(self, text: str):
+        conn = await self.acquire()
+        completed = False
+        try:
+            async for data in conn.synthesize(text):
+                yield data
+            completed = True
+        finally:
+            if completed:
+                self.release(conn)
+            else:
+                self.discard(conn)
+
+    async def aclose(self) -> None:
+        self._closed = True
+        tasks = list(self._bg)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg.clear()
+        while self._idle:
+            await self._close_safely(self._idle.popleft())
+
+
+_EDGE_POOLS: "weakref.WeakKeyDictionary[object, dict[str, _EdgePool]]" = weakref.WeakKeyDictionary()
+
+
+def _edge_pool_for(voice: str) -> _EdgePool:
+    loop = asyncio.get_running_loop()
+    by_voice = _EDGE_POOLS.get(loop)
+    if by_voice is None:
+        by_voice = {}
+        _EDGE_POOLS[loop] = by_voice
+    pool = by_voice.get(voice)
+    if pool is None or pool._closed:
+        pool = _EdgePool(connect=lambda: _connect_edge_conn(voice))
+        by_voice[voice] = pool
+    return pool
+
+
+async def _get_edge_pool(voice: str) -> _EdgePool:
+    return _edge_pool_for(voice)
+
+
+def _tts_warmup_enabled() -> bool:
+    return os.environ.get("HERMES_PERSON_TTS_WARMUP", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def warm_edge_pool(voice: Optional[str] = None) -> int:
+    """P4.5：在当前事件循环后台预热 Edge TTS 长连接（不阻塞）；返回本次安排的新建连接数。"""
+    if not _tts_warmup_enabled():
+        return 0
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+    try:
+        voice = voice or get_settings().tts_voice
+        return _edge_pool_for(voice).warm(stale_after_s=EDGE_POOL_STALE_S)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("edge_tts 长连接预热跳过（%s: %s）", type(exc).__name__, exc)
+        return 0
+
+
+async def close_edge_pools() -> None:
+    """关闭当前事件循环上所有 Edge 连接池（服务退出/测试收尾）。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    by_voice = _EDGE_POOLS.pop(loop, None) or {}
+    for pool in by_voice.values():
+        with contextlib.suppress(Exception):
+            await pool.aclose()
+
+
+async def _iter_edge_audio(text: str, voice: str):
+    """P4.5：流式合成主入口——优先复用进程内 Edge 长连接池（热连接首块约 0.2~0.3s）。
+
+    - 文本超过 EDGE_POOL_MAX_TEXT_BYTES 或池在首块前失败：回退 `_iter_edge_library_audio`（edge_tts 库）；
+    - 池已经产出过音频后失败：不回退库重跑（避免重复音频），异常原样抛出交上层；
+    - 测试/上层通过 monkeypatch 本函数替换流式合成入口。
+    """
+    if len(text.encode("utf-8")) <= EDGE_POOL_MAX_TEXT_BYTES:
+        got = False
+        try:
+            pool = await _get_edge_pool(voice)
+            async for data in pool.synthesize(text):
+                if not data:
+                    continue
+                got = True
+                yield data
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if got:
+                raise
+            log.warning("edge_tts 长连接池失败（%s: %s），回退 edge_tts 库", type(exc).__name__, exc)
+    async for data in _iter_edge_library_audio(text, voice):
+        if data:
+            yield data
 
 
 EDGE_FIRST_CHUNK_TIMEOUT_S = 3.0      # P4.4：单次 edge 流式首块超时（秒），避免卡死干等
@@ -323,7 +670,7 @@ async def _iter_edge_audio_retry(text: str, voice: str):
 
 async def _synth_edge(text: str, voice: str, out_path: Path) -> None:
     with open(out_path, "wb") as f:
-        async for data in _iter_edge_audio(text, voice):
+        async for data in _iter_edge_library_audio(text, voice):
             f.write(data)
 
 

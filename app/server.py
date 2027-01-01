@@ -38,6 +38,7 @@ from app.hermes_runs import (
     stream_events,
 )
 import app.stt as stt_mod
+import app.tts as tts_mod
 from app.stt import transcribe_bytes
 from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, TAIL_IDLE_S, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url
 
@@ -77,6 +78,12 @@ async def lifespan(_app: FastAPI):
             log.info("STT warm-up %s in %.0fms", "done" if ok else "failed", (time.monotonic() - t0) * 1000)
 
         task = asyncio.create_task(_warm())
+    # P4.5：后台预热 Edge TTS 长连接（不阻塞启动；HERMES_PERSON_TTS_WARMUP=0 可关）
+    if os.environ.get("HERMES_PERSON_TTS_WARMUP", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            tts_mod.warm_edge_pool()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("TTS pool warm-up skipped: %s: %s", type(exc).__name__, exc)
     try:
         yield
     finally:
@@ -84,6 +91,8 @@ async def lifespan(_app: FastAPI):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await tts_mod.close_edge_pools()
 
 
 app = FastAPI(title="hermes-person", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -561,6 +570,7 @@ class ChatSession:
         text = (text or "").strip()
         if not text:
             return
+        tts_mod.warm_edge_pool(self.settings.tts_voice)   # P4.5：趁模型思考先建好 TTS 长连接
         old_run = self.run_id
         self.run_id = None
         self._approval = None
@@ -697,6 +707,7 @@ class ChatSession:
 
     async def on_voice_start(self, mime: Any) -> None:
         """按住说话开始：兜底打断当前 run（前端通常已先发 stop），重置录音缓冲。"""
+        tts_mod.warm_edge_pool(self.settings.tts_voice)   # P4.5：录音/识别期间预热 TTS 长连接
         if self.run_id:
             await self.on_stop()
         self._cancel_voice_task()
