@@ -100,8 +100,10 @@ def test_start_stream_first_chunk_before_done_and_caches(tmp_path, monkeypatch):
 def test_start_stream_falls_back_to_command_when_edge_fails_before_audio(tmp_path, monkeypatch):
     s = _tmp_settings(tmp_path, tts_command="fake-command", tts_command_timeout=5)
     cmd_calls = []
+    edge_calls = []
 
     async def fail_edge(text, voice):
+        edge_calls.append(text)
         raise RuntimeError("edge down")
         yield b""
 
@@ -120,8 +122,81 @@ def test_start_stream_falls_back_to_command_when_edge_fails_before_audio(tmp_pat
 
     job = asyncio.run(go())
     assert job.error is None and cmd_calls == ["降级测试。"]
+    assert edge_calls == ["降级测试。", "降级测试。"]      # P4.4：先快速重试一次 edge，再降级
     assert b"".join(job.chunks) == b"CMD-AUDIO"
     assert job.cache_path.read_bytes() == b"CMD-AUDIO"
+
+
+def test_start_stream_retries_edge_once_before_command_fallback(tmp_path, monkeypatch):
+    """P4.4：edge 首块前 NoAudioReceived 等瞬时失败 → 立刻进程内重试（不启动 CLI 降级，少等 2~4s）。"""
+    s = _tmp_settings(tmp_path, tts_command="fake-command", tts_command_timeout=5)
+    edge_calls = []
+    cmd_calls = []
+
+    async def flaky_edge(text, voice):
+        edge_calls.append(text)
+        if len(edge_calls) == 1:
+            raise RuntimeError("NoAudioReceived: No audio was received.")
+        yield b"ID3-retry"
+        yield b"-ok"
+
+    async def fake_cmd(text, settings, out_path, timeout=None):
+        cmd_calls.append(text)
+        out_path.write_bytes(b"CMD-AUDIO")
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", flaky_edge)
+    monkeypatch.setattr(tts_mod, "_synth_command", fake_cmd)
+
+    async def go():
+        job = start_stream("重试测试。", settings=s)
+        assert await job.wait_first() is True
+        await job.wait_done()
+        return job
+
+    job = asyncio.run(go())
+    assert job.error is None
+    assert edge_calls == ["重试测试。", "重试测试。"]
+    assert cmd_calls == []
+    assert b"".join(job.chunks) == b"ID3-retry-ok"
+    assert job.cache_path.read_bytes() == b"ID3-retry-ok"
+
+
+def test_start_stream_retries_edge_after_first_chunk_timeout(tmp_path, monkeypatch):
+    """P4.4：edge 首块超时（卡死）→ 触发快速重试，不无限等也不走慢 CLI 降级。"""
+    s = _tmp_settings(tmp_path, tts_command="fake-command", tts_command_timeout=5)
+    monkeypatch.setattr(tts_mod, "EDGE_FIRST_CHUNK_TIMEOUT_S", 0.05)
+    calls = []
+    cmd_calls = []
+
+    async def slow_then_ok(text, voice):
+        calls.append(text)
+        if len(calls) == 1:
+            await asyncio.sleep(5)
+            yield b"late"
+        else:
+            yield b"ID3-fast"
+
+    async def fake_cmd(text, settings, out_path, timeout=None):
+        cmd_calls.append(text)
+        out_path.write_bytes(b"CMD-AUDIO")
+
+    monkeypatch.setattr(tts_mod, "_iter_edge_audio", slow_then_ok)
+    monkeypatch.setattr(tts_mod, "_synth_command", fake_cmd)
+
+    async def go():
+        job = start_stream("超时重试。", settings=s)
+        ok = await job.wait_first()
+        await job.wait_done()
+        return job, ok
+
+    t0 = time.monotonic()
+    job, ok = asyncio.run(go())
+    elapsed = time.monotonic() - t0
+    assert ok is True and job.error is None
+    assert elapsed < 1.0
+    assert calls == ["超时重试。", "超时重试。"]
+    assert cmd_calls == []
+    assert job.cache_path.read_bytes() == b"ID3-fast"
 
 
 def test_start_stream_all_failed_marks_done_without_chunks(tmp_path, monkeypatch):

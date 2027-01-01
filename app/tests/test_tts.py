@@ -123,7 +123,7 @@ def test_splitter_incremental_emits_on_terminator_immediately():
 
 def test_splitter_idle_flush_requires_long_prefix_and_quiet_window():
     clock = [10.0]
-    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9)  # 关闭即时软切，专测 idle 路径
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9, tail_idle_s=10**9)  # 关闭即时软切/尾句静默，专测 idle 路径
     short = "一二三四五六七八九，"                         # 10 字 < 18
     assert len(short) < 18
     assert sp.feed(short) == []
@@ -147,7 +147,7 @@ def test_splitter_idle_flush_requires_long_prefix_and_quiet_window():
 
 def test_splitter_idle_resets_on_new_delta_and_only_cuts_at_soft_break():
     clock = [0.0]
-    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9)
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9, tail_idle_s=10**9)
     assert sp.feed("一" * 10 + "，") == []                  # 11 字 < 18
     clock[0] = 0.5
     assert sp.feed("二" * 8 + "，") == []                  # 缓冲 20 字，最后 delta 在 t=0.5
@@ -167,7 +167,7 @@ def test_splitter_idle_resets_on_new_delta_and_only_cuts_at_soft_break():
 
 def test_splitter_idle_then_terminator_keeps_chars_intact():
     clock = [0.0]
-    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9)
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9, tail_idle_s=10**9)
     part1 = "这是一个比较长的开头部分还没有结束，"
     assert len(part1) >= 18
     part2 = "后面是第二段内容。"
@@ -180,7 +180,7 @@ def test_splitter_idle_then_terminator_keeps_chars_intact():
 
 def test_splitter_idle_long_prefix_respects_max_len():
     clock = [0.0]
-    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9)
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9, tail_idle_s=10**9)
     text = "一二三四五六七八九，" * 5                       # 50 字，每 10 字一个逗号
     assert sp.feed(text) == []
     clock[0] = 1.0
@@ -198,7 +198,7 @@ def test_splitter_immediate_soft_cut_emits_clause_without_idle():
     """P4.1：≥ soft_min_len 的逗号子句一到就切，不等空闲计时也不等句号。
     P4.1.2：首段之后改为整句合成，短逗号子句不再拆（避免每段独立收语调）。"""
     clock = [0.0]
-    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6)
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=10**9)
     assert sp.feed("主人你今天状态好好，说话声音") == ["主人你今天状态好好，"]
     assert sp.idle_remaining() is None                     # 已切走，不依赖 idle
     assert sp.feed("软软的，很适合") == []                  # 首段之后：第二句未结束先攒着
@@ -266,6 +266,48 @@ def test_splitter_soft_cut_matches_terminator_priority_and_no_char_loss():
     out += sp.flush()
     assert out == ["前面六个字，", "后面还有八个字。", "尾巴"]
     assert "".join(out) == text
+
+
+# ---------------------------------------------------------------- P4.4 尾句静默提前切分
+
+def test_splitter_tail_flushes_after_quiet_window_without_soft_break():
+    """P4.4：没有终止符/软停顿的残尾（如「心情自然美美的~」），静默 tail_idle_s 后提前切出合成，
+    不再干等 run.completed（Hermes gateway 自动语音会把 run.completed 拖后 2~4s）。"""
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=0.9)
+    assert sp.feed("心情自然美美的~") == []
+    rem = sp.idle_remaining()
+    assert rem is not None and 0 < rem <= 0.91
+    clock[0] = 0.5
+    assert sp.tick() == []
+    clock[0] = 0.9
+    assert sp.tick() == ["心情自然美美的~"]
+    assert sp.flush() == []
+    assert sp.idle_remaining() is None
+
+
+def test_splitter_tail_quiet_window_resets_on_new_delta():
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=6, tail_idle_s=0.9)
+    assert sp.feed("第一段") == []
+    clock[0] = 0.6
+    assert sp.feed("接上~") == []                          # 仍在流式输出：计时重置
+    clock[0] = 1.0
+    assert sp.tick() == []                                 # 距最后 delta 仅 0.4s
+    clock[0] = 1.5
+    assert sp.tick() == ["第一段接上~"]                    # 静默 0.9s → 整段残余切出
+    assert sp.flush() == []
+
+
+def test_splitter_soft_idle_still_wins_before_tail_window():
+    """残留里有软停顿且前缀 ≥ min_len 时，仍优先按原 idles(0.8s) 在最后一个软停顿处切，不整段提前 flush。"""
+    clock = [0.0]
+    sp = IncrementalSplitter(clock=lambda: clock[0], soft_min_len=10**9, tail_idle_s=0.9)
+    text = "一二三四五六七八九，" * 2                        # 20 字，最后一个逗号在末尾
+    assert sp.feed(text) == []
+    clock[0] = 0.8
+    assert sp.tick() == [text]
+    assert sp.flush() == []
 
 
 # ---------------------------------------------------------------- synthesize（mock 单测）
