@@ -177,3 +177,20 @@
   - `app/server.py` lifespan 启动后后台 `warm_edge_pool()`（不阻塞），退出 `await close_edge_pools()`；`submit_chat` 与 `on_voice_start` 开头再触发 warm，利用模型思考/录音识别窗口提前握手。`app/tests/test_tts_stream.py` 的 live 用例收尾 `close_edge_pools()` 消除 loop 关闭后的 unclosed session 噪声。
 - 原因/取舍：用最小协议层（不 fork/vendor edge_tts）维护 2 条常驻 WS 即可省掉每轮握手的约 0.8s，实现约 150 行且不改变音色/SSML/缓存语义；设置 `stale_after_s=45s` 与空闲寿命验证（60s 仍可用）留余量；`turn.end` 无音频按 `NoAudioReceived` 处理以保持 P4.4 的重试语义，连接异常置 broken 不复用；每轮 `speech.config` 与 SSML 完全对齐 `Communicate`，避免协议字段偏差。代价：每个 loop/音色最多常驻 2 条 WS + 2 条预热中的连接；服务退出才统一关闭，长驻进程正常；live 直连脚本若不收尾会有 unclosed warning。**仍存在的瓶颈**：LLM TTFB 2–7s 与 gateway `auto_tts` 重复合成仍占大头；无标点单句回复由 0.9s 尾句静默主导（约 1.1–1.67s），是否把 `~`/`～` 视为句末或缩短尾窗留待后续节点评估。
 - 自动化与实测：`test_tts_pool.py` 新增 15 条全绿；非 live 177 + live 9、Node 57/57；池基准两条预热 821–833ms 就绪、热连接首块 199–242ms；隔离真机（8791）有逗号回复文字→首段 **0.42s**（Safari 首音频 +0.52s），无标点整句 1.67s；生产 8790 重启为 P4.5（PID 47554），`lsof` 确认 2 条到 Edge 的 ESTABLISHED 连接。
+
+## D19（P4.6 定稿，2027-01-01）：语气波浪号视同句末即时切句（数字/字母范围例外）
+
+- 背景/证据：P4.5 后无标点单句短回复仍由 0.9s 残尾静默主导（隔离真机「今晚就来一份热腾腾的炒面加个蛋吧~」文字→首段 1.67s）。cute 人设高频句尾 `~`/`～`，用户说「继续」。
+- 决定：`app/tts.py` 新增 `TONE_END="~～"`、`_is_tone_cut(text, i)`（前一字符不是 ASCII 数字/字母才成立）、`_is_sentence_end_at()`；`_cut_index()` 把语气波浪号当终止符并连同后续终止符/波浪号/收尾引号切出。`SentenceStream` 与 `IncrementalSplitter` 共用，立即出段；`10~20`、`3～5`、`a~b` 等范围不切；无波浪号残尾仍走 P4.4 0.9s 静默窗。
+- 原因/取舍：`~` 在中文里常作句尾语气（「好呀~」），也可能是数值范围；用「前一字符非 ASCII 字母/数字」的低成本规则避免把「10~20」切成「10~」；TTS 对「好呀~」正常发声，播放端按默认 200ms 停顿衔接；若未来出现「主人~」这类称呼后停顿，会多一个 200ms 自然停顿（可接受）。**仍存在**：模型 TTFB 2.27–3.24s 与 gateway `auto_tts` 重复合成 2–3.5s 未动。
+- 自动化与实测：`test_tts.py` 42 passed；非 live 182 + live 9、Node 62/62；隔离 8791 实测「好呀~」文字→首段 0.37s（Safari 首音频 0.43s），「…面馆，热乎乎的还饱呢~」两段 0.37s/0.41s 出段。
+
+## D20（P4.7 定稿，2027-01-01）：WebSocket 页面常驻 + 应用层心跳（15s/5s）+ 判死即时重连 + 唤醒探活
+
+- 背景/目标：用户要求页面打开就一直连着 WebSocket，做心跳检测，出问题自动重连，让发消息/语音/实时聊最快恢复可用。原 P2.4 只有 onclose 退避重连 + resume 续传，无心跳：半开连接（Wi-Fi 切换/休眠/代理静默断流）可能长时间不触发 onclose；页面唤醒/网络恢复也不会立即探活或跳过退避。
+- 决定：
+  - `app/static/reconnect.js`：`NON_RUN_TYPES` 加 `'pong'`；`HEARTBEAT_DEFAULTS={intervalMs:15000,timeoutMs:5000}`；`createHeartbeat()` 可注入时钟/定时器：`start()` 立即 ping + 周期 ping；每次 ping 启动 timeout，期间任意服务端消息 `onSeen()`（含 pong）清超时；超时无消息 `onDead('pong_timeout')`；发送失败/抛错立即 `onDead('send_failed')`；`probe()` 立即重发并重置超时；`stop()` 清理；`onDead` 只触发一次。
+  - `app/server.py`：`ChatSession.handle` 处理 `{"type":"ping","id":x}` 立即回 `{"type":"pong","id":x}`，`record=False`（不进 run 缓冲、不占续传 seq、不记日志）。
+  - `app/static/app.js`：`window.hpWsConfig` 可覆盖 `heartbeatMs`/`pongTimeoutMs`；`onopen` 发 hello 后 `heartbeat.start()`；`onmessage` 先 `heartbeat.onSeen()`，`case 'pong'` 忽略；`onclose` 停止心跳并保留 0.5/1/2/5s 退避与 `pendingResume`/`playback.done` 续传；心跳判死 `onHeartbeatDead` 先置 `ws=null`、摘旧 socket handler 并 `close()`，再以 `onSocketClosed({immediate:true})` 0ms 立即重连；`connect()` 对 OPEN/CONNECTING 去重；`online`/`visibilitychange`(visible)/`pageshow`(persisted) 时 OPEN→`probe()` 立即探活，断开→清退避定时器、reset backoff 并立即 `connect()`；启动仍无条件 `connect()`。
+- 原因/取舍：浏览器 WebSocket API 不暴露协议层 ping/pong，必须应用层 JSON ping/pong；任意服务端消息都可视为存活（避免正常流式输出时与心跳超时误判）；5s 超时短于 15s 间隔，单次丢包即判死并 0ms 重连，正常断线仍保留退避避免服务不可用时的重连风暴；立即重连前先摘旧 socket handler 避免旧 onclose 二次触发；pong 必须排除在 seqTracker 外否则会污染 resume last_seq。边界：心跳仅页面打开期间生效（关闭/刷新自然重连）；服务端日志对客户端异常断开会记录一次 `WebSocketDisconnected` WARNING，不影响重连。
+- 自动化与实测：Node `test_reconnect.js` 12 条、Python `test_ws_heartbeat.py` 2 条；非 live 182 + live 9、Node 62/62；真实 Chromium（8790，600ms/400ms 加速）1.8s 内 3 ping/3 pong、CDP 断网 1.2s 判死并退避重试、恢复网络自动重连（opens=2、pings=6/pongs=5、0 JS 报错）；生产 8790 PID 51463 在线并有 2 条 Edge 预热连接。

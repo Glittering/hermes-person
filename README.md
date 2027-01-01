@@ -89,10 +89,10 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 | **流式文字对话** | 走 Hermes Gateway Runs API（`/v1/runs` + SSE）；支持停止、连续发消息、会话续聊；聊天记录存 `localStorage`，刷新后还在 |
 | **按住说话** | 浏览器录音（`webm/opus` 分片上传）→ Hermes 本地 `faster-whisper` 转写 + OpenCC 繁转简 → 自动作为消息发给 Hermes；松手到收到转写实测 **376.6ms** |
 | **连续对话（P4.3）** | 麦克风右边的「连续」开关：长驻麦克风 + WebAudio 能量 VAD 自动断句（开口 160ms 确认、静音 700ms 且累计语音 ≥400ms 自动提交，覆盖「你好」等短句、单段 ≤15s 兜底），录成 WAV 走现有本地 STT → Hermes → 流式 TTS 闭环；播报期才抬高起始门限 ×2.2 防回声（停播后再守 400ms 回声尾），思考/识别期恢复正常门限可轻声插话；开口即发 `stop` 打断并进入下一轮；按钮底部实时电平条、标签标题 `[连续]`/`[听你说]`、太短/识别超时明确提示并自动恢复；关闭/断线自动释放麦克风 |
-| **流式语音播报** | 首段按 ≥6 字逗号子句即时切出抢首声；后续按整句合成保留自然语调（长句 ≥16 字才保底在逗号切）；WebAudio 整段解码后裁掉首尾静音（每段省约 1.0s），按逗号 220ms / 句号 460ms 自然停顿；嘴型由真实音频驱动，打断先 25ms 淡出再放弃未播；**文字→首声实测 1.26–1.68s**（门槛 ≤2.5s），首声可在文本生成完成前开始；edge_tts 首块前偶发失败/3s 超时先在进程内快速重试一次，无终止符残尾静默 0.9s 提前合成；**P4.5 起维护 Edge TTS 长连接池**（启动/聊天/录音时后台预握手，合成直接复用热连接，省掉每次约 0.8s 握手，热连接首块 0.20–0.30s，隔离真机文字→首段 **0.42s**） |
+| **流式语音播报** | 首段按 ≥6 字逗号子句即时切出抢首声；后续按整句合成保留自然语调（长句 ≥16 字才保底在逗号切）；WebAudio 整段解码后裁掉首尾静音（每段省约 1.0s），按逗号 220ms / 句号 460ms 自然停顿；嘴型由真实音频驱动，打断先 25ms 淡出再放弃未播；**文字→首声实测 1.26–1.68s**（门槛 ≤2.5s），首声可在文本生成完成前开始；edge_tts 首块前偶发失败/3s 超时先在进程内快速重试一次，无终止符残尾静默 0.9s 提前合成；**P4.5 起维护 Edge TTS 长连接池**（启动/聊天/录音时后台预握手，合成直接复用热连接，省掉每次约 0.8s 握手，热连接首块 0.20–0.30s，隔离真机文字→首段 **0.42s**）；**P4.6 起语气波浪号 `~`/`～` 视同句末即时切句**（数字/字母范围 `10~20`、`a~b` 不误切），「好呀~」这类短回复文字→首段 **0.37–0.43s** |
 | **工具细分表演** | `terminal → lean`、`read_file / search_files / web_search → peek`、`write_file / patch → nod`、`browser → thinking`、`image_gen → sparkle`；未命中的工具默认 `lean` |
 | **审批展示** | `approval.request` 弹审批条 + 歪头；`approval.respond` 支持 Hermes session-authority 严格响应体与 legacy 两种格式；允许 / 拒绝 / 停止后状态正确回落 |
-| **断线兜底** | WebSocket 自动重连；刷新后自动续聊；Electron 打开时若 8790 未启动，会显示透明离线页并每 1.5s 探测 `/api/health`，服务起来自动进入 |
+| **断线兜底（P4.7）** | 页面打开即常驻 WebSocket（`connect()` 无需交互）：建连后立即启动心跳，每 **15s** 发 `ping`，**5s** 内无任何回包/消息即判死，强制断开旧连接并 **0ms 即时重连**；普通断线保留 0.5/1/2/5s 退避；`online` / 切回前台 / bfcache `pageshow` 时立即探活或立即重连（不等退避）；重连 `hello.ok` 后自动 `resume` 续传上一轮回复与 `playback.done`；刷新后自动续聊；Electron 打开时若 8790 未启动，会显示透明离线页并每 1.5s 探测 `/api/health`，服务起来自动进入 |
 | **不污染全局** | 插件只注册一个 Dashboard 标签页，不改 Hermes 人格、不挂工具/钩子、不注册开机自启 |
 
 ---
@@ -173,6 +173,8 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 连续模式手动停止 | 播报中点停止：30ms 淡出停源，状态回到「连续对话中 · 请说…」，连续监听保持开启；关闭开关释放麦克风轨道（track.stop 计数 +1） |
 | 语音首声稳定性（P4.4） | 现场「文字出来约 5.1s 后才出声」根因是首句 edge_tts `NoAudioReceived` 后降级 CLI；隔离真机模拟首块前失败并重试：日志 `第 1/2 次失败…立即重试`，文字→首段 **1.28s**；无终止符残尾「好啦~」seq0 在 `assistant.done` 前 0.05s 发出，不再等 gateway 自动语音拖后的 `run.completed` |
 | 语音首声再提速（P4.5） | Edge TTS 长连接池：2 条预热连接 **0.83s** 就绪；热连接流式首块 **0.20–0.24s**（冷握手约 0.83s）；隔离真机有逗号回复文字→首段 **0.42s**（原 P4.4 约 1.23s），Safari 首音频 +0.52s；无标点整句仍受 0.9s 残尾静默窗主导（约 1.67s）；空闲 10/30/60s 后连接仍可复用 |
+| 短句首声（P4.6） | 语气波浪号 `~`/`～` 句末即时切句：隔离真机「好呀~」首 delta +2.27s → `tts.segment` +2.64s（**文字→首段 0.37s**，旧 1.67s 残尾静默）；「…面馆，热乎乎的还饱呢~」两段 0.37s/0.41s 出段；`10~20`、`3～5`、`a~b` 范围不误切 |
+| WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
 | 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
@@ -180,9 +182,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **186 passed**（非 live 177 + live 9）；Node 单测 **57/57**（含连续语音 VAD 16/16、播放引擎 11/11） |
+| 自动化测试 | 全量 **191 passed**（非 live 182 + live 9）；Node 单测 **62/62**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D18）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D20）。
 
 ---
 
@@ -212,6 +214,17 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | `HERMES_TTS_VOICE` | `zh-CN-XiaoxuanNeural` | TTS 音色 |
 | `HERMES_PERSON_URL` | `http://127.0.0.1:8790/` | Electron 壳加载地址（自动追加 `mini=1`） |
 | `HERMES_API_HOST` / `HERMES_API_PORT` / `HERMES_API_KEY` | `127.0.0.1` / `8642` / 读 `API_SERVER_KEY` | 覆盖 Hermes Gateway 连接（也兼容 `API_SERVER_HOST` / `API_SERVER_PORT` / `API_SERVER_KEY`） |
+
+### 可选：WebSocket 心跳微调
+
+页面打开即常驻 WebSocket；在页面脚本加载前设置 `window.hpWsConfig` 可覆盖心跳参数（默认 15s 探活 / 5s 超时）：
+
+```js
+window.hpWsConfig = {
+  heartbeatMs: 15000,     // 每隔多久发一次 ping（毫秒）
+  pongTimeoutMs: 5000     // ping 后多久没收到任何服务端消息/pong 判死并即时重连
+};
+```
 
 ### 可选：语音播放微调
 
@@ -346,7 +359,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 
 ## 📚 文档与致谢
 
-- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D18](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
+- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D20](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
 - [Electron 小窗说明](desktop/README.md) · [Dashboard 插件说明](plugin/README.md)
 - 后端内核：[Hermes Agent](https://github.com/NousResearch/hermes-agent)；TTS：[edge-tts](https://github.com/rany2/edge-tts)；繁转简：内置 vendored [opencc-python-reimplemented](https://github.com/poikilos/opencc-python-reimplemented)（Apache-2.0）
 

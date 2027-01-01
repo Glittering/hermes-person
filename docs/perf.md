@@ -550,3 +550,43 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 生产 8790 已重启为 P4.5（新 PID 47554，旧进程 43181 `kill -9`；日志 `/tmp/hermes-person-run.log`，旧日志备份 `/tmp/hermes-person-run.log.pre-p45`）：启动后 `STT warm-up done in 1031ms`、Safari 旧页面自动 WS 重连；`lsof -p 47554 -a -iTCP` 可见 2 条到 Edge `150.171.27.10:443` 的 ESTABLISHED 预热连接。8791 隔离实例已清理。
 
 **结论：P4.5 PASS**（红测 `08b0d3a` → 实现 `bcb6a28` + 测试收尾清理；非 live 177 + live 9 绿、Node 57/57；热池首块 0.20–0.24s，隔离真机有逗号回复文字→首段 0.42s，生产 8790 已有 2 条预热长连接）。**剩余空间**：① 无标点/单句短回复首声仍等 0.9s 残尾静默（约 1.1–1.7s），可评估把 `~`/`～` 视为句末或缩短尾窗（需先定义不打断正常流式语调的规则）；② Hermes gateway `voice.auto_tts: true` 每轮重复合成 2–3.5s 仍存在，关闭需改 `~/.hermes/gateway_voice_mode.json` 并重启 gateway，待用户决定。新增 D18。
+
+## P4.6 短句首声再提速：语气波浪号即时句末切分（2027-01-01）
+
+**背景/取证**：P4.5 后仍有单句无标点短回复被 `TAIL_IDLE_S=0.9s` 残尾静默窗主导——隔离真机「今晚就来一份热腾腾的炒面加个蛋吧~」文字→首段 1.67s。用户说「继续」；cute 人设大量句尾带 `~`/`～`（「好呀~」「美美的～」），若把句尾语气波浪号视同终止符，可立即切句交给热连接池合成，同时必须避开 `10~20`、`3～5`、`a~b` 这类范围写法。
+
+**实现**（`app/tts.py`）：新增 `TONE_END = "~～"`、`_is_tone_cut(text, i)`（仅当波浪号前一字符不是 ASCII 数字/字母时成立）、`_is_sentence_end_at()`；`_cut_index()` 把语气波浪号与 `SENTENCE_END` 同等处理并连同紧随的终止符/波浪号/收尾引号一起切出。`SentenceStream` 与 `IncrementalSplitter` 共用 `_cut_index`，因此流式首段/尾段立即切出，不再等 0.9s 残尾窗口；无终止符、无波浪号的残尾仍走 P4.4 静默窗兜底。
+
+**自动化测试**（红测 `0f9c089` → 实现 `4e76975`）：
+- `test_tts.py` 更新两条 P4.4 尾窗用例改用无波浪号文本（继续覆盖 0.9s 静默兜底）；新增 3 条：句尾 `~` 立即出段且 `idle_remaining()` 为空；中段/整句 `split_sentences("好呀~我马上来。") == ["好呀~", "我马上来。"]`、全角 `～` 同样生效；范围保护 `10~20` / `3～5` / `a~b` 不切。
+- 结果：`test_tts.py` 42 passed（2.99s）；全量非 live **182 passed, 9 deselected**（7.71s）；live **9 passed**（34.68s）；Node 6 文件 **62/62**。
+
+**隔离真机实测**（`/tmp/hp_latency_srv.py` 8791 运行 P4.6+P4.7，真实 Hermes Gateway + 真实 edge_tts + 热连接池，探针 `/tmp/hp_latency_probe.py`）：
+- 「再说一句很短的，告诉我今晚吃什么好，句尾带波浪号~」：首 delta +3.24s「那就简简单单吃个面馆，热乎乎的还饱呢~」→ seq0「那就简简单单吃个面馆，」+3.61s（**文字→首段 0.37s**）→ seq1「热乎乎的还饱呢~」+3.65s（**文字→尾段 0.41s**，旧版无标点残尾要等 0.9s 静默 + 合成，约 1.67s）→ `assistant.done` +6.82s；Safari req +3.61s / hdr +3.66s，Chrome hdr +3.65s；两段均一次解码 `end` 几乎同刻完成。
+- 「请只回复三个字加波浪号：好呀~，不要其他内容」：首 delta +2.27s「好呀~」→ seq0 +2.64s（**文字→首段 0.37s**）→ `assistant.done` +4.33s；Safari hdr +2.70s / first +2.70s，Chrome first +2.69s（文字→首音频约 **0.43s**）。对比旧 0.9s 尾窗（文字→首段约 1.1–1.67s）明显缩短。模型 TTFB（2.27–3.24s）与 gateway `auto_tts` 重复合成（仍未改）仍在 TTS 之外。
+
+**结论：P4.6 PASS**（红测 `0f9c089` → 实现 `4e76975`；非 live 182 + live 9、Node 62/62；隔离真机单句「好呀~」与两段带逗号回复均在文字出现后 0.37–0.41s 出首段/尾段，范围写法不误切）。新增 D19。
+
+
+## P4.7 WebSocket 常驻心跳 + 判死即时重连（2027-01-01）
+
+**背景/目标**：用户要求「这个项目打开的时候，就一直连着 WebSocket，并且做心跳检测，出了问题自动重连，这样不管是发消息、发语音还是实时聊，都能最快回复」。原有 P2.4 只有 `onclose` 后 0.5/1/2/5s 退避重连 + `hello.ok` 后 `resume` 续传，没有应用层心跳：半开连接（Wi-Fi 切换/休眠/代理静默断流）可能长时间不触发 `onclose`，消息发不出去才知道断；页面唤醒/网络恢复也不会立即探活或跳过退避。
+
+**实现**：
+- `app/static/reconnect.js`：`NON_RUN_TYPES` 加入 `'pong'`（心跳回包不占 run 续传 seq）；新增 `HEARTBEAT_DEFAULTS = { intervalMs: 15000, timeoutMs: 5000 }` 与 `createHeartbeat(opts)`（可注入 now/setInterval/setTimeout 便于单测）：`start()` 立即 ping 一次并按 interval 定时 ping；每次 ping 启动 timeout，期间收到任意服务端消息（`onSeen()`，含 pong）清除超时；`timeout` 到且期间无任何消息 → `onDead('pong_timeout')`；`sendPing` 返回 `false`/抛错 → 立即 `onDead('send_failed')`；`probe()` 立即重发 ping 并重置超时；`stop()` 清定时器；`onDead` 只触发一次。
+- `app/server.py`：`ChatSession.handle` 增加 `ping` → `{"type": "pong", "id": ...}`，`record=False`（不进 run 缓冲、不占 seq、不写日志）。
+- `app/static/app.js`：配置 `window.hpWsConfig = { heartbeatMs, pongTimeoutMs }`（缺省 15000/5000）；`onopen` 发 `hello` 后 `heartbeat.start()`；`onmessage` 先 `heartbeat.onSeen()`，`case 'pong': break`；`onclose` 先 `heartbeat.stop()` 再走既有退避重连（保留 `pendingResume` 续传/`playback.done` 补发）；`onHeartbeatDead` 先把 `ws=null` 并摘掉旧 socket 所有 handler（迟到事件全部失效）、`close()` 旧连接，再调用 `onSocketClosed({ immediate: true, reason: '连接无响应，正在重连…' })` 以 0ms 立即重连（不再等 0.5–5s 退避）；`connect()` 对 OPEN/CONNECTING 去重；新增 `online` / `visibilitychange(visible)` / `pageshow(persisted)` 监听：若 socket OPEN 立即 `heartbeat.probe()`，若断开则清掉待执行退避定时器、`backoff.reset()` 并立刻 `connect()`。页面启动时仍无条件 `connect()`，无需用户任何操作即保持常驻连接。
+
+**自动化测试**（红测 `3e5b8b3` → 实现 `3b66c44`）：
+- Node `test_reconnect.js` 7 → **12 条**：seqTracker 忽略 `pong`；heartbeat 默认 15s/5s 与非法回退；立即探活 + 定时探活 + 5s 超时判死只触发一次；收到消息/pong 清超时持续存活；发送失败立即判死；`probe()` 立即重发并重置超时；未启动/重复 start/stop 安全。
+- Python 新增 `app/tests/test_ws_heartbeat.py` 2 条：真实 TestClient WS `ping{id:7}` → `pong{id:7}`、无 id `pong{id:null}`、随后 `hello` 正常；`app.js`/`reconnect.js` 心跳与唤醒接线断言。
+- 结果：非 live **182 passed, 9 deselected**；live **9 passed**；Node 6 文件 **62/62**（0 fail）。
+
+**真实 Chromium 验收**（`/tmp/hp_ws_heartbeat_test.py`，生产 8790 + 真实页面，注入 `window.hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}` 加速观察）：
+- 阶段 1（打开页面无任何交互，静置 1.8s）：`opens=1, closes=0, pings=3, pongs=3, errors=[]`，连接提示从「本地 · Hermes」→「已连接 · Hermes」；证明开页即常驻连接且立即 ping + 周期 ping/pong 正常。
+- 阶段 2（CDP `Network.emulateNetworkConditions offline=true` 1.2s）：页面提示序列「已连接 · Hermes」→「连接无响应，正在重连…」→「连接已断开，0.5 秒后重连…」→「连接已断开，1 秒后重连…」；`pings=4, pongs=3, opens=1, closes=2`（心跳判死断开旧连接，离线期间重连按退避失败）。
+- 阶段 3（恢复网络）：自动重连成功并恢复心跳，`opens=2, closes=3, pings=6, pongs=5, errors=[]`，最终提示「已连接 · Hermes」，全程 0 JS 报错。服务端日志相应出现新的 `WebSocket /ws accepted`；离线瞬间旧连接服务端收到一次 `WebSocketDisconnected` 记录 WARNING（不影响前端重连）。
+
+**生产部署**：8790 已重启为 P4.6+P4.7（新 PID 51463，旧进程 47554 `kill -9`；旧日志备份 `/tmp/hermes-person-run.log.pre-p47`），`lsof -p 51463 -a -iTCP` 确认 2 条 Edge 预热长连接 ESTABLISHED；Chromium 验收后生产 WS 正常。8791 隔离实例已清理。
+
+**结论：P4.7 PASS**（红测 `3e5b8b3` → 实现 `3b66c44`；非 live 182 + live 9 绿、Node 62/62；真实 Chromium 心跳 3 ping/3 pong、断网 1.2s 自动判死并重连、恢复后 0 JS 报错；生产 8790 在线）。新增 D20。
