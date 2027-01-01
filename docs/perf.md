@@ -763,3 +763,25 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 输出：`/tmp/hp_p65_accept.out`、`/tmp/hp_p65_result.json`、`/tmp/hp_p65_accept.png`。
 
 **结论：P6.5 PASS**（分层 rig + 待机呼吸/眨眼/视线/倾听微动 + 动作/micro 叠加；Python 285/Node 78 全绿，真实页面 0 JS 报错）。**剩余/边界**：现有素材无独立眼睛/嘴唇图层，eyes/lips 暂由 `faceGaze` 整体视线微移 + talk/底色换帧表达；模型/网关残尾 20s 级延迟仍是独立待处理问题。新增 D28。
+
+
+## P6.6 多连接会话隔离与回包直达（2027-01-01）
+
+**背景/目标**：P6.5 验收中真实回合 `playback.done` 后约 16s 才收到 `nod`/`idle`；排查确认不是 gateway 慢，而是所有页面共享同一 `ChatSession.ws`，新连接覆盖旧连接，收尾帧被发给其他标签页。本节点按 `(session_id, client_id)` 隔离会话，并让 `hello.ok`/`pong`/`resume.miss`/replay/`resume.ok` 只直达请求方连接。
+
+**实现**（红测 `1edc32c` → 实现转绿）：
+- `app/server.py`：`_SESSIONS` 改为 `(session_id, client_id)` 字典；`ws_endpoint` 读取 `client_id` query；`ChatSession._clients` 承载多连接广播（run/status/rig/tts），新增 `_raw_send_to`/`_send_direct`/`_drop_client`，`detach` 最后一个连接断开才放弃语音识别；`on_resume(..., websocket=None)` 只向重连方回放并回 `resume.ok`。
+- `app/static/app.js`：`hp_client_id` 存 sessionStorage（优先 `crypto.randomUUID()`），`connect()` 拼 `/ws?client_id=...`；`index.html` 静态资源统一 `?v=20270101-8`。
+- 测试：新增 `app/tests/test_ws_multi_client.py` 4 条（双 client_id 隔离与 pong、同 client_id 复制标签页广播与直达 pong、重连 resume 与跨 client_id miss、app.js 接线）。
+
+**自动化测试**：
+- 非 live **280 passed, 9 deselected**（11.35s）；全量 **289 passed**（43.55s，含 live 9）。
+- Node **78/78**。
+
+**真实 8790 验收**（重启 PID 92376，最终清理小改后 PID 92859；`/tmp/hp_p66_accept.py`，headless Chromium + 真实 Gateway，0 JS 报错）：
+- 双标签页：tab1/tab2 各自 `hp_client_id` 不同且均「已连接 · Hermes」、发送按钮可用；tab2 打开后 tab1 不重连（`wsUrls` 仅 1 条）。
+- 原始双 WS：probeA/probeB 各自 `hello.ok`；w2 建立后 w1 ping 收 `pong id=11`、w2 ping 收 `pong id=22`。
+- 真实回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：305ms chat → 307ms thinking → 22602ms speaking → 22606ms tts.segment → 22780ms assistant.done → 24456ms 页面发 `playback.done`，**同毫秒 24456ms** 收 `rig act:nod` + `status idle`；15028ms 心跳 pong 正常；applied 记录 `sad`/`lean`/`nod`，结束「难过 sad / 动作：点头」；0 JS 报错。对比 P6.5：收尾延迟约 16s → 0ms。
+- 输出：`/tmp/hp_p66_accept.out`、`/tmp/hp_p66_result.json`、`/tmp/hp_p66_accept.png`。
+
+**结论：P6.6 PASS**（多连接会话隔离 + 回包直达；Python 289/Node 78 全绿，真实收尾 0ms 残尾）。**更正**：P6.5 所记「gateway 残尾 20s 级延迟」主要是多连接抢线假象；本回合 gateway 首包等待约 22.3s 属前段生成排队，与收尾链无关。新增 D29。

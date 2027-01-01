@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-285%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-289%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -181,6 +181,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 分镜多拍与动作编排（P6.3） | 真实页面实测：回复「别难过，我陪着你。周末要不要一起出门？」服务端生成 4 拍分镜 `sad@0 / lean@0 / thinking@9 / think@11`；TTS 两段分别携带 `sad+lean@0` 与 `thinking@0 + think@2`，第二段不再叠发 micro；页面时间线 2441ms 难过+凑近 → 4481ms 思考 → 4841ms 托腮思考，0 JS 报错。`加油，你一定可以的！` 触发 `happy+cheer`、`我来啦，让我看看～` 触发 `smile+peek`，均在音频开播 5ms 内执行；否定式安慰「别难过/别生气」不再被负面词抢走底色 |
 | 持续生命感与分层 rig（P6.5） | 真实页面待机 11s：自动在 `faceGaze`/`headLife` 图层触发 2 次视线与倾听微动（4.59s 左看、8.92s 轻点头），状态条全程保持「微笑 smile / 头部 -10°」不被微动改写；真实回合中动作（凑近）走 `headWrap`，说话结束后 10s 内又恢复 3 次待机微动，最终 `sad` 呼吸自动切到 5.8s；`sleepy` 呼吸 6.6s、默认 4.8s；0 JS 报错 |
 | 词级对齐（P6.4） | 真实页面实测（清掉 P6.3 旧测试缓存后）：三回合 `/api/tts/meta` 均 200，`seg.words` 词数分别为 6/6/4；「周末要不要一起出门？」`act:think` 锚在「要不要」，按 edge WordBoundary 计算 `525ms - 167.98ms = 357ms`，页面实测 357–360ms 后触发托腮；「别哭，我陪着你。」lean 锚在 offset 3（「我」），词时间 850ms 扣裁剪起点 158.6ms → 691ms，实测 692ms 应用（旧比例估时约 456ms，提前 235ms 的误差被消除）；旧缓存无 sidecar 时 `/api/tts/meta` 返回 `ready:false` 自动回退比例估时；0 JS 报错 |
+| 多连接会话隔离与即时收尾（P6.6） | 真实 8790：两个标签页各带 sessionStorage client_id 同时在线互不抢线（tab2 加入后 tab1 不重连）；原始双 WS（不同 client_id）各自收到 hello.ok / pong；真实回合 `playback.done` 发出与页面收到 `act:nod` + `status idle` 同为 24456ms（收尾残尾 旧约 16s → **0ms**）；0 JS 报错 |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
@@ -189,9 +190,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **285 passed**（非 live 276 + live 9）；Node 单测 **78/78**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/分层生命感 10/10、舞台时钟 6/6） |
+| 自动化测试 | 全量 **289 passed**（非 live 280 + live 9）；Node 单测 **78/78**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/分层生命感 10/10、舞台时钟 6/6） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D28）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D29）。
 
 ---
 
@@ -318,14 +319,14 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 276 passed, 9 deselected
+# 280 passed, 9 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 285 passed
+# 289 passed
 ```
 
 **Node 单测**

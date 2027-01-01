@@ -38,6 +38,22 @@
   const HISTORY_KEY = 'hermes-person.history.v1';
   const HISTORY_MAX = 50;
   const SESSION_KEY = 'hermes-person.session.v1';
+  const CLIENT_KEY = 'hp_client_id';  // P6.6：每个标签页稳定的 WS 会话 key（sessionStorage：刷新保留、新标签页独立）
+  let tabClientId = '';
+  function wsClientId() {
+    if (tabClientId) return tabClientId;
+    try {
+      const saved = sessionStorage.getItem(CLIENT_KEY);
+      if (saved) { tabClientId = saved; return tabClientId; }
+      tabClientId = (window.crypto && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : ('c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+      sessionStorage.setItem(CLIENT_KEY, tabClientId);
+    } catch (e) {
+      tabClientId = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
+    return tabClientId;
+  }
   // reconnect.js（退避 / 续传序号 / resume 消息构造）
   const backoff = window.hpReconnect.createBackoff();       // 0.5 → 1 → 2 → 5s（封顶）
   const seqTracker = window.hpReconnect.createSeqTracker(); // 当前 run 已处理消息序号（= 服务端 RunBuffer seq）
@@ -1205,7 +1221,9 @@
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const sock = new WebSocket(proto + '://' + location.host + '/ws');
+    const cid = wsClientId();
+    const wsUrl = proto + '://' + location.host + '/ws' + (cid ? '?client_id=' + encodeURIComponent(cid) : '');
+    const sock = new WebSocket(wsUrl);
     ws = sock;
     sock.onopen = function () {
       if (ws !== sock) return;

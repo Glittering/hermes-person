@@ -310,3 +310,24 @@
   - 真实回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：服务端 `sad@0 + lean@3` 正常分镜；`headWrap` 在 11.277s 播放托腮思考（1500ms），17.402s 切 sad，18.081s 播放凑近（1000ms，fade 19.162s 结束）；说话播放窗口内没有待机动画；19.162s 后 `talking=false`，20.062s/23.155s/27.170s/30.963s 待机 `headLife`/`faceGaze` 自动恢复（共 5 次），最终状态「难过 sad / 头部 -10°」、呼吸变量 5.8s；本回合 gateway `run.completed`/status idle 残尾到 35.033s 才回来（既有独立链路问题，收尾 nod 在 35.033s 触发），不影响待机生命感与分层验收。
   - 验收输出：`/tmp/hp_p65_accept.out`、`/tmp/hp_p65_result.json`、`/tmp/hp_p65_accept.png`。
 - 结论：**P6.5 PASS**。舞台已升级为分层叠加（身体呼吸/动作、头部角度/待机生命感/主动作/句级 micro、faceGaze 视线、face+lips 换帧），待机持续呼吸/眨眼/视线/倾听微动在真实页面跑通，动作期间 micro 可叠加；Python 285/Node 78 全绿，真实页面 0 JS 报错。
+
+## D29（P6.6 定稿，2027-01-01）：多连接会话隔离 + 回包直达（根治多标签页/窗口抢线导致的“收尾残尾”）
+
+- 背景/问题：P6.5 验收记录里 `playback.done` 19:43:09 已到服务端、页面却约 16s 后才收到收尾 `nod`/`idle`，当时误记为 gateway `run.completed` 残尾。P6.6 排查发现：`_SESSIONS` 只按 `settings.session_id` 共享一个 `ChatSession`，而 `ChatSession` 只有单个 `self.ws`，`attach()` 直接覆盖；用户同时开着 Safari / 其他标签页 / Dashboard iframe / Electron 小窗时，后连页面会抢走前面连接的 `hello.ok` / `pong` / `playback.done` 触发帧。
+- 根因证据：P6.5 验收服务端日志显示 `ws chat` 19:43:01、`ws playback.done` 19:43:09（与音频播完时刻一致），同期有多个额外 `WebSocket /ws [accepted]`（63893/63897/63898），最终收尾帧被发往其他连接；对生产 8790 做双 WS 探针时，第 2 个连接建立后第 1 个连接发送 hello/ping 收不到回包；`lsof` 可见 `com.apple`（用户浏览器）一直连着 8790。
+- 决定：
+  - **会话 key 按标签页隔离**（`app/server.py`）：`_SESSIONS: dict[tuple[str, str], ChatSession]`，key 为 `(settings.session_id, client_id)`；`client_id` 取自 WS query `?client_id=`，strip 后截断 64 字符，默认空串（旧客户端/历史测试仍共享 `("hermes-person-web", "")` 会话，resume 行为不变）。`_acquire_session(settings, client_id="")` 取/建会话；`ws_endpoint` 读取 `client_id` 并调用 `session.handle(msg, websocket)`。
+  - **同一会话多连接广播业务帧、回包直达请求方**（`ChatSession`）：
+    - `self._clients: list[WebSocket]` 替换单 `ws`（保留只读 `ws` property 兼容判空）；`attach()` 去重后 append；`detach()` / `_drop_client()` 只摘对应连接，最后一个连接断开时才清 `_voice` 并 `_cancel_voice_task()`；TTS/run/缓冲在断线后继续供重连 resume。
+    - 新增 `_raw_send_to(websocket, msg)`（失败只摘该连接）与 `_send_direct(websocket, msg)`（持 `_send_lock` 只发请求连接）；`_raw_send(msg)` 改为遍历 `_clients` 快照广播。`send()`/`send_many()` 仍然入 RunBuffer 并广播，所以同 `client_id` 复制标签页能收到相同 run 帧/收尾帧。
+    - `handle(msg, websocket=None)`：`hello.ok`、`pong` 走 `_send_direct`；`resume` 透传 `websocket`。`on_resume(run_id, last_seq, websocket=None)` 持 `_send_lock` 将 `resume.miss`、逐帧 replay、`resume.ok` 全部只发给重连请求方（`target = websocket or self.ws`），不再广播给同会话其他连接。
+  - **前端每标签页稳定 client_id**（`app/static/app.js`）：`CLIENT_KEY='hp_client_id'`，`sessionStorage` 保存（刷新保留同一会话可 resume，新标签页得到不同值），优先 `crypto.randomUUID()`，失败回退时间戳+随机串，sessionStorage 不可用回退内存值；`connect()` 拼接 `/ws?client_id=<encodeURIComponent>`。静态资源版本统一升 `?v=20270101-8`（顺手补齐之前漏升的 `rig.css?v=…-4`）。
+  - 不引入基于猜测的 gateway 状态轮询 `GET /v1/runs/{id}`；先验证真实收尾是否即时，若仍存在独立 gateway 延迟再另行取证处理。
+- 原因/取舍：不能简单把所有连接广播共享单 session——会导致多个标签页同时播同一段音频、互相串上下文。按 client_id 分会话后各自独立；同 client_id 复制标签页保留广播以保证状态同步，但 hello/pong/resume 必须直达请求方，否则仍会出现抢线与重连循环。旧 `/ws` 无 query 保持默认空 client_id 共享会话，保证旧测试与旧客户端兼容。
+- 自动化：红测 `1edc32c` 新增 `app/tests/test_ws_multi_client.py` 4 条（双 client_id 会话隔离与各自 pong、同 client_id 复制标签页广播 run/收尾且 pong 直达、client_id 重连 resume 与跨 client_id resume.miss、app.js client_id 接线），红测 4 failed。实现后第 3 条因重连早于第二段 delta 入缓冲出现测试时序竞态，补 `time.sleep(0.6)` 等断线期间第二段+run.completed 入缓冲后 4 passed；非 live **280 passed, 9 deselected**（11.35s）；全量 **289 passed**（43.55s，含 live 9）；Node **78/78**。
+- 真实 8790 验收（验收时重启 PID 92376；补 `_drop_client` 清理小改后最终重启 PID 92859；`/tmp/hp_p66_accept.py`，headless Chromium + 真实 Gateway，0 JS 报错）：
+  - 双标签页：tab1 `hp_client_id=66528ba5-66b1-4aa4-96ed-594bff54ba06`、tab2 `90b9ee20-39bb-4305-bd61-7c052fbde5fa`，两者均「已连接 · Hermes」、发送按钮可用；tab2 打开后 tab1 仍保持连接且 `wsUrls` 仅 1 条（未触发重连）。
+  - 原始双 WS 探针（client_id=probeA/probeB）：w1/w2 各自收到 `hello.ok`；w2 建立后 w1 ping → `pong id=11`、w2 ping → `pong id=22`，不再抢线。
+  - 真实回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：chat 305ms → thinking 307ms → speaking 22602ms → tts.segment 22606ms → assistant.done 22780ms → 页面 `playback.done` 24456ms，**同毫秒 24456ms** 收到 `rig act:nod` + `status idle`（收尾残尾 0ms，旧验收约 16s）；期间 15028ms 心跳 pong 正常；applied 含 `sad`/`lean`/`nod`，结束截图「难过 sad / 动作：点头」。该回合模型首包排队约 22.3s 属前段生成等待，与 P6.6 收尾链无关。
+  - 最终进程 PID 92859 复测双 WS 冒烟：A/B 各自 hello.ok、ping 各自 pong；输出 `/tmp/hp_p66_accept.out`、`/tmp/hp_p66_result.json`、`/tmp/hp_p66_accept.png`。
+- 结论：**P6.6 PASS**。多标签页/多窗口共用会话抢线已根治，收尾回包直达且 0ms 残尾；Python 289/Node 78 全绿，真实页面 0 JS 报错。**更正 D28 备注**：P6.5 验收中「gateway 残尾 20s 级延迟」至少主要是多连接抢线造成的假象，不能再据此断言 gateway 存在独立残尾；后续若再观察到收尾延迟，先看是否多连接/旧缓存/日志时间线再决定是否引入 gateway 状态查询。

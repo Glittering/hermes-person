@@ -243,8 +243,10 @@ async def get_tts(name: str):
 
 # ====================================================================== WS 会话
 
-# P2.4：按 session_id 持久化的会话（WS 断线重连复用同一 ChatSession，run 与出站缓冲不丢）
-_SESSIONS: dict[str, "ChatSession"] = {}
+# P2.4/P6.6：按 (session_id, client_id) 持久化的会话。
+# 同一标签页刷新（client_id 存 sessionStorage）仍复用同一 ChatSession，run 与出站缓冲不丢；
+# 不同标签页/窗口各有自己的会话与 WS，不再互相覆盖 session.ws 导致 hello/pong/收尾帧被抢走。
+_SESSIONS: dict[tuple[str, str], "ChatSession"] = {}
 
 
 class RunBuffer:
@@ -476,7 +478,7 @@ class ChatSession:
     UPSTREAM_RETRY_DELAYS = (0.3, 0.8, 2.0)  # 上游 Hermes 事件流中断后的续传退避（?last_seq=）
 
     def __init__(self, websocket: WebSocket | None = None, settings: Settings | None = None):
-        self.ws: WebSocket | None = websocket
+        self._clients: list[WebSocket] = [websocket] if websocket is not None else []
         self.settings = settings or get_settings()
         self.tts_enabled = True
         self.director = Director(tts_enabled=self.tts_enabled)
@@ -493,20 +495,32 @@ class ChatSession:
         # P3.1：当前待确认的 Hermes 审批 {run_id, request_id, execution_generation, choices}
         self._approval: dict | None = None
 
+    @property
+    def ws(self) -> WebSocket | None:
+        """当前最新挂接的连接（仅用于判空/兼容旧逻辑；广播走 _clients，直达走 _raw_send_to）。"""
+        return self._clients[-1] if self._clients else None
+
     async def start(self) -> None:
         self.client = make_client(self.settings)
 
     def attach(self, websocket: WebSocket) -> None:
-        """（重）连接挂到这个会话：之后所有消息发往新连接，等待中的 run 继续。"""
-        self.ws = websocket
+        """把连接挂到这个会话（P6.6：可同时挂多个连接；同 client_id 复制标签页时 run 帧广播给所有连接）。"""
+        if websocket not in self._clients:
+            self._clients.append(websocket)
+
+    def _drop_client(self, websocket: WebSocket) -> None:
+        """摘掉一个已断连接；仅当会话再无任何连接时才放弃未完成语音识别。"""
+        with contextlib.suppress(ValueError):
+            self._clients.remove(websocket)
+        if not self._clients:
+            self._voice = None
+            self._cancel_voice_task()
 
     def detach(self, websocket: WebSocket) -> None:
-        """连接断开：只摘连接（run / TTS / 缓冲继续，供重连 resume）；放弃该连接未完成的语音识别。"""
-        if self.ws is not websocket:
+        """连接断开：只摘该连接（run / TTS / 缓冲继续，供重连 resume）；最后一个连接断开时放弃未完成语音识别。"""
+        if websocket not in self._clients:
             return
-        self.ws = None
-        self._voice = None
-        self._cancel_voice_task()
+        self._drop_client(websocket)
 
     async def close(self) -> None:
         """彻底关闭会话（进程收尾/测试清理）：取消任务并 stop 当前 Hermes run。"""
@@ -533,33 +547,43 @@ class ChatSession:
                 self._record.append(msg)
             await self._raw_send(msg)
 
-    async def _raw_send(self, msg: dict) -> None:
-        """持锁发送（ws 未连接时静默丢弃：已入缓冲的帧之后由 resume 回放）。"""
-        ws = self.ws
-        if ws is None:
+    async def _raw_send_to(self, websocket: WebSocket | None, msg: dict) -> None:
+        """向指定连接发送（不经过 run 缓冲）；发送失败只摘掉该连接，不影响其他连接/会话。"""
+        if websocket is None:
             return
         try:
-            await ws.send_json(msg)
-        except Exception:  # 连接已断：摘掉该连接，会话/缓冲保留
-            if self.ws is ws:
-                self.ws = None
+            await websocket.send_json(msg)
+        except Exception:  # 连接已断：摘掉该连接（若已是最后一个连接则放弃未完成识别），会话/缓冲保留
+            self._drop_client(websocket)
+
+    async def _send_direct(self, websocket: WebSocket | None, msg: dict) -> None:
+        """直达回包（hello.ok / pong）：只发给请求方连接，不广播、不入 run 缓冲、不占续传 seq。"""
+        target = websocket if websocket is not None else self.ws
+        async with self._send_lock:
+            await self._raw_send_to(target, msg)
+
+    async def _raw_send(self, msg: dict) -> None:
+        """持锁广播到本会话所有已挂接连接（无连接时静默丢弃：已入缓冲的帧之后由 resume 回放）。"""
+        for ws in list(self._clients):
+            await self._raw_send_to(ws, msg)
 
     async def send_many(self, msgs: list[dict], *, record: bool = True) -> None:
         for m in msgs:
             await self.send(m, record=record)
 
-    async def handle(self, msg: Any) -> None:
+    async def handle(self, msg: Any, websocket: WebSocket | None = None) -> None:
         if not isinstance(msg, dict):
             return
         mtype = msg.get("type")
         if mtype == "hello":
-            await self.send({"type": "hello.ok", "catalog": catalog_dict(), "session_id": self.settings.session_id},
-                            record=False)
+            await self._send_direct(websocket, {
+                "type": "hello.ok", "catalog": catalog_dict(), "session_id": self.settings.session_id,
+            })
         elif mtype == "ping":
-            # P4.7：前端常驻心跳；立即回 pong，不进入 run 缓冲、不占续传 seq、不写日志
-            await self.send({"type": "pong", "id": msg.get("id")}, record=False)
+            # P4.7/P6.6：前端常驻心跳；立即回 pong 给请求方，不进入 run 缓冲、不占续传 seq、不写日志
+            await self._send_direct(websocket, {"type": "pong", "id": msg.get("id")})
         elif mtype == "resume":
-            await self.on_resume(msg.get("run_id"), msg.get("last_seq"))
+            await self.on_resume(msg.get("run_id"), msg.get("last_seq"), websocket=websocket)
         elif mtype == "chat":
             log.info("ws chat len=%d", len(str(msg.get("text") or "")))
             await self.on_chat(str(msg.get("text") or ""))
@@ -622,16 +646,18 @@ class ChatSession:
         while len(self._runs) > self.RUN_HISTORY:
             self._runs.popitem(last=False)
 
-    async def on_resume(self, run_id: Any, last_seq: Any) -> None:
-        """断线重连：持锁原子地回放缓冲里 seq > last_seq 的帧（各带 `_seq`），末尾发 resume.ok。
+    async def on_resume(self, run_id: Any, last_seq: Any, websocket: WebSocket | None = None) -> None:
+        """断线重连：持锁原子地只向重连方回放缓冲里 seq > last_seq 的帧（各带 `_seq`），末尾发 resume.ok。
 
         持锁期间 live 的 send 会排队等回放结束，保证客户端收到的帧严格有序且不重不漏。
-        找不到缓冲（服务重启/缓冲已过窗口）→ resume.miss，由前端复位界面。
+        找不到缓冲（服务重启/缓冲已过窗口/别的标签页的 run）→ resume.miss，由前端复位界面。
         """
+        target = websocket if websocket is not None else self.ws
         rid = run_id if isinstance(run_id, str) and run_id else None
         buf = self._runs.get(rid) if rid else self._record
         if buf is None:
-            await self.send({"type": "resume.miss", "run_id": rid}, record=False)
+            async with self._send_lock:
+                await self._raw_send_to(target, {"type": "resume.miss", "run_id": rid})
             return
         try:
             ls = int(last_seq) if last_seq is not None else 0
@@ -644,8 +670,8 @@ class ChatSession:
             for seq, msg in items:
                 replay = dict(msg)
                 replay["_seq"] = seq
-                await self._raw_send(replay)
-            await self._raw_send({
+                await self._raw_send_to(target, replay)
+            await self._raw_send_to(target, {
                 "type": "resume.ok",
                 "run_id": buf.run_id,
                 "from_seq": items[0][0] if items else None,
@@ -882,12 +908,15 @@ class ChatSession:
                 await asyncio.sleep(delay)
 
 
-def _acquire_session(settings: Settings) -> ChatSession:
-    """按 session_id 取/建会话：同一会话的 WS 断线重连复用同一 ChatSession（run 与缓冲不丢）。"""
-    session = _SESSIONS.get(settings.session_id)
+def _acquire_session(settings: Settings, client_id: str = "") -> ChatSession:
+    """按 (session_id, client_id) 取/建会话：同标签页刷新复用原 ChatSession（run 与缓冲不丢），
+    不同标签页/窗口互不抢线；不传 client_id（旧客户端/测试）回退到共享的空 client_id 会话。"""
+    cid = str(client_id or "").strip()[:64]
+    key = (settings.session_id, cid)
+    session = _SESSIONS.get(key)
     if session is None:
         session = ChatSession(settings=settings)
-        _SESSIONS[settings.session_id] = session
+        _SESSIONS[key] = session
     return session
 
 
@@ -908,7 +937,8 @@ def reset_sessions() -> None:
 async def ws_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     settings = get_settings()
-    session = _acquire_session(settings)
+    client_id = websocket.query_params.get("client_id") or ""
+    session = _acquire_session(settings, client_id)
     if session.client is None:
         await session.start()
     session.attach(websocket)
@@ -919,7 +949,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                 msg = json.loads(raw)
             except ValueError:
                 continue
-            await session.handle(msg)
+            await session.handle(msg, websocket)
     except WebSocketDisconnect:
         pass
     except Exception as exc:  # noqa: BLE001

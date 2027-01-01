@@ -1,6 +1,7 @@
 """P6.6 多连接会话安全：不同标签页按 client_id 隔离，同 client_id 多连接广播运行帧、直达回包不抢线。"""
 import asyncio
 import json
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -195,6 +196,7 @@ def test_client_id_reconnect_resumes_but_other_client_id_sees_miss(monkeypatch):
             got = recv_until(w1, lambda ms: any(m.get("delta") == "第一段，" for m in ms))
             last_seq = len(got)
 
+        time.sleep(0.6)          # 断线期间第二段 + run.completed 进入缓冲
         # 另一个标签页不能 resume 这轮 run
         with client.websocket_connect("/ws?client_id=other-tab") as other:
             other.send_json({"type": "resume", "run_id": "run_res", "last_seq": last_seq})
