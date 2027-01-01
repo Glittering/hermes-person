@@ -108,13 +108,14 @@ def test_ws_voice_full_flow_transcript_then_run(monkeypatch):
     assert stt_calls == [(b"webm-part1webm-part2", "audio/webm;codecs=opus")]
     ctrl = [m for m in msgs if m["type"] != "tts.segment"]
     assert [m["type"] for m in ctrl] == ["transcript", "status", "rig", "status",
-                                          "assistant.delta", "assistant.delta", "assistant.done"]
+                                          "assistant.delta", "assistant.delta", "rig", "assistant.done"]
     assert ctrl[0] == {"type": "transcript", "text": "今天天气怎么样？", "final": True}
     assert ctrl[1] == {"type": "status", "state": "thinking", "run_id": None}
-    assert ctrl[2] == {"type": "rig", "cmd": {"act": "think"}}
+    assert ctrl[2] == {"type": "rig", "cmd": {"act": "think", "emote": "thinking"}}
     assert ctrl[3] == {"type": "status", "state": "speaking", "run_id": "run_v"}
     assert "".join(m["delta"] for m in ctrl[4:6]) == "今天天气不错哦。"
-    assert ctrl[6] == {"type": "assistant.done", "text": "今天天气不错哦。"}
+    assert ctrl[6] == {"type": "rig", "cmd": {"emote": "smile"}}     # P5.2 中性回复默认微笑底色
+    assert ctrl[7] == {"type": "assistant.done", "text": "今天天气不错哦。"}
     assert tail == [
         {"type": "rig", "cmd": {"act": "nod"}},
         {"type": "status", "state": "idle", "run_id": "run_v"},
@@ -277,7 +278,9 @@ def test_ws_voice_barge_in_stop_then_wav_utterance_starts_new_run(monkeypatch):
         ctrl = [m for m in msgs if m["type"] != "tts.segment"]
         assert ctrl[0] == {"type": "transcript", "text": "我插一句", "final": True}
         assert [m["type"] for m in ctrl] == ["transcript", "status", "rig", "status",
-                                              "assistant.delta", "assistant.done"]
+                                              "assistant.delta", "rig", "assistant.done"]
+        assert ctrl[5] == {"type": "rig", "cmd": {"emote": "smile"}}   # P5.2 中性回复默认微笑底色
+        assert ctrl[6] == {"type": "assistant.done", "text": "插话后的回复。"}
         ws.send_json({"type": "playback.done", "run_id": "run_2"})
         tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
         assert tail[0] == {"type": "rig", "cmd": {"act": "nod"}}
@@ -325,7 +328,9 @@ def test_ws_voice_start_interrupts_active_run(monkeypatch):
         assert not any("残帧" in str(m) for m in msgs)
         ctrl = [m for m in msgs if m["type"] != "tts.segment"]
         assert [m["type"] for m in ctrl] == ["transcript", "status", "rig", "status",
-                                              "assistant.delta", "assistant.done"]
+                                              "assistant.delta", "rig", "assistant.done"]
+        assert ctrl[5] == {"type": "rig", "cmd": {"emote": "smile"}}   # P5.2 中性回复默认微笑底色
+        assert ctrl[6] == {"type": "assistant.done", "text": "语音来的回复。"}
         ws.send_json({"type": "playback.done", "run_id": "run_2"})
         tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
         assert tail[0] == {"type": "rig", "cmd": {"act": "nod"}}

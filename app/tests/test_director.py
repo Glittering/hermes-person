@@ -303,23 +303,42 @@ def test_fallback_waits_until_sentence_end_or_16_chars():
     assert rigs(m) == [{"emote": "sad", "act": "lean", "fx": "sweat"}]
 
 
-def test_explicit_emote_blocks_semantic_fallback():
+def test_semantic_plan_overrides_wrong_model_emote():
+    # 语义导演以正文为准：模型把安慰写成 [emote:smile] 时，按正文纠正成 sad
     d = started_director()
     m = d.on_frame({"event": "message.delta", "delta": "[emote:smile] 我的眼角有点热，主人你别哭呀。"})
-    assert rigs(m) == [{"emote": "smile"}]
+    assert rigs(m) == [{"emote": "smile"}, {"emote": "sad", "act": "shake", "fx": "sweat"}]
     done = d.on_frame({"event": "run.completed", "run_id": "r1"})
-    assert rigs(done) == [{"act": "nod"}]       # 模型显式 emote 优先，不被 sad 兜底覆盖
+    assert rigs(done) == [{"act": "nod"}]
+
+
+def test_semantic_plan_same_as_model_tags_emits_no_extra_rigs():
+    d = started_director()
+    m = d.on_frame({"event": "message.delta", "delta": "[act:shy][emote:shy] 人家害羞啦。"})
+    assert rigs(m) == [{"act": "shy"}, {"emote": "shy"}]
+    done = d.on_frame({"event": "run.completed", "run_id": "r1"})
+    assert rigs(done) == [{"act": "nod"}]
+
+
+def test_real_comfort_turn_overrides_model_happy_to_sad_without_duplicate_lean():
+    # 2027-01-01 实测召回：用户说累，模型原文 [act:lean][emote:happy] 累了就放下来，主人，我抱你～
+    d = started_director()
+    m = d.on_frame({"event": "message.delta",
+                    "delta": "[act:lean] [emote:happy] 累了就放下来，主人，我抱你～"})
+    assert rigs(m) == [{"act": "lean"}, {"emote": "happy"}, {"emote": "sad"}]  # 不重复发 lean
+    assert d._last_emote == "sad" and d._last_act == "lean"
 
 
 def test_invalid_emote_aliases_question_and_think_are_normalized():
     d = started_director()
-    m = d.on_frame({"event": "message.delta", "delta": "[emote:question] 你好呀。"})
-    assert rigs(m) == [{"emote": "thinking"}]    # 别名转成合法 thinking，且视为已有显式 emote
+    m = d.on_frame({"event": "message.delta", "delta": "[emote:question] 这是什么呢？"})
+    # 别名转成合法 thinking+think；正文语义同为疑惑，不重复发
+    assert rigs(m) == [{"emote": "thinking", "act": "think"}]
     d.on_frame({"event": "run.completed", "run_id": "r1"})
 
     d2 = started_director()
-    m2 = d2.on_frame({"event": "message.delta", "delta": "[emote:think] 你好呀。"})
-    assert rigs(m2) == [{"emote": "thinking"}]
+    m2 = d2.on_frame({"event": "message.delta", "delta": "[emote:think] 这是为什么呢？"})
+    assert rigs(m2) == [{"emote": "thinking", "act": "think"}]
 
 
 def test_explicit_act_without_emote_gets_fallback_emote_only():
@@ -346,5 +365,5 @@ def test_short_reply_fallback_at_completion_skips_duplicate_nod():
 def test_fallback_triggers_at_16_chars_without_sentence_end():
     d = started_director()
     m = d.on_frame({"event": "message.delta", "delta": "今天心情真的超级特别开心呀好想和你分享"})
-    assert len(d.text) == 20
+    assert len(d.text) == 19
     assert rigs(m) == [{"emote": "happy", "act": "bounce"}]

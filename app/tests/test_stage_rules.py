@@ -10,6 +10,8 @@ from app.stage_rules import classify_performance
     [
         ("我的眼角有点热，主人你别哭呀。", "sad", "shake", "sweat"),
         ("听起来好难过，抱抱你。", "sad", "lean", "sweat"),
+        ("好呀，主人，靠一靠～我在这儿。", "sad", "lean", None),
+        ("来，抱你。软软地抱着你，什么事跟我说一声。", "sad", "lean", None),
         ("哈哈，笑得我也跟着乐起来了～", "happy", "bounce", None),
         ("好呀！", "happy", "bounce", None),
         ("我笑了。", "happy", None, "sparkle"),
@@ -66,3 +68,10 @@ def test_comfort_wins_over_greeting_word():
     # “主人”是招呼词，但整句在安慰不要哭，不能让招呼压过难过
     plan = classify_performance("我的眼角有点热，主人你别哭呀。")
     assert plan["emote"] == "sad" and plan["act"] == "shake"
+
+
+def test_comfort_reply_beats_greeting_happy_word():
+    # 实测召回：用户说难过，模型回“好呀，主人，靠一靠～我在这儿。”
+    # 不能因为“好呀”判成开心蹦跳，应识别成安慰（难过底色 + 凑近）
+    plan = classify_performance("好呀，主人，靠一靠～我在这儿。")
+    assert plan == {"emote": "sad", "act": "lean"}

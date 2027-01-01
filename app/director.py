@@ -2,9 +2,12 @@
 
 纯逻辑、无 IO，便于单测（docs/开发计划.md §3.3）：
 - 状态机：idle → thinking（on_chat 本地立即触发，实测 SSE 没有 run.started）→ speaking（首个 delta）→ idle
-- 表演映射：chat→act:think；tool.started→按 catalog.TOOL_MOVES 映射动作（未命中回退 act:lean，同 run 2.5s 节流）；
-  tool.completed(error)→emote:sad+fx:sweat；approval.request→approval 审批条消息 + act:tilt（P3.1）；
-  run.completed→act:nod；run.failed/cancelled→emote:speechless+fx:sweat；stop→status idle + rig emote neutral
+- 表演映射：chat→act:think+emote:thinking（思考底色持续到回复表演）；tool.started→按 catalog.TOOL_MOVES 映射动作
+  （未命中回退 act:lean，同 run 2.5s 节流）；tool.completed(error)→emote:sad+fx:sweat；approval.request→
+  approval 审批条消息 + act:tilt（P3.1）；run.completed→act:nod；run.failed/cancelled→emote:speechless+fx:sweat；
+  stop→status idle + rig emote neutral
+- P5.2 语义兜底：模型没给合法 emote 标签时，首句末/16 字处用 app.stage_rules 分类器补表演，流终仍没有则
+  默认 emote:smile；模型显式 emote 始终优先（不被兜底覆盖）；emote 别名 question/think 归一到 thinking。
 - 标签流式剥离：正文里的 `[emote|act|fx|tilt:值]` 立刻转成 rig 消息，不进气泡/朗读文本。
   未闭合的 `[` 尾巴（≤32 字符）暂存等下一个 delta；超长 / 非白名单类型当普通文本原样放行；非法值丢弃并 warn。
 - 白名单（唯一来源 app/catalog.py）：emote 只开放 MODEL_EMOTIONS（talk/blink 不行）；act 每轮只采纳第一个；
@@ -21,6 +24,7 @@ from typing import Callable
 
 from app import catalog as catalog_mod
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS, TILT
+from app.stage_rules import classify_performance
 
 log = logging.getLogger("hermes_person.director")
 
@@ -31,6 +35,8 @@ LEAN_THROTTLE_S = 2.5
 APPROVAL_CHOICES = ("once", "session", "always", "deny")
 APPROVAL_COMMAND_MAX = 600
 APPROVAL_DESC_MAX = 300
+EMOTE_ALIASES = {"question": "thinking", "think": "thinking", "疑问": "thinking"}
+_SENTENCE_END_RE = re.compile(r"[。！？!?~～…\n]")
 
 
 def _tool_move(tool: str) -> dict:
@@ -49,12 +55,12 @@ def _approval_request_id(frame: dict) -> str:
 def _build_stage_instructions() -> str:
     """P1.6 舞台协议（D3）：作为 /v1/runs 的 instructions 附加给模型（≤300 字，白名单取自 catalog）。"""
     return (
-        "舞台协议：回复中可插入隐藏标签（不朗读）\n"
+        "舞台标签（隐藏不朗读）\n"
         f"[emote:表情] {'/'.join(MODEL_EMOTIONS)}\n"
         f"[act:动作] {'/'.join(ACTIONS)}\n"
         f"[fx:特效] {'/'.join(FX)}\n"
         f"[tilt:角度] {TILT['min']}~{TILT['max']}\n"
-        "规则：最多1个act+1个emote；放句首/句尾；不确定不加；不解释。"
+        "像朋友口语聊天，先接情绪；每轮1个emote，最多1个act；不确定选smile；不解释。"
     )
 
 
@@ -74,8 +80,12 @@ class Director:
         self.text = ""            # 已产出的纯文本（累计）
         self.tts_segments = 0     # 本轮 TTS 句数（P1.5 由 server 调 note_tts_segment）
         self._buf = ""
+        self._clean_text = ""     # 已剥离标签的正文（供 P5.2 语义兜底分类）
         self._saw_delta = False
         self._act_used = False
+        self._saw_emote = False
+        self._saw_fx = False
+        self._fallback_done = False
         self._last_lean: float | None = None
         self.approval_request_id: str | None = None   # P3.1：当前待用户确认的审批请求号
         self._resolved_approvals: set[str] = set()    # 本轮已处理过的审批号（去重 approvals.responded）
@@ -88,15 +98,21 @@ class Director:
         self.text = ""
         self.tts_segments = 0
         self._buf = ""
+        self._clean_text = ""
         self._saw_delta = False
         self._act_used = False
+        self._saw_emote = False
+        self._saw_fx = False
+        self._last_emote = "thinking"
+        self._last_act = "think"
+        self._fallback_done = False
         self._last_lean = None
         self.approval_request_id = None
         self._resolved_approvals = set()
         self.state = "thinking"
         return [
             {"type": "status", "state": "thinking", "run_id": None},
-            _rig(act="think"),
+            _rig(act="think", emote="thinking"),
         ]
 
     def set_run_id(self, run_id: str | None) -> None:
@@ -199,6 +215,7 @@ class Director:
                 out += self._emit_text(self._buf)
                 self._buf = ""
             break
+        out += self._maybe_fallback()
         return out
 
     def _emit_text(self, chunk: str) -> list[dict]:
@@ -212,6 +229,7 @@ class Director:
         if not chunk:
             return []
         self.text += chunk
+        self._clean_text += chunk
         return [{"type": "assistant.delta", "delta": chunk}]
 
     @staticmethod
@@ -232,7 +250,16 @@ class Director:
     def _handle_tag(self, kind: str, value: str) -> list[dict]:
         value = value.strip()
         if kind == "emote":
+            raw = value
+            value = EMOTE_ALIASES.get(raw, value)
             if value in MODEL_EMOTIONS:
+                self._saw_emote = True
+                self._last_emote = value
+                if raw in EMOTE_ALIASES and not self._act_used:
+                    # 模型写 emote:question/think 本意是“疑惑/思考”，顺手补托腮动作
+                    self._act_used = True
+                    self._last_act = "think"
+                    return [_rig(emote=value, act="think")]
                 return [_rig(emote=value)]
             log.warning("忽略非法 emote 标签: %r", value)
             return []
@@ -244,9 +271,11 @@ class Director:
                 log.warning("单轮只采纳第一个 act，忽略: %r", value)
                 return []
             self._act_used = True
+            self._last_act = value
             return [_rig(act=value)]
         if kind == "fx":
             if value in FX:
+                self._saw_fx = True
                 return [_rig(fx=value)]
             log.warning("忽略非法 fx 标签: %r", value)
             return []
@@ -270,6 +299,51 @@ class Director:
         self._buf = ""
         return self._emit_text(rest)
 
+    def _maybe_fallback(self, *, force: bool = False) -> list[dict]:
+        """P5.2：服务端语义导演（每轮最多一次，按正文语义为最终依据）。
+
+        - 模型标签只是增强线索：正文命中语义规则时，以语义方案为准；若与模型已发的
+          emote/act 不同会补发纠正指令（相同则不重复发）；
+        - 正文没有命中规则时：流式阶段不动；force=True 收尾时，模型给过 emote 就保留，
+          否则补默认 smile，避免停在 thinking 底色；
+        - 触发时机：流式阶段首句句末（≥2 字）或正文 ≥16 字；force 用于流终兜底。
+        """
+        if self._fallback_done:
+            return []
+        text = self._clean_text.strip()
+        if not text:
+            return []
+        if not force:
+            has_end = bool(_SENTENCE_END_RE.search(text))
+            if not ((has_end and len(text) >= 2) or len(text) >= 16):
+                return []
+        plan = classify_performance(text)
+        if plan is None:
+            if not force:
+                return []
+            if self._saw_emote:
+                self._fallback_done = True
+                return []                 # 模型自身的合法 emote 保留，不覆盖
+            plan = {"emote": "smile"}
+        cmd: dict = {}
+        want_emote = plan.get("emote")
+        if want_emote and want_emote != self._last_emote:
+            cmd["emote"] = want_emote
+            self._last_emote = want_emote
+            self._saw_emote = True
+        want_act = plan.get("act")
+        if want_act and want_act != self._last_act:
+            cmd["act"] = want_act
+            self._last_act = want_act
+            self._act_used = True
+        if plan.get("fx") and not self._saw_fx:
+            cmd["fx"] = plan["fx"]
+            self._saw_fx = True
+        self._fallback_done = True
+        if not cmd:
+            return []
+        return [_rig(**cmd)]
+
     # ------------------------------------------------------------ 工具事件
 
     def _on_tool_started(self, frame: dict) -> list[dict]:
@@ -279,7 +353,12 @@ class Director:
         now = self._clock()
         if self._last_lean is None or now - self._last_lean >= LEAN_THROTTLE_S:
             self._last_lean = now
-            out.append(_rig(**_tool_move(tool)))
+            move = _tool_move(tool)
+            if move.get("emote"):
+                self._last_emote = move["emote"]
+            if move.get("act"):
+                self._last_act = move["act"]
+            out.append(_rig(**move))
         return out
 
     def _on_tool_completed(self, frame: dict) -> list[dict]:
@@ -287,6 +366,8 @@ class Director:
         out = [{"type": "tool", "phase": "completed", "tool": frame.get("tool") or "",
                 "error": error, "duration": frame.get("duration")}]
         if error:
+            self._saw_emote = True     # 工具失败已是本轮底色，中性正文不覆盖成 smile
+            self._last_emote = "sad"
             out.append(_rig(emote="sad", fx="sweat"))
         return out
 
@@ -310,6 +391,7 @@ class Director:
             msg["execution_generation"] = gen
         self.approval_request_id = rid
         self._resolved_approvals.discard(rid)
+        self._last_act = "tilt"
         return [msg, _rig(act="tilt")]
 
     def on_approval_resolved(self, request_id: str, choice: str) -> list[dict]:
@@ -344,11 +426,15 @@ class Director:
 
     def _finish_completed(self) -> list[dict]:
         out = self._close_pending_approval("completed") + self._flush()
+        fb = self._maybe_fallback(force=True)
+        out += fb
+        fb_has_act = any("act" in (m.get("cmd") or {}) for m in fb)
         done = self._done_msg()
         if self.tts_enabled and self.tts_segments > 0:
             out.append(done)          # 还有语音句子没播完：等前端 playback.done 再 nod + idle
             return out
-        out.append(_rig(act="nod"))
+        if not fb_has_act:            # 兜底刚给过 act（如 greet 的 nod）就不立刻重复 nod
+            out.append(_rig(act="nod"))
         out.append(done)
         self.state = "idle"
         out.append({"type": "status", "state": "idle", "run_id": self.run_id})

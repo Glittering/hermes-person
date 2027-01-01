@@ -590,3 +590,25 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 **生产部署**：8790 已重启为 P4.6+P4.7（新 PID 51463，旧进程 47554 `kill -9`；旧日志备份 `/tmp/hermes-person-run.log.pre-p47`），`lsof -p 51463 -a -iTCP` 确认 2 条 Edge 预热长连接 ESTABLISHED；Chromium 验收后生产 WS 正常。8791 隔离实例已清理。
 
 **结论：P4.7 PASS**（红测 `3e5b8b3` → 实现 `3b66c44`；非 live 182 + live 9 绿、Node 62/62；真实 Chromium 心跳 3 ping/3 pong、断网 1.2s 自动判死并重连、恢复后 0 JS 报错；生产 8790 在线）。新增 D20。
+
+## P5.1–P5.2 角色表演自然化：情绪底色生命周期 + 服务端语义导演（2027-01-01）
+
+**背景/问题**：用户反馈「agent 跟动作表情没有任何联系」「感觉还是不能像人一样自然」。旧链路三类问题：① 60 条历史 `hermes-person-web` assistant 消息中仅 22 条带合法 emote、28 条有任意合法表演，`[emote:question]` 等非法值被丢弃；② 旧 `rig.js` 在动作结束 4.2s 后自动 `setEmotion('smile')`，`run.completed`/`playback.done` 的 `act:nod` 也把表情切回 smile，做哭表情后会自己变回微笑；③ 真实联调发现免费模型会把安慰正文标成 `[act:lean] [emote:happy]`（如「累了就放下来，主人，我抱你～」），若盲信模型显式 emote 仍会停在开心。
+
+**实现**：
+- `app/static/rig.js`（P5.1）：删除 4.2s `resetTimer` 自动回 smile；`emote` 仅由显式 `{emote}` 更新并保持到下一次显式 emote；`act` 只做动作和动作自带特效、结束只回 `act='待机中'` 不清表情；`emote-only` 指令不取消动作收尾；`on_chat` 发 `{"act":"think","emote":"thinking"}`；清理未使用 `baseEmote` 字段。
+- `app/stage_rules.py`（新增，P5.2）：纯规则 `classify_performance(text)`，规则与边界见 D22；离线回放 60 条历史回复（中间规则版本）：有合法表演 28/60 → 60/60（语义命中 50/60、默认微笑 10/60；20 条无标签消息中 13 条命中规则）。
+- `app/director.py`（P5.2）：每轮最多一次语义兜底（首句句末 ≥2 字或正文 ≥16 字；流终 force 时无规则且模型无合法 emote 则默认 smile）；**语义方案优先**，用 `_last_emote`/`_last_act` 去重并纠正错误模型标签；别名 `question/think/疑问→thinking` 无 act 时合并 `act:think`；工具失败置 sad 防覆盖；`STAGE_INSTRUCTIONS` 299 字（≤300 契约）。
+- 静态资源版本升至 `?v=20270101-3`（`index.html`）。
+
+**自动化测试**（红测 `9e7a967` → 实现转绿并修正语义优先）：
+- Python `test_stage_rules.py` 21 条（含 comfort 2 条）；`test_director.py` 31 条（含语义覆盖错误模型 emote、同标签不重复、真实安慰回合回归、别名等）；全量**非 live 215 passed, 9 deselected**（7.67s）；**全量 224 passed**（39.20s，含 live 9）。
+- Node 新增 `test_rig_lifecycle.js` 5 条，7 文件合计 **67/67**（0 fail）。
+
+**真实 8790 UI 验收**（`/tmp/hp_p5_accept.py`，headless Chromium 直连真实 Hermes gateway；最新一轮输入「我今天有点委屈，你安慰我一下好吗」）：
+- 页面连接正常（`已连接 · Hermes`），0 JS 报错。
+- WS 帧时间线：t=158ms `thinking` + `{"act":"think","emote":"thinking"}`；t=3929ms `speaking` + `{"act":"sway"}` + `{"emote":"happy"}` + delta「委屈就说给我听，我先不急着哭。」（模型原始标签为 `[act:sway] [emote:happy]`，与正文不符）；t=3940ms 服务端语义导演补发 `{"emote":"sad","act":"lean","fx":"sweat"}` 纠正；t=7403ms `{"act":"nod"}` + `idle`。
+- 页面 DOM 时间线：t=161ms 思考 thinking / 托腮；t=4001ms 难过 sad / 凑近；4001–6963ms 说话期间 head 在 talk↔sad 交替（口型驱动）；t=7440ms 点头收尾仍 sad；t=8402ms（回合结束 1s 后）仍为「难过 sad · 头部 -10°」，未回微笑。结束态截图 `/tmp/hp_p5_accept.png`。
+- 对比证据：本轮修正前两次安慰实测（「我有点难过，你抱抱我好吗」「今天工作好累，想要你抱我一下」）模型均输出 `[act:lean] [emote:happy]`，当时显式优先导致页面最终显示开心 happy（现场帧记录 final `开心 happy`，已被新验收覆盖）；修正后同一路径语义 sad+lean 覆盖错误 happy，并保留模型 act lean 不重复发。
+
+**结论：P5.1–P5.2 PASS**（红测 `9e7a967` → 实现转绿并修正为语义优先；全量 224 passed、Node 67/67；真实页面从思考→难过+凑近→说话口型→点头收尾→idle 持续保持难过，0 JS 报错；语义导演修正模型错误 happy 标签）。**剩余**：P5.3 跨轮 mood 延续/衰减、长回复句级微动作、审批/工具叠加强化；P5.4 可选小成本模型语义分类；首轮偶发 ~20s 级模型思考延迟仍未处理。新增 D22。

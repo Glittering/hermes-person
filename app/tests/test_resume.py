@@ -146,16 +146,19 @@ def test_resume_replays_missed_deltas_after_ws_disconnect(monkeypatch):
             # 只回放丢失的帧：第一条是 seq=5 的 delta2，已收到的 1..4 不重发
             assert frames[0] == {"type": "assistant.delta", "delta": "第二段。", "_seq": 5, "run_id": "run_res"} or (
                 frames[0].get("_seq") == 5 and frames[0].get("delta") == "第二段。")
-            assert [f["_seq"] for f in frames] == [5, 6, 7] or [f["_seq"] for f in frames] == sorted(f["_seq"] for f in frames)
+            assert [f["_seq"] for f in frames] == [5, 6, 7, 8] or [f["_seq"] for f in frames] == sorted(f["_seq"] for f in frames)
             deltas = [f for f in frames if f["type"] == "assistant.delta"]
             assert [d["delta"] for d in deltas] == ["第二段。"]      # 无重复「第一段，」
+            # P5.2：中性回复流终补默认微笑底色（在 assistant.done 之前）
+            rigs = [f for f in frames if f["type"] == "rig"]
+            assert [r["cmd"] for r in rigs] == [{"emote": "smile"}]
             done = [f for f in frames if f["type"] == "assistant.done"]
             assert len(done) == 1 and done[0]["text"] == "第一段，第二段。"
             segs = [f for f in frames if f["type"] == "tts.segment"]
             assert len(segs) == 1 and segs[0]["text"] == "第一段，第二段。" and segs[0]["run_id"] == "run_res"
             assert segs[0]["seq"] == 0 and isinstance(segs[0]["_seq"], int)   # 业务 seq 与续传 _seq 不冲突
-            assert ok == {"type": "resume.ok", "run_id": "run_res", "from_seq": 5, "to_seq": 7,
-                          "last_seq": 7, "replayed": 3, "truncated": False, "state": "speaking"}
+            assert ok == {"type": "resume.ok", "run_id": "run_res", "from_seq": 5, "to_seq": 8,
+                          "last_seq": 8, "replayed": 4, "truncated": False, "state": "speaking"}
 
             # resume 之后 live 继续：playback.done 收尾
             ws2.send_json({"type": "playback.done", "run_id": "run_res"})
@@ -186,7 +189,7 @@ def test_resume_without_run_id_uses_current_buffer(monkeypatch):
             first = [recv_json(ws1), recv_json(ws1)]
             assert first == [
                 {"type": "status", "state": "thinking", "run_id": None},
-                {"type": "rig", "cmd": {"act": "think"}},
+                {"type": "rig", "cmd": {"act": "think", "emote": "thinking"}},
             ]
         time.sleep(0.8)
 

@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-166%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-224%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -153,7 +153,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | **语音** | 打字，或外挂一个 TTS | 按住说话 + 连续对话（VAD 自动断句/开口打断）+ 按句流式 TTS + 音量口型 |
 | **工具调用** | 一行状态，或者看不到 | 工具事件 → 细分表情动作 + 工具行 + 完成/报错反馈 |
 | **审批** | 后台黑盒 / 命令行 | 歪头等待 + 审批条（允许本次 / 拒绝 / 停止关闭） |
-| **角色表演** | 固定头像或没有 | 2D 分层立绘 + 表情/动作/特效 + 模型标签协议 |
+| **角色表演** | 固定头像或没有 | 2D 分层立绘 + 情绪底色保持 + 服务端语义导演（按正文纠偏/兜底，模型标签作增强） |
 | **桌面存在感** | 浏览器标签页 | 透明置顶小窗 + Dashboard 原生标签页 |
 
 ---
@@ -174,18 +174,19 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 语音首声稳定性（P4.4） | 现场「文字出来约 5.1s 后才出声」根因是首句 edge_tts `NoAudioReceived` 后降级 CLI；隔离真机模拟首块前失败并重试：日志 `第 1/2 次失败…立即重试`，文字→首段 **1.28s**；无终止符残尾「好啦~」seq0 在 `assistant.done` 前 0.05s 发出，不再等 gateway 自动语音拖后的 `run.completed` |
 | 语音首声再提速（P4.5） | Edge TTS 长连接池：2 条预热连接 **0.83s** 就绪；热连接流式首块 **0.20–0.24s**（冷握手约 0.83s）；隔离真机有逗号回复文字→首段 **0.42s**（原 P4.4 约 1.23s），Safari 首音频 +0.52s；无标点整句仍受 0.9s 残尾静默窗主导（约 1.67s）；空闲 10/30/60s 后连接仍可复用 |
 | 短句首声（P4.6） | 语气波浪号 `~`/`～` 句末即时切句：隔离真机「好呀~」首 delta +2.27s → `tts.segment` +2.64s（**文字→首段 0.37s**，旧 1.67s 残尾静默）；「…面馆，热乎乎的还饱呢~」两段 0.37s/0.41s 出段；`10~20`、`3～5`、`a~b` 范围不误切 |
-| 静态资源防缓存（P4.7.1） | 真实 Safari 复现旧 `reconnect.js` + 新 `app.js` 混用导致按钮全灰、无 `/ws`；加 `?v=20270101-1` 与 `Cache-Control: no-cache, must-revalidate` 后刷新，7 个带版本资源全部加载、`/ws` 建立、恢复「已连接 · Hermes」 |
+| 静态资源防缓存（P4.7.1） | 真实 Safari 复现旧 `reconnect.js` + 新 `app.js` 混用导致按钮全灰、无 `/ws`；加 `?v=` 与 `Cache-Control: no-cache, must-revalidate` 后刷新，7 个带版本资源全部加载、`/ws` 建立、恢复「已连接 · Hermes」 |
+| 表情/动作跟内容联动（P5.1–P5.2） | 真实页面实测安慰回合：模型原标签 `[act:sway][emote:happy]` 与正文不符，服务端语义导演按「委屈…哭」纠偏为 `emote:sad + act:lean + fx:sweat`；页面时间线 思考 → 难过+凑近（说话时 sad↔talk 口型）→ 停顿后点头收尾 → idle 后持续保持难过（8.4s 仍 sad，无 4.2s 自动回微笑）；离线回放 60 条历史回复，有合法表演 28/60 → 60/60（50 条语义命中 + 10 条默认微笑） |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
 | 播报中点击停止 → 音频暂停 | **1.1ms**（Gate P2 实测 0.2ms） |
-| 模型舞台标签命中率 | **1/1（100%）**，原始输出无 `[...]` 残留 |
+| 语义导演覆盖（离线回放 60 条） | 有合法表演 **28/60 → 60/60**；其中语义规则命中 50/60、默认微笑 10/60；20 条无标签消息中 13 条命中规则 |
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **193 passed**（非 live 184 + live 9）；Node 单测 **62/62**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12） |
+| 自动化测试 | 全量 **224 passed**（非 live 215 + live 9）；Node 单测 **67/67**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪生命周期 5/5） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D20）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D22）。
 
 ---
 
@@ -311,14 +312,14 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 157 passed, 9 deselected
+# 215 passed, 9 deselected
 ```
 
 **全量（需要真实 Hermes Gateway 和网络 TTS）**
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 166 passed
+# 224 passed
 ```
 
 **Node 单测**
@@ -330,6 +331,7 @@ node --test app/tests/test_reconnect.js     # 自动重连/续聊 7/7
 node --test app/tests/test_mouth_driver.js  # 音量口型驱动 8/8
 node --test app/tests/test_p32_desktop.js   # Electron 小窗契约 8/8
 node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
+node --test app/tests/test_rig_lifecycle.js # 情绪底色/动作收尾生命周期 5/5
 ```
 
 ---
@@ -349,6 +351,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 - 全双工实时语音流（接入实时语音引擎，支持边说边打断）
 - Electron 安装包打包、签名与公证
 - 角色/素材扩展：多套立绘、动作编排器
+- 表演继续演化（P5.3/P5.4）：跨轮 mood 延续与衰减、长回复句级微动作、可选小模型语义分类
 
 ---
 
@@ -360,7 +363,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 
 ## 📚 文档与致谢
 
-- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D21](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
+- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D22](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
 - [Electron 小窗说明](desktop/README.md) · [Dashboard 插件说明](plugin/README.md)
 - 后端内核：[Hermes Agent](https://github.com/NousResearch/hermes-agent)；TTS：[edge-tts](https://github.com/rany2/edge-tts)；繁转简：内置 vendored [opencc-python-reimplemented](https://github.com/poikilos/opencc-python-reimplemented)（Apache-2.0）
 

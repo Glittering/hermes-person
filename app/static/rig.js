@@ -1,8 +1,10 @@
 /* 立绘表演器（从「对话立绘试玩页」抽离）
  *
  * 对外只暴露：window.rig = { apply(cmd), setTalking(bool), setCatalog(c), setMouthLevel(v), setMouthOpen(bool) }
- *   - apply({emote?, act?, fx?, tilt?})  执行一条表演指令（语义同试玩页 executeCommand：
- *       act 自带 emote/fx；显式 emote 优先于动作自带表情；tilt 会 clamp 到白名单范围并保持）
+ *   - apply({emote?, act?, fx?, tilt?})  执行一条表演指令：
+ *       P5.1 情绪生命周期：emote 更新“当前底色”并保持到下一次显式 emote；
+ *       act 只负责一次性动作（+动作自带 fx），不再覆盖表情底色，动作结束也不自动回 smile；
+ *       tilt 会 clamp 到白名单范围并保持
  *   - setTalking(true/false)              说话会话开/关：true 默认张嘴（无音量驱动时保持 talk 帧，兼容旧行为），
  *                                         false 恢复 base emote；会话期间眨眼基线照常（P2.3）
  *   - setMouthOpen(bool)                  音量驱动口型（P2.3）：说话中 true→talk 帧，false→base emote 帧
@@ -94,9 +96,10 @@
   }
 
   /* ===== 状态 ===== */
-  const state = { emote: 'smile', act: '待机中', tilt: TILT.def, talking: false, mouthOpen: false, voice: 0 };
+  const state = { emote: 'smile', act: '待机中', tilt: TILT.def,
+    talking: false, mouthOpen: false, voice: 0 };
   let seq = 0;
-  let resetTimer = null;
+  let actionTimer = null;
   let blinkTimer = null;
   let headAnim = null;
   let catalog = null;
@@ -185,17 +188,17 @@
   /* ===== 动作 ===== */
   const ACTION_KEYS = Object.keys(ACTIONS);
 
-  function clearReset() {
+  function clearAction() {
     seq++;
-    clearTimeout(resetTimer);
-    resetTimer = null;
+    clearTimeout(actionTimer);
+    actionTimer = null;
   }
 
   function playAction(id) {
     const A = ACTIONS[id];
     const e = bind();
     if (!A || !e) return;
-    clearReset();
+    clearAction();
     const my = seq;
     ACTION_KEYS.forEach((k) => e.motion.classList.remove('act-' + k));
     void e.motion.offsetWidth;
@@ -205,18 +208,15 @@
       headAnim = e.headWrap.animate(A.head, { duration: A.dur, easing: 'ease-in-out', fill: 'none' });
     }
     state.act = A.label;
-    setEmotion(A.emote);
+    // P5.1：动作只表演身体/头部，不覆盖当前表情底色（显式 emote 由 apply 负责）
     updateStatus();
     if (A.fx) spawnFx(A.fx);
-    setTimeout(() => {
+    actionTimer = setTimeout(() => {
       if (my !== seq) return;
+      actionTimer = null;
       if (A.body) e.motion.classList.remove('act-' + id);
       state.act = '待机中';
       updateStatus();
-      resetTimer = setTimeout(() => {
-        if (my !== seq) return;
-        setEmotion('smile');
-      }, 4200);
     }, A.dur + 60);
   }
 
@@ -230,13 +230,11 @@
     }
     const act = (typeof cmd.act === 'string' && ACTIONS[cmd.act]) ? cmd.act : null;
     const emote = (typeof cmd.emote === 'string' && EMOTIONS[cmd.emote]) ? cmd.emote : null;
-    if (act) {
-      playAction(act);
-      if (emote) setEmotion(emote); // 显式表情优先于动作自带表情
-    } else if (emote) {
-      clearReset();
-      state.act = '待机中';
+    if (emote) {
       setEmotion(emote);
+    }
+    if (act) {
+      playAction(act);             // 动作不改表情；也不取消正在进行的动作收尾逻辑
     }
     const fxList = Array.isArray(cmd.fx) ? cmd.fx : (cmd.fx ? [cmd.fx] : []);
     fxList.forEach((f) => { if (FX[f]) spawnFx(f); });
