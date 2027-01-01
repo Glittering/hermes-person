@@ -80,8 +80,10 @@ function loadRig() {
   const animCalls = [];
   [headLife, headWrap, microWrap, faceGaze].forEach((el) => {
     el.animate = function (frames, opts) {
-      animCalls.push({ target: el, frames, opts });
-      return { cancel() {} };
+      const rec = { target: el, frames, opts, cancelled: false };
+      rec.cancel = function () { rec.cancelled = true; };
+      animCalls.push(rec);
+      return rec;
     };
   });
   const fxLayer = makeEl();
@@ -273,4 +275,46 @@ test('P6.5 呼吸按表情调节节奏与幅度（CSS 变量）', () => {
   assert.equal(rootStyleProps['--breath-dur'], '4.2s');
   rig.apply({ emote: 'thinking' });
   assert.equal(rootStyleProps['--breath-dur'], '5.4s');
+});
+
+
+test('P6.7 倾听态：apply({listen:true}) 在 headLife 以更快节奏播放更强点头/歪头，不改表情/动作状态', () => {
+  const { rig, advance, animCalls, headLife, emoteText, actText } = loadRig();
+  rig.apply({ emote: 'neutral' });
+  const n0 = animCalls.length;
+  assert.equal(rig.apply({ listen: true }), true);
+  advance(5000);
+  const listens = animCalls.slice(n0).filter((c) => c.target === headLife);
+  assert.ok(listens.length >= 2, `5s 内至少 2 次倾听反馈，实际 ${listens.length}`);
+  assert.ok(listens.every((c) => [1300, 2200, 2000].includes(c.opts.duration)), '倾听节奏动画时长应为 1300/2200/2000');
+  assert.equal(emoteText(), '平静 neutral');
+  assert.equal(actText(), '头部 -10°');
+});
+
+test('P6.7 退出倾听会取消在途动画并恢复待机 LIFE；进入说话自动结束倾听', () => {
+  const { rig, advance, animCalls, headLife, faceGaze } = loadRig();
+  rig.apply({ listen: true, emote: 'neutral' });
+  advance(2200);
+  const firstBatch = animCalls.filter((c) => c.target === headLife);
+  assert.ok(firstBatch.length >= 1, '倾听态 2.2s 内应已有 1 次 headLife 反馈');
+  const last = firstBatch[firstBatch.length - 1];
+  assert.equal(last.cancelled, false);
+  const n1 = animCalls.length;
+  rig.apply({ listen: false });
+  assert.equal(last.cancelled, true, '退出倾听应取消在途动画');
+  advance(15000);
+  const after = animCalls.slice(n1);
+  assert.ok(after.length >= 2, '退出倾听后应恢复待机微动');
+  assert.ok(after.every((c) => [1900, 2300, 2800, 3000].includes(c.opts.duration)), '退出后应回到待机 LIFE 时长');
+
+  rig.apply({ listen: true, emote: 'neutral' });
+  advance(2200);
+  const active = animCalls[animCalls.length - 1];
+  assert.equal(active.target, headLife);
+  const beforeTalk = animCalls.length;
+  rig.setTalking(true);
+  assert.equal(active.cancelled, true, '进入说话应取消在途倾听动画');
+  advance(26000);
+  const during = animCalls.slice(beforeTalk).filter((c) => c.target === headLife || c.target === faceGaze);
+  assert.equal(during.length, 0, '说话中不应播放倾听动画');
 });
