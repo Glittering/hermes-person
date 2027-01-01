@@ -183,6 +183,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 词级对齐（P6.4） | 真实页面实测（清掉 P6.3 旧测试缓存后）：三回合 `/api/tts/meta` 均 200，`seg.words` 词数分别为 6/6/4；「周末要不要一起出门？」`act:think` 锚在「要不要」，按 edge WordBoundary 计算 `525ms - 167.98ms = 357ms`，页面实测 357–360ms 后触发托腮；「别哭，我陪着你。」lean 锚在 offset 3（「我」），词时间 850ms 扣裁剪起点 158.6ms → 691ms，实测 692ms 应用（旧比例估时约 456ms，提前 235ms 的误差被消除）；旧缓存无 sidecar 时 `/api/tts/meta` 返回 `ready:false` 自动回退比例估时；0 JS 报错 |
 | 多连接会话隔离与即时收尾（P6.6） | 真实 8790：两个标签页各带 sessionStorage client_id 同时在线互不抢线（tab2 加入后 tab1 不重连）；原始双 WS（不同 client_id）各自收到 hello.ok / pong；真实回合 `playback.done` 发出与页面收到 `act:nod` + `status idle` 同为 24456ms（收尾残尾 旧约 16s → **0ms**）；0 JS 报错 |
 | 倾听态具身反馈（P6.7） | 真实页面按住说话（mock 麦克风走真实 app 流程）：录音开始 68ms 应用 `listen:true + act:lean + emote:neutral`，状态由「无语 speechless」改为「平静 neutral」；5.2s 内 `headLife` 依次播放 1300ms 点头（1.84s）、2200ms 歪头（3.12s）、2000ms 轻晃（4.98s），动作结束状态自动回「头部 -10°」且不改底色；松手立即清倾听态并取消在途动画；0 JS 报错 |
+| 说话分句节拍（P6.8） | 真实 8790 回合「今天多云，风有点大。」（清旧缓存后重新合成）：首段 `cues=[emote smile@0]`、服务端无 `micro`；页面 3981ms 开播应用 smile，**5006ms（开播后 1025ms）** 在「风」字词时间（1187.5ms，扣约 160ms 裁剪起点 ≈ 1027ms）触发 `rig.apply({micro:'nod'})` 并播放 `microWrap` 320ms，6268ms 收尾 `act:nod` + `status idle`；0 JS 报错 |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
@@ -191,9 +192,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **292 passed**（非 live 283 + live 9）；Node 单测 **80/80**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/分层生命感/倾听态 12/12、舞台时钟 6/6） |
+| 自动化测试 | 全量 **292 passed**（非 live 283 + live 9）；Node 单测 **82/82**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/分层生命感/倾听态 12/12、舞台时钟 8/8） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D30）。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D31）。
 
 ---
 
@@ -339,8 +340,8 @@ node --test app/tests/test_reconnect.js     # 自动重连/心跳/续聊 12/12
 node --test app/tests/test_mouth_driver.js  # 音量口型驱动 8/8
 node --test app/tests/test_p32_desktop.js   # Electron 小窗契约 8/8
 node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
-node --test app/tests/test_rig_lifecycle.js # 情绪底色/动作收尾/微动作/待机生命感与呼吸 10/10
-node --test app/tests/test_stage_clock.js   # 舞台分镜按音频时钟/词边界调度 6/6
+node --test app/tests/test_rig_lifecycle.js # 情绪底色/动作收尾/微动作/待机生命感/呼吸/倾听态 12/12
+node --test app/tests/test_stage_clock.js   # 舞台分镜按音频时钟/词边界调度与分句节拍 8/8
 ```
 
 ---

@@ -8,6 +8,8 @@
  *   - wordTimeMs(text, offset, words, clipStartMs)：词级时间（毫秒）或 null；
  *   - cueDelayMs(text, offset, durationMs, words?, clipStartMs?)：offset 对应的段内毫秒（0..durationMs）；
  *   - planSegmentCues(seg, durationMs, opts?)：映射为 [{atMs, cmd}] 并按时间稳定排序；
+ *     P6.8：段内无主动作且已有段级 micro 为空时，在分句标点（，、；：）后的下一个分句起点自动补
+ *     一个轻量节拍（micro: nod，疑问句为 tilt），优先按 WordBoundary 词起点对齐，让首段/长句不再静默；
  *   - createRunner(apply, opts)：start(seg, durationMs, opts?) / cancel()；重开/停止取消未触发定时器。
  * 浏览器由 app.js 在 onPlayStart/onPlayEnd/stopPlayback 接 rig；Node 单测直接 require。
  */
@@ -87,19 +89,61 @@
     return cmd;
   }
 
+  // P6.8：分句标点（不包含句末 。！？，它们在 TTS 切句时通常已独立成段）
+  var CLAUSE_PUNCT = /[，,、；;：:]/;
+
+  function clauseBeatOffset(text) {
+    var s = String(text == null ? '' : text);
+    var total = effectiveLen(s);
+    if (total < 8) return null;                 // 太短的两分句不补，避免一顿一顿
+    var mid = total / 2;
+    var best = null;
+    var bestDiff = Infinity;
+    for (var i = 0; i < s.length; i++) {
+      if (!CLAUSE_PUNCT.test(s.charAt(i))) continue;
+      var j = i + 1;
+      while (j < s.length && PUNCT_RE.test(s.charAt(j))) j++;   // 跳过连续标点/空白
+      if (j >= s.length) continue;
+      var before = effectiveLen(s.slice(0, j));
+      var after = total - before;
+      if (before < 3 || after < 3) continue;    // 前后都要有足够字数，节拍才落在有内容处
+      var diff = Math.abs(before - mid);
+      if (diff < bestDiff) { bestDiff = diff; best = j; }   // 取最靠近句子中点的分句起点，平手取前
+    }
+    return best;
+  }
+
+  function pickClauseBeat(text) {
+    return /[?？]/.test(String(text == null ? '' : text)) ? 'tilt' : 'nod';
+  }
+
   function planSegmentCues(seg, durationMs, opts) {
-    if (!seg || !Array.isArray(seg.cues)) return [];
+    if (!seg || !Array.isArray(seg.cues) || !seg.cues.length) return [];
     var o = opts || {};
     var text = String(seg.text == null ? '' : seg.text);
     var words = Array.isArray(seg.words) ? seg.words : null;
     var clipStartMs = Number(o.clipStartMs);
     if (!isFinite(clipStartMs)) clipStartMs = 0;
     var items = [];
+    var hasAct = false;
     for (var i = 0; i < seg.cues.length; i++) {
       var cue = seg.cues[i];
+      if (cue && cue.kind === 'act') hasAct = true;
       var cmd = cueToCmd(cue);
       if (!cmd) continue;
       items.push({ atMs: cueDelayMs(text, cue.offset, durationMs, words, clipStartMs), cmd: cmd, seq: i });
+    }
+    // P6.8：本段没有锚定主动作、也没有开播 micro（通常是首段或没有后续段级 micro 的长句）时，
+    // 在中点附近的分句起点补一个轻量节拍；有主动作/已有 micro 时保持原有编排，不叠发。
+    var dur = Number(durationMs);
+    if (!hasAct && !seg.micro && isFinite(dur) && dur > 0) {
+      var off = clauseBeatOffset(text);
+      if (off !== null) {
+        var beatAt = cueDelayMs(text, off, dur, words, clipStartMs);
+        if (beatAt > 0 && beatAt < dur) {
+          items.push({ atMs: beatAt, cmd: { micro: pickClauseBeat(text) }, seq: items.length });
+        }
+      }
     }
     items.sort(function (a, b) { return a.atMs - b.atMs || a.seq - b.seq; });
     return items.map(function (it) { return { atMs: it.atMs, cmd: it.cmd }; });

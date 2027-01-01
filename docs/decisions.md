@@ -348,3 +348,20 @@
   - 松手 `pointerup` 后立刻应用 `{listen:false}` 并取消在途倾听动画（cancel mark true）。验收用假麦克风没有真实音频，服务端记录 `voice.end 无录音数据` 后回 `run.error`（emote speechless + fx sweat），该帧发生在倾听态已退出之后，不是倾听态残留；真实语音会走 STT→transcript→thinking。
   - 输出：`/tmp/hp_p67_accept.out`、`/tmp/hp_p67_result.json`、`/tmp/hp_p67_accept.png`。
 - 结论：**P6.7 PASS**。用户开口时角色不再侧目「无语」，而是专注 neutral + 凑近 + 每 1.2–2.1s 一次的点头/歪头/轻晃；松手/断句/关闭/断线/她开口均会干净退出倾听态。Python 292/Node 80 全绿，真实页面 0 JS 报错。
+
+
+## D31（P6.8 定稿，2027-01-01）：首段分句节拍由前端舞台时钟补齐（不动服务端分镜）
+
+- 背景/问题：服务端 `Director.micro_for_segment` 对 `seq <= 0` 返回 None，且本段已有 `act` 时不补 micro；真实回合里首段常只带 `emote`（如「今天多云，风有点大。」首段只有 `emote smile@0`、无 `act`、`micro=None`），整段说话期间除口型/呼吸外没有头部节拍，偏静态。服务端分镜的精确断言（P6.2–P6.5）和多段回复后续段的 `micro` 已稳定，不宜改服务端规则破坏既有契约。
+- 决定（纯前端 `app/static/stage.js`）：
+  - `planSegmentCues(seg, durationMs, opts)` 仅在 `seg` 有非空 `cues`、没有 `kind:'act'` 的显式 cue、没有 `seg.micro`、`durationMs > 0` 时，考虑在分句标点（`， , 、 ； ; ： :`）后的下一个分句起点自动补一个轻量节拍：普通句补 `{micro:'nod'}`，含 `?`/`？` 的句子补 `{micro:'tilt'}`。
+  - 选边界规则：文本有效字（去标点空白）总数 `< 8` 不补；跳过连续标点/空白后，分句点前后有效字各 `< 3` 不补；在候选分句点中取最接近句子中点的那个（平手取前）。时间调用已有 `cueDelayMs(text, offset, dur, seg.words, clipStartMs)`（优先 Edge WordBoundary 词时间，缺省有效字比例），仅当 `0 < beatAt < dur` 才加入；`atMs` 相同时排在显式 cue 之后（`seq = items.length`）。`!seg.cues.length` 时早退，旧 segment 无 cues 行为不变。
+  - `app/static/index.html` 静态资源统一升 `?v=20270101-10`。服务端协议、Director、TTS 均不改。
+- 原因/取舍：节拍必须跟真实音频时钟与词边界走，放前端才能不依赖服务端重复下发；只在「本段没有任何主动作」时补一拍，避免和导演/模型的 `act` 抢注意力；用 `micro` 而非 `act`，走独立 `microWrap` 图层，不盖住表情底色和头角度。
+- 自动化：红测 `6e170f6` 在 `app/tests/test_stage_clock.js` 新增 2 条（词级对齐 `今天多云，风有点大。` 期望 `smile@0 → micro nod@741ms`；无 words 时中点 1000ms；疑问句 `tilt@1800ms`；有 `act`/已有 `micro`/过短/无分句不补），初跑 6 pass / 2 failed。实现后 `test_stage_clock.js` 8/8；全部 Node **82/82**；Python 非 live **283 passed, 9 deselected**（11.22s）；全量 **292 passed**（48.57s，含 live 9）。
+- 真实 8790 验收（重启 PID 95399；`/tmp/hp_p68_accept.py`，headless Chromium 注入 WebSocket/`rig.apply`/`rig.setTalking`/`Element.prototype.animate` 记录，0 JS 报错）：
+  - 页面资源全部 `?v=20270101-10`，「已连接 · Hermes」。
+  - 真实回合「请只回复这一句话，不要加任何字：今天多云，风有点大。」→ 模型严格回复「今天多云，风有点大。」；`tts.segment` `seq=0` `text=今天多云，风有点大。` `cues=[{kind:'emote',value:'smile',offset:0}]` `micro=null`，正好触发 P6.8。
+  - 清掉该文本旧缓存重新合成后 `/api/tts/meta` 返回 `ready:true`，词表 5 项（今天 100–487.5、多云 500–1000、风 1187.5–1375、有点 1387.5–1712.5、大 1712.5–1937.5ms）。页面 applied：`{emote:'smile'}`@3981ms → `{micro:'nod'}`@5006ms（开播后 1025ms，≈ 风 startMs 1187.5 − 裁剪起点约 160ms）→ 收尾 `{act:'nod'}`@6268ms，同时 `microWrap.animate` 320ms@5006ms；截图 `/tmp/hp_p68_accept.png`（状态「微笑 smile」、回复气泡、实时麦克风图标）。
+  - 输出：`/tmp/hp_p68_accept.out`、`/tmp/hp_p68_result.json`、`/tmp/hp_p68_accept.png`。
+- 结论：**P6.8 PASS**。首段没有主动作/微动作时也能在分句标点处跟词级时间自然点头/歪头一拍，不再整段静态；有主动作/已有 micro/过短/无分句保持不补。Python 292/Node 82 全绿，真实页面 0 JS 报错。

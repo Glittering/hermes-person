@@ -808,3 +808,24 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 输出：`/tmp/hp_p67_accept.out`、`/tmp/hp_p67_result.json`、`/tmp/hp_p67_accept.png`。
 
 **结论：P6.7 PASS**（倾听态 neutral + lean + 加密点头/歪头/轻晃 + 退出/说话自动清理；Python 292/Node 80 全绿，真实页面 0 JS 报错）。新增 D30。
+
+
+## P6.8 说话分句节拍（2027-01-01）
+
+**背景/目标**：服务端 `micro_for_segment` 对首段（`seq<=0`）及无主动作段不发 micro，首段常只有 `emote`，整段说话仅口型/呼吸偏静态。本节点纯前端 `stage.js` 在「本段有 cues、无 act、无 seg.micro」时按分句标点补一拍 `micro`。
+
+**实现**（红测 `6e170f6` → 实现转绿）：
+- `app/static/stage.js`：`CLAUSE_PUNCT`、`clauseBeatOffset(text)`（有效字 <8 不补；跳过连续标点/空白后前后有效字各 ≥3；取最接近中点的分句起点，平手取前）、`pickClauseBeat(text)`（含 ?/？ → tilt，否则 nod）；`planSegmentCues` 记录是否存在 `kind:'act'`，无 act/无 seg.micro/`dur>0` 时用 `cueDelayMs` 算 `beatAt`，仅 `0<beatAt<dur` 加入，`seq=items.length` 排在显式 cues 之后；`!seg.cues.length` 早退。
+- `app/static/index.html`：静态资源统一 `?v=20270101-10`。
+- 测试：`app/tests/test_stage_clock.js` 新增 2 条（分句节拍词级对齐、疑问句 tilt 与各不补条件）。
+
+**自动化测试**：
+- `test_stage_clock.js` 8/8；Node 单测 **82/82**。
+- Python 非 live **283 passed, 9 deselected**（11.22s）；全量 **292 passed**（48.57s，含 live 9）。
+
+**真实 8790 验收**（重启 PID 95399；`/tmp/hp_p68_accept.py`，headless Chromium hook WebSocket / `rig.apply` / `rig.setTalking` / `Element.prototype.animate`，0 JS 报错）：
+- 资源全部 `?v=20270101-10`；发送「请只回复这一句话，不要加任何字：今天多云，风有点大。」→ 回复「今天多云，风有点大。」；`tts.segment` 首段 `cues=[emote smile@0]`、`micro=null`。
+- 清旧缓存重新合成后 `/api/tts/meta` `ready:true`、词表 5 项（风 startMs=1187.5）；页面时间线：3981ms 应用 `emote smile`；**5006ms（开播后 1025ms）应用 `micro nod` 并触发 `microWrap.animate` 320ms**（≈ 1187.5 − 裁剪起点约 160ms）；6268ms 收尾 `act:nod` + `status idle`；0 JS 报错。
+- 输出：`/tmp/hp_p68_accept.out`、`/tmp/hp_p68_result.json`、`/tmp/hp_p68_accept.png`。
+
+**结论：P6.8 PASS**（首段无主动作时按分句标点/词级时间补点头或歪头一拍，有 act/已有 micro/过短/无分句不补；Python 292/Node 82 全绿，真实页面 0 JS 报错）。新增 D31。
