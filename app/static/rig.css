@@ -37,6 +37,8 @@
   /* P2.3 音量跟随：独立 scale/translate 属性与动作的 transform 动画叠加互不覆盖（停声 --voice:0 → 无效果） */
   scale:calc(1 + 0.012 * var(--voice, 0));
   translate:0 calc(-0.6% * var(--voice, 0));
+  /* P6.9：音量起伏平滑跟随，停声/起声不再瞬间弹回 */
+  transition:scale .12s ease-out, translate .12s ease-out;
   filter:drop-shadow(0 16px 20px rgba(130,100,80,.16));
 }
 .lyr{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;user-select:none}
@@ -50,8 +52,25 @@
 }
 /* 旋转同时按角度做横向回中：每度向右/左平移 0.38% 宽（≈5.05px/1330），扶正/更直时头回到身体中线上方，不再偏左 */
 .head-tilt{transform:translateX(calc(var(--tilt) * -0.38%)) rotate(calc(var(--tilt) * 1deg));transition:transform .5s cubic-bezier(.34,1.35,.5,1)}
-.head{opacity:0;transition:opacity .09s linear}
-.head.on{opacity:1}
+
+/* P6.9 表情叠层交接：旧帧留在下层保持不透明（leaving），新帧在顶层淡入；新帧完全盖上后旧帧再淡出，
+ * 不再让两张 0.5/0.5 同时透明造成整脸发虚/闪一下。眨眼帧叠在最上层，不撤销底帧。 */
+.head{opacity:0;z-index:1;transition:none}
+.head.on{opacity:1;z-index:2;transition:opacity .18s cubic-bezier(.22,.61,.36,1)}
+.head.leaving{opacity:1;z-index:1;transition:none}
+.head.leaving.out{opacity:0;transition:opacity .16s ease-out .18s} /* 等新帧淡入完成后再淡出旧帧，整脸全程不透明 */
+.head[data-expr="blink"]{z-index:3;transition:opacity .065s ease}
+.head[data-expr="blink"].on{z-index:3;opacity:1;transition:opacity .065s ease}
+
+/* P6.9 说话口型覆盖层：复用 talk 帧，但用椭圆软蒙版只取嘴部区域叠在表情底帧上；
+ * 底帧（sad/happy/thinking…）说话全程不变，不再整脸 talk↔emote 闪烁。坐标按 957×1276 头部原图标定。 */
+.mouth-layer{
+  position:absolute;inset:0;width:100%;height:100%;pointer-events:none;
+  opacity:0;z-index:4;transition:opacity .06s linear;
+  -webkit-mask-image:radial-gradient(ellipse 11.7% 6.1% at 46.5% 46.55%, #000 0%, #000 86%, transparent 100%);
+  mask-image:radial-gradient(ellipse 11.7% 6.1% at 46.5% 46.55%, #000 0%, #000 86%, transparent 100%);
+}
+.mouth-layer.on{opacity:1}
 
 /* 身体动作关键帧（头随身体一起动） */
 .act-bounce{animation:actBounce .95s cubic-bezier(.3,.7,.4,1)}

@@ -365,3 +365,28 @@
   - 清掉该文本旧缓存重新合成后 `/api/tts/meta` 返回 `ready:true`，词表 5 项（今天 100–487.5、多云 500–1000、风 1187.5–1375、有点 1387.5–1712.5、大 1712.5–1937.5ms）。页面 applied：`{emote:'smile'}`@3981ms → `{micro:'nod'}`@5006ms（开播后 1025ms，≈ 风 startMs 1187.5 − 裁剪起点约 160ms）→ 收尾 `{act:'nod'}`@6268ms，同时 `microWrap.animate` 320ms@5006ms；截图 `/tmp/hp_p68_accept.png`（状态「微笑 smile」、回复气泡、实时麦克风图标）。
   - 输出：`/tmp/hp_p68_accept.out`、`/tmp/hp_p68_result.json`、`/tmp/hp_p68_accept.png`。
 - 结论：**P6.8 PASS**。首段没有主动作/微动作时也能在分句标点处跟词级时间自然点头/歪头一拍，不再整段静态；有主动作/已有 micro/过短/无分句保持不补。Python 292/Node 82 全绿，真实页面 0 JS 报错。
+
+
+## D32（P6.9 定稿，2027-01-01）：表情/动作/动画衔接自然化（口型覆盖层 + 叠层表情交接 + 当前姿态接续）
+
+- 背景/问题（真实页面探针量化，`/tmp/hp_p69_probe.py` 改动前 `/tmp/hp_p69_before_keep.out`）：安慰回合「别哭，我陪着你。」说话阶段共 112 个采样帧、口型开合 85 次（44 开/41 闭），出现 28 次可见表情切换；`sad` 与 `talk` 整脸帧随每个音节来回替换（`sad+talk→talk→sad+talk…`），眨眼也把底帧摘掉单独显示 `blink`；两张 `.head` 各用 90ms linear 交叉淡入，叠加后最大单层不透明度最低 0.55，44 帧低于 0.97（整脸发虚/闪烁）。根因：
+  1. `renderHead()` 在说话时直接把整张脸帧切到通用 `talk` 帧、闭嘴切回 emote，80ms 口型冷却 vs 90ms 淡入淡出持续重叠；且 `talk` 帧是通用张嘴（近微笑/平静），在 sad/happy/thinking 上每音节换脸显得表情乱闪。
+  2. 表情/眨眼都直接 toggle `.head.on`；旧帧被移除时与新增帧同时 0→1 / 1→0 透明过渡，两张半透明叠加后整体 alpha 只有 0.75 左右，产生亮度掉帧；眨眼同样触发整脸过渡。
+  3. WAAPI 动画（micro/动作/待机/倾听）被新动画接替时先 `cancelAnim` 再 `animate`，cancel 瞬间 transform 跳回 none 再重新起手；同一动作（连续模式反复下发 `act:lean` 倾听预设）每次都重启。
+  4. 纯身体动作与头部动作共用 `actionTimer`，新动作会清掉旧动作收尾计时；`--voice` 身体跟随在停声时瞬间回 0。
+- 决定：
+  - **口型覆盖层（不再整脸 talk 换脸）**：`index.html` 在 `#faceGaze` 内新增 `<img class="lyr mouth-layer" id="talkMouth" src="assets/rig-head-talk.webp">`；`rig.css` 用 `radial-gradient(ellipse 11.7% 6.1% at 46.5% 46.55%, #000 86%, transparent 100%)` 软蒙版（含 `-webkit-mask-image`）只取嘴部区域（坐标按 957×1276 原图标定，覆盖 smile/happy 最宽嘴角），`opacity .06s linear` 开合。`renderHead()` 不再因 `state.talking/mouthOpen` 切换 `.head` 帧，只把 `e.mouth` toggle `.on`；底帧说话全程保持当前 emote。
+  - **表情叠层交接**：`.head` 默认 `opacity:0;z-index:1;transition:none`；`.head.on` 顶层 `z-index:2` 以 `.18s cubic-bezier(.22,.61,.36,1)` 淡入；旧帧 `showBase()` 里从 `.on` 转为 `.leaving` + `.out`，CSS `opacity:1` 保持 `.18s` 延迟后再用 `.16s ease-out` 淡出（`transition:opacity .16s ease-out .18s`），底部始终有一张不透明帧，新帧完全盖上后旧帧才淡出；380ms 后清理 leaving 类。`setEmotion` 同 emote 不重复 applyBreath；重复 emote 不触发过渡。
+  - **眨眼叠加**：`doBlink()` 不再撤掉底帧，只给 blink 帧加 `.on`（`[data-expr="blink"]` `z-index:3`、65ms 淡入淡出）叠在底帧之上，120ms 后移除；非 BLINKABLE 表情切换时清掉 blink。
+  - **在途动画平滑接续**：新增 `readTransform(el)`（`getComputedStyle(el).transform`）与 `startSmoothAnim(el, prev, frames, opts)`：读取当前计算姿态，必要时 cancel 旧动画，把新动画首帧（offset 0）的 transform 替换为当前矩阵，其余关键帧不变；`playAction`（headWrap）、`playMicro`、`playLifeEvent`（faceGaze/headLife）、`playListenEvent` 全部改走该 helper。微动作/动作/倾听/待机被接替时不再跳回 none。
+  - **动作幂等与身体动画独立收尾**：`state.actId` + 在途 `actionTimer` 存在时，同 id 动作直接 return（连续模式多次 `applyListeningPreset()` 不再重启 lean）；body 动作使用独立 `bodyTimer`/`activeBody`，头部-only 新动作不打断仍在播放的身体 CSS 动画，计时结束自行移除对应 `act-*` 类；旧 `actionTimer` 只负责状态条收尾。`--voice` 身体跟加 `transition:scale .12s ease-out,translate .12s ease-out` 平滑起停。
+  - `index.html` 资源版本统一升 `?v=20270101-11`。
+- 原因/取舍：没有独立眼/嘴图层，整张 `talk` 帧在 sad/happy 等表情上必然表情不一致；用蒙版只叠嘴部是现有素材下最接近 2D 嘴型动画的方案，代价是蒙版区域使用 talk 帧的嘴与部分脸颊，需按原始 957×1276 坐标标定并覆盖最宽嘴角（最初 8.4% 椭圆会漏出 smile/happy 嘴角残影，后用 11.7%×6.1% 椭圆覆盖全部 10 个非撞脸表情）。叠层交接而不是 CSS 对称 crossfade 是为避免 alpha 合成掉帧；旧帧延迟淡出确保任何时刻至少一张脸完全不透明。平滑接续读取 computed matrix 比调 `commitStyles` 简单且兼容 fake DOM 测试（测试提供 getComputedStyle mock）。
+- 自动化：红测 `b124f29` 在 `app/tests/test_rig_lifecycle.js` 新增 5 条（口型覆盖层底帧不变/眨眼叠加不撤底帧/表情 leaving 叠层交接/重复动作不重启/在途动画首帧接住当前姿态），初跑 12 pass / 5 failed；新增 `app/tests/test_rig_transition_markup.py` 2 条静态守护（口型蒙版与 leaving/姿态接续标记），初跑 2 failed。实现后 Node **87/87**（`test_rig_lifecycle.js` 17/17）；Python 非 live **285 passed, 9 deselected**（11.35s）；全量 **294 passed**（45.38s，含 live 9）。
+- 真实 8790 验收（PID 98470；`/tmp/hp_p69_probe.py` 前后对比 + `/tmp/hp_p69_accept.py`，headless Chromium 注入 rAF 采样/WS hook，0 JS 报错）：
+  - 页面资源全部 `?v=20270101-11`，`#talkMouth` 存在，computed mask 为 `radial-gradient(11.7% 6.1% at 46.5% 46.55%, rgb(0,0,0) 0%, rgb(0,0,0) 86%, transparent 100%)`。
+  - 改动前 vs 后（安慰回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」）：可见表情切换 28 → 5（改为 neutral→thinking→sad 的叠层交接 + 眨眼叠加 `blink+thinking` 两次），`sad+talk`/`talk` 不再出现；说话中 `talk` 整脸 `.on` 帧数 **0**；整脸 `max opacity` 全程 **1.0**（旧最低 0.55），低不透明帧（<0.97）**44 → 0**；112 个说话采样帧中 111 帧底帧为 sad（首帧为 speaking 状态刚到、sad cue 尚未应用），口型 86 次开合，`mouthOn` 在说话中切换 10 次；0 JS 报错。
+  - 在途 micro `nod` 140ms 时切 `tilt`：接替前矩阵 `matrix(0.999895,-0.0145119,0.0145119,0.999895,0,5.46209)`，24ms 后 `matrix(0.9999,-0.0141956,0.0141956,0.9999,0,5.43146)`，位移/角度折算跳变 **0.041**（旧实现 cancel 回 none 再起会明显跳变）。
+  - 重复 `apply({listen:true,act:'lean',emote:'neutral'})`：同一 `CSSAnimation` 对象 `same=true`、`startTime=291.457ms` 不变，`currentTime` 250→400ms 持续前进（未重启）。
+  - 视觉核对：`/tmp/hp_p69_accept.png`（真实回合中途：难过 sad、张嘴，无 smile 嘴角残留）；`/tmp/hp_p69_mouth_close2.png`（sad/smile/neutral/thinking/happy/shy 闭嘴-张嘴特写对照）；`/tmp/hp_p69_states_sheet.png`（各状态整身）；`/tmp/hp_p69_accept.out`、`/tmp/hp_p69_result.json`。
+- 结论：**P6.9 PASS**。说话口型不再导致整脸闪烁/表情不一致，表情切换全程不透明无发虚，眨眼不闪底帧，在途动画平滑接续、重复动作不重启；Python 294/Node 87 全绿，真实页面 0 JS 报错。

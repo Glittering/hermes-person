@@ -385,19 +385,30 @@ test('P6.9 表情切换采用叠层交接：新帧淡入、旧帧保留在下方
 });
 
 test('P6.9 同一动作/倾听预设重复下发时不重启在途动作', () => {
-  const { rig, advance, animCalls } = loadRig();
+  const { rig, advance, animCalls, actText, headWrap } = loadRig();
+  // 倾听预设 lean 是纯身体 CSS 动作：用动作结束时间验证中途重复下发不延长/不重启
   rig.apply({ emote: 'neutral' });
-  rig.apply({ act: 'lean' });
-  const n0 = animCalls.length;
+  rig.apply({ act: 'lean' });                 // dur 1000 + 60 = 1060ms
+  advance(600);
   assert.equal(rig.apply({ listen: true, act: 'lean', emote: 'neutral' }), true);
   assert.equal(rig.apply({ act: 'lean' }), true);
-  assert.equal(animCalls.length, n0, 'lean 仍在进行时重复下发不应重新起动画');
+  assert.equal(actText(), '动作：凑近');
+  advance(500);                               // 累计 1100ms：未重启则已收尾
+  assert.equal(actText(), '头部 -10°', '中途重复下发不应延长/重启 lean');
+
+  // 带头部 WAAPI 的 nod：只统计 headWrap 图层（倾听态 headLife 仍可能按自身节奏播放）
+  const nodCalls = () => animCalls.filter((c) => c.target === headWrap).length;
+  const n0 = nodCalls();
+  rig.apply({ act: 'nod' });                  // dur 900 + 60
+  assert.equal(nodCalls(), n0 + 1);
+  rig.apply({ act: 'nod' });
+  assert.equal(nodCalls(), n0 + 1, 'nod 仍在进行时重复下发不应重新起动画');
   advance(400);
-  rig.apply({ act: 'lean' });
-  assert.equal(animCalls.length, n0, '中途重复下发同样不应重启');
-  advance(800);
-  rig.apply({ act: 'lean' });
-  assert.equal(animCalls.length, n0 + 1, '动作收尾后再次下发应允许重新播放');
+  rig.apply({ act: 'nod' });
+  assert.equal(nodCalls(), n0 + 1, '中途重复下发同样不应重启');
+  advance(600);                               // 累计 1000ms > 960ms，已收尾
+  rig.apply({ act: 'nod' });
+  assert.equal(nodCalls(), n0 + 2, '动作收尾后再次下发应允许重新播放');
 });
 
 test('P6.9 在途动画被新动画接替时从当前姿态起手，避免瞬间跳回原位', () => {

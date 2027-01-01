@@ -829,3 +829,26 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 输出：`/tmp/hp_p68_accept.out`、`/tmp/hp_p68_result.json`、`/tmp/hp_p68_accept.png`。
 
 **结论：P6.8 PASS**（首段无主动作时按分句标点/词级时间补点头或歪头一拍，有 act/已有 micro/过短/无分句不补；Python 292/Node 82 全绿，真实页面 0 JS 报错）。新增 D31。
+
+
+## P6.9 表情/动作/动画衔接自然化（2027-01-01）
+
+**背景/目标**：真实页面说话中 `sad↔talk` 整脸随口型来回切换、对称 90ms 淡入淡出叠加导致整脸发虚（最低不透明度 0.55、44 帧 <0.97）、眨眼撤底帧、在途 WAAPI 动画被接替时 cancel 跳回原位、重复倾听预设重启 lean。本节点只改前端 rig 表现层与 CSS/DOM。
+
+**实现**（红测 `b124f29` → 实现转绿）：
+- `index.html`：`#faceGaze` 内新增 `#talkMouth.lyr.mouth-layer`（`rig-head-talk.webp`）；静态资源 `?v=20270101-11`。
+- `rig.css`：口型覆盖层椭圆软蒙版（`11.7% 6.1% at 46.5% 46.55%`，86% 内实心、外羽化到 100%）+ opacity .06s；`.head` 叠层交接（`.on` 180ms 淡入 z-index 2，`.leaving` 保持不透明 z-index 1，`.leaving.out` 延迟 180ms 后 160ms 淡出）；blink 叠层 z-index 3、65ms；`--voice` 身体跟随 `transition:scale/translate .12s ease-out`。
+- `rig.js`：`showBase()` 叠层交接 + 380ms 清理；`renderHead()` 仅驱动 `#talkMouth.on`，不再用 talk 整脸替换 emote；`doBlink()` 仅叠 blink；`readTransform()` + `startSmoothAnim()` 读取当前计算矩阵作新动画首帧（覆盖 headWrap/microWrap/headLife/faceGaze）；`state.actId` 同动作在途幂等；body 动作独立 `bodyTimer` 收尾，头动新动作不打断身体动画。
+- 测试：`test_rig_lifecycle.js` 新增 5 条（17/17）；新增 `test_rig_transition_markup.py` 2 条。
+
+**自动化测试**：
+- Node **87/87**（rig_lifecycle 17/17、stage_clock 8/8）。
+- Python 非 live **285 passed, 9 deselected**（11.35s）；全量 **294 passed**（45.38s，含 live 9）。
+
+**真实 8790 验收**（PID 98470；`/tmp/hp_p69_probe.py` 前后对比 + `/tmp/hp_p69_accept.py`，headless Chromium，0 JS 报错）：
+- 改动前（`/tmp/hp_p69_before_keep.out`）：说话 112 采样帧、口型 85 次开合（44 开/41 闭），可见表情切换 **28** 次（sad+talk/talk/sad 交替、blink 单帧），整脸最大单层 opacity 最低 **0.55**，低不透明帧 **44**（<0.97）。
+- 改动后：可见表情切换 **5** 次（neutral→thinking→sad 叠层交接 + `blink+thinking` 叠加），说话中 `talk` 整脸 on **0** 帧；整脸 max opacity 全程 **1.0**，低不透明帧 **0**；112 帧中 111 帧底帧 sad（首帧为 speaking 刚到时 cue 未应用）；口型 86 次开合走 `#talkMouth`，说话中 mouthOn 切换 10 次。
+- 在途 micro nod→tilt 接替前后矩阵折算跳变 **0.041**；重复 lean 预设 `same=true`、startTime 291.457ms 不变、currentTime 250→400ms。
+- 视觉：`/tmp/hp_p69_accept.png`、`/tmp/hp_p69_mouth_close2.png`、`/tmp/hp_p69_states_sheet.png`；输出 `/tmp/hp_p69_accept.out`、`/tmp/hp_p69_result.json`。
+
+**结论：P6.9 PASS**（独立口型覆盖层 + 表情叠层交接 + 眨眼叠加 + 平滑姿态接续 + 动作幂等；Python 294/Node 87 全绿，真实页面 0 JS 报错）。新增 D32。

@@ -6,6 +6,8 @@
  *       act 只负责一次性动作（+动作自带 fx），不再覆盖表情底色，动作结束也不自动回 smile；
  *       tilt 会 clamp 到白名单范围并保持；
  *       P6.7 listen:true/false 进入/退出倾听态（只切换 headLife 反馈节奏与动画，不改 emote/act 状态）
+ *       P6.9 口型走 #talkMouth 覆盖层（只遮嘴部，不再切整张 talk 脸）；
+ *            表情切换叠层交接；在途动画被接替时从当前计算姿态起手
  *   - setTalking(true/false)              说话会话开/关：true 默认张嘴（无音量驱动时保持 talk 帧，兼容旧行为），
  *                                         false 恢复 base emote；会话期间眨眼基线照常（P2.3）
  *   - setMouthOpen(bool)                  音量驱动口型（P2.3）：说话中 true→talk 帧，false→base emote 帧
@@ -179,6 +181,7 @@
       headWrap: stage.querySelector('#headWrap'),
       microWrap: stage.querySelector('#microWrap'),
       faceGaze: stage.querySelector('#faceGaze'),
+      mouth: stage.querySelector('#talkMouth'),
       fxLayer: stage.querySelector('#fxLayer'),
       headEls: headEls,
       statusPill: $id('statusPill'),
@@ -189,10 +192,14 @@
   }
 
   /* ===== 状态 ===== */
-  const state = { emote: 'smile', act: '待机中', tilt: TILT.def,
+  const state = { emote: 'smile', act: '待机中', actId: null, tilt: TILT.def,
     talking: false, mouthOpen: false, voice: 0, listening: false };
   let seq = 0;
   let actionTimer = null;
+  let bodyTimer = null;
+  let activeBody = null;
+  let shownExpr = null;
+  const leaveTimers = new Map();
   let blinkTimer = null;
   let lifeTimer = null;
   let lifeCount = 0;
@@ -225,19 +232,65 @@
     return v;
   }
 
-  /* ===== 表情 / 说话帧 ===== */
+  /* ===== 表情 / 说话帧（P6.9：底帧稳定 + 叠层交接 + 独立口型覆盖层） ===== */
+  function clearLeave(expr) {
+    const t = leaveTimers.get(expr);
+    if (t) { clearTimeout(t); leaveTimers.delete(expr); }
+  }
+
+  // 新帧在顶层淡入、旧帧留在下层保持不透明再淡出：避免两张 0.5/0.5 交叉淡入造成整脸发虚/闪一下
+  function showBase(expr) {
+    const e = bind();
+    if (!e) return;
+    if (shownExpr === expr) return;
+    const prev = shownExpr;
+    shownExpr = expr;
+    Object.keys(e.headEls).forEach((k) => {
+      if (k === 'blink') return;
+      const el = e.headEls[k];
+      if (k === expr) {
+        clearLeave(k);
+        el.classList.remove('leaving');
+        el.classList.remove('out');
+        el.classList.remove('on');
+        void el.offsetWidth;
+        el.classList.add('on');
+      } else if (k === prev && el.classList.contains('on')) {
+        clearLeave(k);
+        el.classList.remove('on');
+        el.classList.add('leaving');
+        void el.offsetWidth;
+        el.classList.add('out');
+        const timer = setTimeout(() => {
+          leaveTimers.delete(k);
+          el.classList.remove('leaving');
+          el.classList.remove('out');
+        }, 380);
+        leaveTimers.set(k, timer);
+      } else {
+        clearLeave(k);
+        el.classList.remove('on');
+        el.classList.remove('leaving');
+        el.classList.remove('out');
+      }
+    });
+  }
+
   function renderHead() {
     const e = bind();
     if (!e) return;
-    // P2.3：说话会话中由音量驱动张嘴（talk 帧）/ 闭嘴（base emote 帧）
-    const show = state.talking ? (state.mouthOpen ? 'talk' : state.emote) : state.emote;
-    Object.keys(e.headEls).forEach((k) => e.headEls[k].classList.toggle('on', k === show));
+    showBase(state.emote);
+    // P6.9：说话只驱动口型覆盖层，底帧始终是当前 emote（嘴型帧不再替换整张脸）
+    if (e.mouth) e.mouth.classList.toggle('on', !!(state.talking && state.mouthOpen));
+    if (!BLINKABLE.includes(state.emote) && e.headEls.blink) e.headEls.blink.classList.remove('on');
   }
 
   function setEmotion(id) {
     if (!EMOTIONS[id]) return false;
-    state.emote = id;
-    applyBreath();
+    if (state.emote !== id) {
+      state.emote = id;
+      applyBreath();
+    }
     renderHead();
     updateStatus();
     return true;
@@ -269,16 +322,11 @@
     const e = bind();
     if (!e) return;
     if (!BLINKABLE.includes(state.emote)) return;
-    const showExpr = state.talking ? (state.mouthOpen ? 'talk' : state.emote) : state.emote;
-    const cur = e.headEls[showExpr];
     const blink = e.headEls.blink;
-    if (!cur || !blink) return;
+    if (!blink) return;
+    // P6.9：眨眼帧叠在底帧之上（z-index 更高），不再撤掉底帧；底帧持续不透明，无闪暗
     blink.classList.add('on');
-    cur.classList.remove('on');
-    setTimeout(() => {
-      blink.classList.remove('on');
-      renderHead(); // 眨眼期间状态可能变了（说话/闭嘴/切表情），按当前状态还原
-    }, 120);
+    setTimeout(() => { blink.classList.remove('on'); }, 120);
   }
 
   /* ===== 特效 ===== */
@@ -307,29 +355,65 @@
     clearTimeout(actionTimer);
     actionTimer = null;
     // P6.5：micro 在独立 microWrap 图层，不再随动作清除；动作自身只管理 headWrap / body 层。
+    // P6.9：body 动画由独立 bodyTimer 负责收尾，头动新动作不打断仍在播放的身体动作。
+  }
+
+  // 读取图层当前计算 transform，用于在途动画被接替时“从当前姿态接住”，避免 cancel 瞬间跳回 none
+  function readTransform(el) {
+    try {
+      if (typeof getComputedStyle === 'function') {
+        const t = getComputedStyle(el).transform;
+        if (t && t !== 'none') return t;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  function startSmoothAnim(el, prev, frames, opts) {
+    if (!el || typeof el.animate !== 'function') return null;
+    const from = readTransform(el);
+    if (prev) cancelAnim(prev);
+    let kf = frames;
+    if (from) {
+      kf = frames.map((f, i) => (i === 0 ? Object.assign({}, f, { transform: from }) : f));
+    }
+    return el.animate(kf, opts);
   }
 
   function playAction(id) {
     const A = ACTIONS[id];
     const e = bind();
     if (!A || !e) return;
+    // P6.9：同一动作仍在途（如连续模式反复下发 lean 倾听预设）不重启，避免身体/头部抖动
+    if (state.actId === id && actionTimer) return;
     clearAction();
     const my = seq;
-    ACTION_KEYS.forEach((k) => e.motion.classList.remove('act-' + k));
-    void e.motion.offsetWidth;
-    if (A.body) e.motion.classList.add('act-' + id);
-    headAnim = cancelAnim(headAnim);
-    if (A.head && e.headWrap && e.headWrap.animate) {
-      headAnim = e.headWrap.animate(A.head, { duration: A.dur, easing: 'ease-in-out', fill: 'none' });
+    if (A.body) {
+      ACTION_KEYS.forEach((k) => e.motion.classList.remove('act-' + k));
+      void e.motion.offsetWidth;
+      e.motion.classList.add('act-' + id);
+      activeBody = id;
+      clearTimeout(bodyTimer);
+      bodyTimer = setTimeout(() => {
+        bodyTimer = null;
+        if (activeBody === id) {
+          e.motion.classList.remove('act-' + id);
+          activeBody = null;
+        }
+      }, A.dur + 20);
+    }
+    if (A.head && e.headWrap) {
+      headAnim = startSmoothAnim(e.headWrap, headAnim, A.head, { duration: A.dur, easing: 'ease-in-out', fill: 'none' });
     }
     state.act = A.label;
+    state.actId = id;
     // P5.1：动作只表演身体/头部，不覆盖当前表情底色（显式 emote 由 apply 负责）
     updateStatus();
     if (A.fx) spawnFx(A.fx);
     actionTimer = setTimeout(() => {
       if (my !== seq) return;
       actionTimer = null;
-      if (A.body) e.motion.classList.remove('act-' + id);
+      state.actId = null;
       state.act = '待机中';
       updateStatus();
     }, A.dur + 60);
@@ -339,8 +423,7 @@
     const M = MICRO[id];
     const e = bind();
     if (!M || !e || !e.microWrap || typeof e.microWrap.animate !== 'function') return false;
-    microAnim = cancelAnim(microAnim);                  // P6.5：独立 microWrap 层，主动作期间也可叠加
-    microAnim = e.microWrap.animate(M.head, { duration: M.dur, easing: M.easing, fill: 'none' });
+    microAnim = startSmoothAnim(e.microWrap, microAnim, M.head, { duration: M.dur, easing: M.easing, fill: 'none' });
     return true;
   }
 
@@ -364,13 +447,11 @@
     if (!ev) return false;
     if (ev.layer === 'gaze') {
       if (!e.faceGaze || typeof e.faceGaze.animate !== 'function') return false;
-      gazeAnim = cancelAnim(gazeAnim);
-      gazeAnim = e.faceGaze.animate(ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
+      gazeAnim = startSmoothAnim(e.faceGaze, gazeAnim, ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
       return true;
     }
     if (!e.headLife || typeof e.headLife.animate !== 'function') return false;
-    lifeAnim = cancelAnim(lifeAnim);
-    lifeAnim = e.headLife.animate(ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
+    lifeAnim = startSmoothAnim(e.headLife, lifeAnim, ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
     return true;
   }
 
@@ -389,8 +470,7 @@
     if (!e) return false;
     const ev = LISTEN[LISTEN_CYCLE[(listenCount++) % LISTEN_CYCLE.length]];
     if (!ev || !e.headLife || typeof e.headLife.animate !== 'function') return false;
-    lifeAnim = cancelAnim(lifeAnim);
-    lifeAnim = e.headLife.animate(ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
+    lifeAnim = startSmoothAnim(e.headLife, lifeAnim, ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
     return true;
   }
 
@@ -486,6 +566,7 @@
     const e = bind();
     if (!e) return;
     setTilt(TILT.def);
+    applyBreath();
     setEmotion('smile');
     scheduleBlink();
     scheduleLife();
