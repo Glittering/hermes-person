@@ -28,6 +28,7 @@ from app.config import Settings, get_settings
 log = logging.getLogger("hermes_person.tts")
 
 SENTENCE_END = "。！？；…!?;\n"
+TONE_END = "~～"                       # P4.6：句尾语气波浪号（好呀~ / 美美的～），范围写法除外
 CLOSERS = "”’」』）】》\"')"
 SOFT_BREAK = "，,、：:"
 MAX_SENTENCE_LEN = 40
@@ -35,14 +36,32 @@ MAX_SENTENCE_LEN = 40
 
 # ---------------------------------------------------------------- 断句
 
+def _is_tone_cut(text: str, i: int) -> bool:
+    """P4.6：波浪号前一个字符不是 ASCII 数字/字母时才当语气句末。
+
+    「好呀~」「美美的～」立即切句抢首声；「大概10~20分钟」「3～5天」「a~b」这类范围写法
+    保持为句内文本，避免把数字/英文范围硬切成两段。
+    """
+    if i <= 0 or text[i] not in TONE_END:
+        return False
+    prev = text[i - 1]
+    return not (prev.isascii() and prev.isalnum())
+
+
+def _is_sentence_end_at(text: str, i: int) -> bool:
+    ch = text[i]
+    return ch in SENTENCE_END or _is_tone_cut(text, i)
+
+
 def _cut_index(text: str) -> int:
-    """第一句的结尾下标（exclusive）：终止符 + 紧随的终止符/收尾引号。没有完整句子返回 -1。"""
-    for i, ch in enumerate(text):
-        if ch in SENTENCE_END:
-            j = i + 1
-            while j < len(text) and (text[j] in SENTENCE_END or text[j] in CLOSERS):
-                j += 1
-            return j
+    """第一句的结尾下标（exclusive）：终止符/语气波浪号 + 紧随的终止符/波浪号/收尾引号。"""
+    for i in range(len(text)):
+        if not _is_sentence_end_at(text, i):
+            continue
+        j = i + 1
+        while j < len(text) and (_is_sentence_end_at(text, j) or text[j] in CLOSERS):
+            j += 1
+        return j
     return -1
 
 
@@ -119,9 +138,11 @@ class IncrementalSplitter:
       保底切一刀，避免长句合成拖慢进度；否则一直攒到终止符/idle/flush；
     - tick(now=...)：缓冲中最后一个软停顿符（，,、：:）及之前的部分 ≥ min_len 字，且距上次 delta
       ≥ idle_s 没有新内容 → 在该软停顿符处先切一刀提前合成（减少首声延迟）；
-    - P4.4 尾句静默提前切分：残尾没有终止符/软停顿（如「心情自然美美的~」），静默 ≥ tail_idle_s
+    - P4.4 尾句静默提前切分：残尾没有终止符/软停顿（如「心情自然美美的」），静默 ≥ tail_idle_s
       就把整个残余切出合成，不再干等 run.completed（Hermes gateway 自动语音会把 run.completed
       拖后 2~4s）；若软停顿 idle 条件也满足仍优先按原软停顿切法（保留后续整句语调）；
+    - P4.6 语气波浪号：句末「~」/「～」（前一字符不是 ASCII 数字/字母）视同终止符立即切句，
+      「好呀~」无需再等 0.9s 尾窗；「10~20」「a~b」等范围写法不误切；
     - flush()：流终吐残尾；
     - idle_remaining()：距离下一次可空闲切句还要等多少秒（无候选时 None），供后台定时器用。
     """
