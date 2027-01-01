@@ -56,3 +56,28 @@ def test_body_actions_use_waapi_motion_for_smooth_handoff():
     assert "classList.add('act-'" not in rig and "classList.remove('act-'" not in rig, "不再通过增删 act-* 类触发身体动作"
     for frag in ('bounce:', 'cheer:', 'surprise:', 'shy:', 'lean:', 'sway:', 'doze:', 'peek:'):
         assert frag in rig, f"BODY_MOTION 缺 {frag}"
+
+
+def test_p611_initial_rest_face_is_neutral_not_grinning_smile():
+    """P6.11：刚打开/空闲基线是平静 neutral（轻微微笑闭嘴），不再默认露齿笑 smile。"""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    assert '<span id="statusEmote">平静 neutral</span>' in html, "状态条初始文案应为平静 neutral"
+    assert 'class="lyr head on" data-expr="neutral"' in html, "初始立绘头像应为 neutral"
+    assert 'class="lyr head on" data-expr="smile"' not in html, "初始不能默认咧嘴笑 smile"
+    rig = RIG_JS.read_text(encoding="utf-8")
+    assert "emote: 'neutral'" in rig, "rig state 初始 emote 必须为 neutral"
+    assert "setEmotion('neutral')" in rig and "setEmotion('smile')" not in rig, "rig.init 应初始化为 neutral"
+    assert "BREATH[state.emote] || BREATH.neutral" in rig, "呼吸兜底也应走 neutral"
+
+
+def test_p611_presence_controller_is_wired_into_conversation_lifecycle():
+    """P6.11：对话层 presence 控制器接进 app.js：思考等待回落、开播、倾听、说完余温。"""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    assert 'presence.js?v=20270101-13' in html, "index.html 需加载 presence.js（-13 版本）"
+    assert html.index('presence.js') < html.index('app.js'), "presence.js 必须在 app.js 之前加载"
+    assert 'rig.js?v=20270101-13' in html and 'app.js?v=20270101-13' in html
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    for token in ("hpPresence", "presence.enterThinking()", "presence.enterSpeaking()",
+                  "presence.enterListening()", "presence.enterIdle()", "presence.noteEmote("):
+        assert token in app, f"app.js 缺少 presence 接线 {token}"
+    assert "case 'approval':" in app and "applyRig({ emote: 'neutral' })" in app, "审批等待时应切回 neutral 专注脸"

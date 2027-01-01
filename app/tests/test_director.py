@@ -318,7 +318,7 @@ def test_tts_enabled_waits_for_playback_done():
     # P6.2：TTS 开启时正文表演不即时抢演；done 带服务端分镜（表情在首段开播时生效），仍等 playback.done 收尾
     assert m == [
         {"type": "assistant.done", "text": "第一句。第二句。", "cues": [
-            {"kind": "emote", "value": "smile", "offset": 0},
+            {"kind": "emote", "value": "neutral", "offset": 0},
         ]},
     ]
     assert d.state == "speaking"
@@ -407,11 +407,11 @@ def test_explicit_act_without_emote_gets_fallback_emote_only():
     assert rigs(m) == [{"act": "bounce"}, {"emote": "happy"}]   # act 已被模型用掉，不再补 act/fx
 
 
-def test_neutral_reply_gets_default_smile_at_completion():
+def test_neutral_reply_gets_calm_neutral_at_completion():
     d = started_director()
     assert rigs(d.on_frame({"event": "message.delta", "delta": "今天周五，多云转晴。"})) == []
     m = d.on_frame({"event": "run.completed", "run_id": "r1"})
-    assert rigs(m) == [{"emote": "smile"}, {"act": "nod"}]
+    assert rigs(m) == [{"emote": "neutral"}, {"act": "nod"}]
 
 
 def test_short_reply_fallback_at_completion_skips_duplicate_nod():
@@ -440,68 +440,56 @@ def _reply(d, run_id, text):
     return rigs(out)
 
 
-def test_mood_carries_into_next_neutral_reply_then_decays():
+def test_previous_turn_emotion_does_not_carry_into_next_neutral_topic():
+    """P6.11：情绪属于当前话语，不跨话题染色；新话题中性回复回到 neutral 基线。"""
     d = Director()
     r1 = _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
     assert any(r.get("emote") == "sad" for r in r1)
-    assert d._mood == "sad" and d._mood_left == 2
 
-    # 下一轮中性内容：不立刻切回微笑，而是延续上一轮难过底色
+    # 下一轮中性内容：默认平静 neutral，不沿用上一轮 sad，也不默认咧嘴 smile
     r2 = _reply(d, "r2", "今天周五，多云转晴。")
-    assert any(r.get("emote") == "sad" for r in r2)
+    assert any(r.get("emote") == "neutral" for r in r2)
+    assert not any(r.get("emote") == "sad" for r in r2)
     assert not any(r.get("emote") == "smile" for r in r2)
-    assert d._mood == "sad" and d._mood_left == 1
 
-    # 第二个中性回合仍保留短暂余韵，随后衰减
     r3 = _reply(d, "r3", "明天也是周末。")
-    assert any(r.get("emote") == "sad" for r in r3)
-    assert d._mood is None and d._mood_left == 0
-
-    # 余韵用尽后回到默认微笑
-    r4 = _reply(d, "r4", "后天也轻松。")
-    assert any(r.get("emote") == "smile" for r in r4)
-    assert not any(r.get("emote") == "sad" for r in r4)
+    assert any(r.get("emote") == "neutral" for r in r3)
+    assert not any(r.get("emote") == "sad" for r in r3)
 
 
-def test_new_strong_emotion_replaces_carried_mood():
+def test_new_turn_strong_emotion_uses_its_own_plan_then_resets():
     d = Director()
     _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
-    assert d._mood == "sad"
     r2 = _reply(d, "r2", "哈哈，笑得我也跟着乐起来了～")
     assert any(r.get("emote") == "happy" for r in r2)
-    assert d._mood == "happy" and d._mood_left == 2
     r3 = _reply(d, "r3", "今天周五，多云转晴。")
-    assert any(r.get("emote") == "happy" for r in r3)
-    assert not any(r.get("emote") == "smile" for r in r3)
+    assert any(r.get("emote") == "neutral" for r in r3)
+    assert not any(r.get("emote") == "happy" for r in r3)
 
 
-def test_carried_mood_overrides_model_uncertain_smile_on_neutral_text():
-    # 模型收到“不确定选 smile”指令，常在普通文本上贴 [emote:smile]；此时不能让默认微笑冲掉余韵
+def test_model_explicit_emote_is_kept_when_text_has_no_rule():
     d = Director()
     _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
-    _reply(d, "r2", "[emote:smile] 今天周五，多云转晴。")
-    assert d._last_emote == "sad"
-    assert d._mood_left == 1
-    assert d._mood == "sad"
+    r = _reply(d, "r2", "[emote:smile] 今天周五，多云转晴。")
+    assert any(x.get("emote") == "smile" for x in r)
 
-    # 模型给出强情绪（非 smile/neutral）则可信，会替换 mood
     d2 = Director()
     _reply(d2, "r1", "我的眼角有点热，主人你别哭呀。")
-    r = _reply(d2, "r2", "[emote:happy] 今天周五，多云转晴。")
-    assert any(x.get("emote") == "happy" for x in r)
-    assert d2._mood == "happy" and d2._mood_left == 2
+    r2 = _reply(d2, "r2", "[emote:happy] 今天周五，多云转晴。")
+    assert any(x.get("emote") == "happy" for x in r2)
+    r3 = _reply(d2, "r3", "明天也是周末。")
+    assert any(x.get("emote") == "neutral" for x in r3)
 
 
-def test_mood_survives_thinking_phase_and_stop_does_not_set_mood():
+def test_stop_and_thinking_do_not_leak_emotion_into_next_turn():
     d = Director()
     _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
     d.on_chat("继续")
-    assert d._mood == "sad" and d._mood_left == 2   # 新一轮思考不清空 mood
     d.set_run_id("r2")
     d.on_stop()
-    assert d._mood == "sad" and d._mood_left == 2   # stop 不写入新 mood / 不消耗余韵
     r3 = _reply(d, "r3", "今天周五，多云转晴。")
-    assert any(r.get("emote") == "sad" for r in r3)
+    assert any(r.get("emote") == "neutral" for r in r3)
+    assert not any(r.get("emote") == "sad" for r in r3)
 
 
 def test_micro_for_segment_uses_seq_text_and_current_emote():

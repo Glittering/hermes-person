@@ -152,9 +152,9 @@ function loadRig() {
   };
 }
 
-test('P5.1 显式 emote 会保持，不再 4.2s 自动回 smile', () => {
+test('P6.11 初始为平静 neutral；显式 emote 在 rig 层保持（对话层回落由 presence 负责）', () => {
   const { rig, advance, emoteText } = loadRig();
-  assert.equal(emoteText(), '微笑 smile');
+  assert.equal(emoteText(), '平静 neutral');
   rig.apply({ emote: 'sad' });
   assert.equal(emoteText(), '难过 sad');
   advance(12000);
@@ -264,7 +264,7 @@ test('P5.3 未知 micro 忽略，不改变状态也不抛错', () => {
   const n0 = animCalls.length;
   assert.equal(rig.apply({ micro: 'bounce' }), true);
   assert.equal(animCalls.length, n0);
-  assert.equal(emoteText(), '微笑 smile');
+  assert.equal(emoteText(), '平静 neutral');
   assert.equal(actText(), '头部 -10°');
 });
 
@@ -274,15 +274,15 @@ test('P6.10 待机静养：空闲时不自动播放任何整头动作（headLife
   advance(16000);
   const idle = animCalls.slice(n0).filter((c) => c.target === headLife || c.target === faceGaze);
   assert.equal(idle.length, 0, `待机 16s 不应有整头/整脸生命感动画，实际 ${idle.length}`);
-  assert.equal(emoteText(), '微笑 smile');
+  assert.equal(emoteText(), '平静 neutral');
   assert.equal(actText(), '头部 -10°');
 
-  rig.apply({ emote: 'neutral' });
+  rig.apply({ emote: 'sad' });
   const n1 = animCalls.length;
   advance(16000);
   const idle2 = animCalls.slice(n1).filter((c) => c.target === headLife || c.target === faceGaze);
-  assert.equal(idle2.length, 0, 'neutral 待机 16s 也不应有整头/整脸生命感动画');
-  assert.equal(emoteText(), '平静 neutral');
+  assert.equal(idle2.length, 0, '非 neutral 待机 16s 也不应有整头/整脸生命感动画');
+  assert.equal(emoteText(), '难过 sad');
   assert.equal(actText(), '头部 -10°');
 });
 

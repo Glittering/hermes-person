@@ -221,8 +221,8 @@ def test_ws_tts_all_failed_finishes_without_playback_done(monkeypatch):
     # P6.2：TTS 全失败没有音频时钟；done 后由服务端补最终底色 + 收尾 nod 再 idle
     assert type_seq(msgs) == ["status", "rig", "status", "assistant.delta", "assistant.done",
                               "rig", "rig", "status"]
-    assert msgs[4]["cues"] == [{"kind": "emote", "value": "smile", "offset": 0}]
-    assert msgs[5] == {"type": "rig", "cmd": {"emote": "smile"}}    # 最终底色
+    assert msgs[4]["cues"] == [{"kind": "emote", "value": "neutral", "offset": 0}]
+    assert msgs[5] == {"type": "rig", "cmd": {"emote": "neutral"}}    # 最终底色
     assert msgs[6] == {"type": "rig", "cmd": {"act": "nod"}}
     assert msgs[7] == {"type": "status", "state": "idle", "run_id": "run_fake"}
 
@@ -270,11 +270,11 @@ def test_ws_stop_then_new_chat_discards_stale_run(monkeypatch):
         assert type_seq(ctrl) == ["status", "rig", "status", "assistant.delta", "assistant.done"]
         assert ctrl[3]["delta"] == "新回复"
         assert ctrl[4] == {"type": "assistant.done", "text": "新回复", "cues": [
-            {"kind": "emote", "value": "smile", "offset": 0},
+            {"kind": "emote", "value": "neutral", "offset": 0},
         ]}
         segs = [m for m in second if m["type"] == "tts.segment"]
         assert [s["text"] for s in segs] == ["新回复"]
-        assert segs[0]["cues"] == [{"kind": "emote", "value": "smile", "offset": 0}]
+        assert segs[0]["cues"] == [{"kind": "emote", "value": "neutral", "offset": 0}]
         ws.send_json({"type": "playback.done", "run_id": "run_2"})
         tail = recv_until(ws, lambda ms: any(m["type"] == "status" and m["state"] == "idle" for m in ms))
         assert tail == [
