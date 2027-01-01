@@ -22,3 +22,5 @@ def _disable_stt_warmup(monkeypatch):
     """STT 启动预热默认在测试里关掉：避免 TestClient(app) 启动 lifespan 时真的加载 faster-whisper 模型。
     需要验证预热的用例自行 monkeypatch.setenv("HERMES_PERSON_STT_WARMUP", "1") 并替身 stt.warm_up。"""
     monkeypatch.setenv("HERMES_PERSON_STT_WARMUP", "0")
+    # P4.5：Edge TTS 连接池预热默认也关掉，避免单测真的去连微软语音服务
+    monkeypatch.setenv("HERMES_PERSON_TTS_WARMUP", "0")
