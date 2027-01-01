@@ -8,7 +8,7 @@
   // P3.2 置顶小窗：Electron 壳加载 ?mini=1 时立即给 <html> 加 mini 类（先于首帧渲染，避免闪动）
   if (new URLSearchParams(location.search).get('mini') === '1') document.documentElement.classList.add('mini');
 </script>
-<link rel="stylesheet" href="rig.css">
+<link rel="stylesheet" href="rig.css?v=20270101-1">
 <style>
   :root{
     --bg:#f7f1e8; --card:#fffdf9; --ink:#4a3d36; --muted:#9a8a80;
@@ -281,17 +281,17 @@
   </section>
 </main>
 
-<script src="rig.js"></script>
-<script src="mouth.js"></script>
-<script src="reconnect.js"></script>
-<script src="playback.js"></script>
-<script src="voice.js"></script>
+<script src="rig.js?v=20270101-1"></script>
+<script src="mouth.js?v=20270101-1"></script>
+<script src="reconnect.js?v=20270101-1"></script>
+<script src="playback.js?v=20270101-1"></script>
+<script src="voice.js?v=20270101-1"></script>
 <script>
   // 状态条可收起（纯 UI，不参与协议）
   document.getElementById('statusClose').addEventListener('click', function () {
     document.getElementById('statusBar').classList.add('hidden');
   });
 </script>
-<script src="app.js"></script>
+<script src="app.js?v=20270101-1"></script>
 </body>
 </html>

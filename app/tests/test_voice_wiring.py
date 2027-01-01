@@ -2,6 +2,7 @@
 index.html 在 app.js 之前加载 voice.js 并提供「连续」开关；app.js 用 WebAudio 采集 + VAD 自动断句，
 以 audio/wav 走现有 voice.start/chunk/end 协议；播报/思考中检测到开口立即 stop，关掉/断线释放麦克风。
 """
+import re
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parents[1] / "static"
@@ -11,7 +12,7 @@ VOICE_JS = STATIC / "voice.js"
 
 
 def test_index_loads_voice_module_and_has_continuous_toggle():
-    html = INDEX.read_text(encoding="utf-8")
+    html = re.sub(r'\?v=[^"]*', '', INDEX.read_text(encoding="utf-8"))
     assert VOICE_JS.is_file(), "缺少 app/static/voice.js"
     assert '<script src="voice.js"></script>' in html
     assert html.index('<script src="voice.js"></script>') < html.index('<script src="app.js"></script>')

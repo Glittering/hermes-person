@@ -68,7 +68,7 @@ def test_rig_js_public_surface():
 
 def test_mouth_driver_wired_in_page():
     """P2.3：mouth.js 在 app.js 之前加载；rig.css 暴露 --voice 变量。"""
-    html = INDEX_HTML.read_text(encoding="utf-8")
+    html = re.sub(r'\?v=[^"]*', '', INDEX_HTML.read_text(encoding="utf-8"))
     assert (STATIC / "mouth.js").is_file()
     assert html.index('src="mouth.js"') < html.index('src="app.js"')
     css = (STATIC / "rig.css").read_text(encoding="utf-8")

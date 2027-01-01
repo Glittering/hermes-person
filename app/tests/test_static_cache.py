@@ -11,7 +11,7 @@ def test_html_asset_urls_are_versioned():
     r = TestClient(app).get("/")
     assert r.status_code == 200
     html = r.text
-    refs = re.findall(r'(?:src|href)="([^"]+\.(?:js|css))"', html)
+    refs = re.findall(r'(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"]*)?)"', html)
     assert refs, "index.html 里没有找到本地 JS/CSS 引用"
     missing = [ref for ref in refs if "?v=" not in ref]
     assert not missing, f"缺少缓存版本号: {missing}"

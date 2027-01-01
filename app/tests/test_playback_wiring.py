@@ -1,6 +1,7 @@
 """P4.1.1 前端语音播放管线接线检查（红测）：
 index.html 在 app.js 之前加载 playback.js；app.js 通过 WebAudio 解码裁剪、预取播放、打断丢弃，并按 assistant.done 收口 playback.done。
 """
+import re
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parents[1] / "static"
@@ -10,7 +11,7 @@ PLAYBACK_JS = STATIC / "playback.js"
 
 
 def test_index_loads_playback_before_app():
-    html = INDEX.read_text(encoding="utf-8")
+    html = re.sub(r'\?v=[^"]*', '', INDEX.read_text(encoding="utf-8"))
     assert PLAYBACK_JS.is_file(), "缺少 app/static/playback.js"
     assert '<script src="playback.js"></script>' in html
     assert html.index('<script src="playback.js"></script>') < html.index('<script src="app.js"></script>')

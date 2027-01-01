@@ -194,3 +194,13 @@
   - `app/static/app.js`：`window.hpWsConfig` 可覆盖 `heartbeatMs`/`pongTimeoutMs`；`onopen` 发 hello 后 `heartbeat.start()`；`onmessage` 先 `heartbeat.onSeen()`，`case 'pong'` 忽略；`onclose` 停止心跳并保留 0.5/1/2/5s 退避与 `pendingResume`/`playback.done` 续传；心跳判死 `onHeartbeatDead` 先置 `ws=null`、摘旧 socket handler 并 `close()`，再以 `onSocketClosed({immediate:true})` 0ms 立即重连；`connect()` 对 OPEN/CONNECTING 去重；`online`/`visibilitychange`(visible)/`pageshow`(persisted) 时 OPEN→`probe()` 立即探活，断开→清退避定时器、reset backoff 并立即 `connect()`；启动仍无条件 `connect()`。
 - 原因/取舍：浏览器 WebSocket API 不暴露协议层 ping/pong，必须应用层 JSON ping/pong；任意服务端消息都可视为存活（避免正常流式输出时与心跳超时误判）；5s 超时短于 15s 间隔，单次丢包即判死并 0ms 重连，正常断线仍保留退避避免服务不可用时的重连风暴；立即重连前先摘旧 socket handler 避免旧 onclose 二次触发；pong 必须排除在 seqTracker 外否则会污染 resume last_seq。边界：心跳仅页面打开期间生效（关闭/刷新自然重连）；服务端日志对客户端异常断开会记录一次 `WebSocketDisconnected` WARNING，不影响重连。
 - 自动化与实测：Node `test_reconnect.js` 12 条、Python `test_ws_heartbeat.py` 2 条；非 live 182 + live 9、Node 62/62；真实 Chromium（8790，600ms/400ms 加速）1.8s 内 3 ping/3 pong、CDP 断网 1.2s 判死并退避重试、恢复网络自动重连（opens=2、pings=6/pongs=5、0 JS 报错）；生产 8790 PID 51463 在线并有 2 条 Edge 预热连接。
+
+## D21（P4.7.1 定稿，2027-01-01）：静态资源版本号 + no-cache，修复 Safari 旧 reconnect.js 与新 app.js 混用导致整页连不上 WS
+
+- 背景/证据：用户反馈「web 输入发送没反应，语音和连续按钮都是灰色」。排查 8790 日志：用户页只请求了 `/` 和 `/app.js`、没有请求 `reconnect.js`，也没有任何 `/ws` 建连记录，页面停在初始「本地 · Hermes」且按钮保持 HTML 默认 `disabled`。根因：静态文件原先无 `Cache-Control`，Safari 启发式缓存保留了 P4.7 前的旧 `reconnect.js`（无 `createHeartbeat`），新 `app.js` 顶层调用 `window.hpReconnect.createHeartbeat(...)` 抛错，IIFE 在 `connect()` 前中断。fresh Chromium 无旧缓存所以正常。
+- 决定：
+  - `app/static/index.html` 的本地 CSS/JS 引用统一加 `?v=20270101-1`（`rig.css`、`rig.js`、`mouth.js`、`reconnect.js`、`playback.js`、`voice.js`、`app.js`），强制绕过已缓存的旧 URL。
+  - `app/server.py` 用 `NoCacheStaticFiles` 子类替换 `StaticFiles`，静态响应统一加 `Cache-Control: no-cache, must-revalidate`（保留 ETag 304 校验），以后改前端不会再被 Safari 启发式缓存卡住。
+  - 同步既有接线测试对 `?v=` 查询串的容忍（比较前剥掉查询串）；新增 `test_static_cache.py` 2 条（HTML 所有本地 JS/CSS 均带 `?v=`；`/`、`app.js`、`reconnect.js`、`rig.css` 返回 no-cache）。
+- 原因/取舍：只加 no-cache 无法解决「旧页面/旧缓存已存在」的本次故障，必须用带版本的脚本 URL 让 Safari 立刻拉新文件；只加版本号不加 no-cache 则以后每次改 JS 都要手动改版本号，会复发。二者组合同时解决存量与长期问题。新增 `NoCacheStaticFiles` 仅影响静态站点挂载，不影响 `/api/*` 与 `/ws`。
+- 自动化与实测：红测 `ecc5ed4`；非 live **184 passed** + live 9（节点前 live 基线未变）、Node 62/62。生产 8790 重启为 PID 59952，响应头确认 `cache-control: no-cache, must-revalidate`，首页引用全部带 `?v=20270101-1`；真实 Safari 刷新后依次加载 7 个带版本资源并成功建立 `/ws` 连接，页面恢复「已连接 · Hermes」、麦克风/连续/发送按钮全部可点，历史消息正常显示。

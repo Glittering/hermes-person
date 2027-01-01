@@ -902,5 +902,13 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
 
 # 静态站点放最后挂载，避免 "/" 抢先匹配 /api/*、/ws。
+# P4.7.1：HTML/JS/CSS 必须每次重新校验，避免 Safari 把旧 reconnect.js 和新 app.js 混用后整页卡死。
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
+
 if STATIC_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+    app.mount("/", NoCacheStaticFiles(directory=STATIC_DIR, html=True), name="static")

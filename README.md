@@ -174,6 +174,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 语音首声稳定性（P4.4） | 现场「文字出来约 5.1s 后才出声」根因是首句 edge_tts `NoAudioReceived` 后降级 CLI；隔离真机模拟首块前失败并重试：日志 `第 1/2 次失败…立即重试`，文字→首段 **1.28s**；无终止符残尾「好啦~」seq0 在 `assistant.done` 前 0.05s 发出，不再等 gateway 自动语音拖后的 `run.completed` |
 | 语音首声再提速（P4.5） | Edge TTS 长连接池：2 条预热连接 **0.83s** 就绪；热连接流式首块 **0.20–0.24s**（冷握手约 0.83s）；隔离真机有逗号回复文字→首段 **0.42s**（原 P4.4 约 1.23s），Safari 首音频 +0.52s；无标点整句仍受 0.9s 残尾静默窗主导（约 1.67s）；空闲 10/30/60s 后连接仍可复用 |
 | 短句首声（P4.6） | 语气波浪号 `~`/`～` 句末即时切句：隔离真机「好呀~」首 delta +2.27s → `tts.segment` +2.64s（**文字→首段 0.37s**，旧 1.67s 残尾静默）；「…面馆，热乎乎的还饱呢~」两段 0.37s/0.41s 出段；`10~20`、`3～5`、`a~b` 范围不误切 |
+| 静态资源防缓存（P4.7.1） | 真实 Safari 复现旧 `reconnect.js` + 新 `app.js` 混用导致按钮全灰、无 `/ws`；加 `?v=20270101-1` 与 `Cache-Control: no-cache, must-revalidate` 后刷新，7 个带版本资源全部加载、`/ws` 建立、恢复「已连接 · Hermes」 |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | **376.6ms**（验收门槛 ≤ 2.0s；25 字样本相似度 1.000） |
@@ -182,7 +183,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **191 passed**（非 live 182 + live 9）；Node 单测 **62/62**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12） |
+| 自动化测试 | 全量 **193 passed**（非 live 184 + live 9）；Node 单测 **62/62**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12） |
 
 工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D20）。
 
@@ -359,7 +360,7 @@ node --test app/tests/test_p33_plugin.js    # Dashboard 插件契约 7/7
 
 ## 📚 文档与致谢
 
-- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D20](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
+- [开发计划](docs/开发计划.md) · [性能实测](docs/perf.md) · [设计决策 D1–D21](docs/decisions.md) · [P0 探针发现](docs/p0-findings.md)
 - [Electron 小窗说明](desktop/README.md) · [Dashboard 插件说明](plugin/README.md)
 - 后端内核：[Hermes Agent](https://github.com/NousResearch/hermes-agent)；TTS：[edge-tts](https://github.com/rany2/edge-tts)；繁转简：内置 vendored [opencc-python-reimplemented](https://github.com/poikilos/opencc-python-reimplemented)（Apache-2.0）
 
