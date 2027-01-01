@@ -352,12 +352,12 @@ def test_synthesize_edge_path_and_cache_hit(tmp_path, monkeypatch):
     calls = []
 
     class FakeComm:
-        def __init__(self, text, voice):
-            calls.append((text, voice))
+        def __init__(self, text, voice, **kw):
+            calls.append((text, voice, kw))
 
         async def stream(self):
             yield {"type": "audio", "data": b"ID3"}
-            yield {"type": "SentenceBoundary"}
+            yield {"type": "WordBoundary", "offset": 1_000_000, "duration": 1_875_000, "text": "你"}
             yield {"type": "audio", "data": b"rest-bytes"}
 
     monkeypatch.setattr(edge_tts, "Communicate", FakeComm)
@@ -371,7 +371,7 @@ def test_synthesize_edge_path_and_cache_hit(tmp_path, monkeypatch):
     assert key == cache_key(text)
     assert path == tmp_path / "tts" / f"{key}.mp3"
     assert path.read_bytes() == b"ID3rest-bytes"
-    assert calls == [(text, "zh-CN-XiaoxuanNeural")]
+    assert calls == [(text, "zh-CN-XiaoxuanNeural", {"boundary": "WordBoundary"})]
     mtime = path.stat().st_mtime_ns
 
     key2, path2 = asyncio.run(go())

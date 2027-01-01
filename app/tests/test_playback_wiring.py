@@ -70,3 +70,17 @@ def test_index_loads_stage_clock_and_app_wires_audio_clock_scheduler():
     assert "stopSegmentStage()" in js
     pb = PLAYBACK_JS.read_text(encoding="utf-8")
     assert "onPlayStart(entry.seg, entry.clip)" in pb
+
+
+def test_app_js_fetches_word_boundaries_and_passes_clip_start_to_stage_clock():
+    """P6.4：加载音频时并行取 /api/tts/meta 词时间戳，播放时把裁剪起点交给舞台时钟。"""
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "/api/tts/meta" in js
+    assert "loadWordTimings" in js
+    assert "seg.words" in js or ".words =" in js
+    assert "clip.start" in js and "clipStartMs" in js
+    pb = PLAYBACK_JS.read_text(encoding="utf-8")
+    assert "load(e.seg.url, e.ctrl ? e.ctrl.signal : undefined, e.seg)" in pb
+    stage = (STATIC / "stage.js").read_text(encoding="utf-8")
+    assert "words" in stage and "clipStartMs" in stage
+    assert "wordTimeMs" in stage or "wordCue" in stage

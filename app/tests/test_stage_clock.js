@@ -76,3 +76,57 @@ test('planSegmentCues 兼容旧 segment（无 cues）并支持 micro/tilt', () =
     { atMs: 0, cmd: { micro: 'nod' } },
   ]);
 });
+
+test('cueDelayMs 优先使用 WordBoundary 词时间戳并扣除裁剪起点', () => {
+  const text = '别哭，我陪着你。';
+  const words = [
+    { text: '别', startMs: 100, endMs: 287.5 },
+    { text: '哭', startMs: 287.5, endMs: 637.5 },
+    { text: '我', startMs: 850, endMs: 987.5 },
+    { text: '陪', startMs: 987.5, endMs: 1175 },
+    { text: '着', startMs: 1175, endMs: 1300 },
+    { text: '你', startMs: 1300, endMs: 1475 },
+  ];
+  // offset=3「我」：词边界 850ms - 裁剪起点 158.7ms = 691.3ms
+  assert.strictEqual(hpStage.cueDelayMs(text, 3, 3487, words, 158.7), 691);
+  assert.strictEqual(hpStage.cueDelayMs(text, 1, 3487, words, 158.7), 129);
+  // 标点处 offset 落入停顿：对齐到下一词起点（与 offset=3 相同）
+  assert.strictEqual(hpStage.cueDelayMs(text, 2, 3487, words, 158.7), 691);
+  assert.strictEqual(hpStage.cueDelayMs(text, 0, 3487, words, 158.7), 0);
+  // 词起点早于裁剪起点 / 晚于裁剪终点：夹到 0..durationMs
+  assert.strictEqual(hpStage.cueDelayMs(text, 1, 3487, words, 500), 0);
+  assert.strictEqual(hpStage.cueDelayMs(text, 3, 3487, words, 0), 850);
+  assert.strictEqual(hpStage.cueDelayMs(text, 3, 500, words, 158.7), 500);
+  // 词表为空或覆盖不到目标字：回退有效字比例估时（旧行为）
+  assert.strictEqual(hpStage.cueDelayMs(text, 3, 3487, [], 158.7), 1162);
+  assert.strictEqual(hpStage.cueDelayMs(text, 3, 3487, [{ text: '别', startMs: 100, endMs: 287.5 }], 158.7), 1162);
+});
+
+test('planSegmentCues / createRunner 透传 words 与 clipStartMs', () => {
+  const words = [
+    { text: '别', startMs: 100, endMs: 287.5 },
+    { text: '哭', startMs: 287.5, endMs: 637.5 },
+    { text: '我', startMs: 850, endMs: 987.5 },
+  ];
+  const seg = {
+    text: '别哭，我陪着你。',
+    words: words,
+    cues: [
+      { kind: 'emote', value: 'sad', offset: 0 },
+      { kind: 'act', value: 'lean', offset: 3 },
+    ],
+  };
+  assert.deepStrictEqual(hpStage.planSegmentCues(seg, 3487, { clipStartMs: 158.7 }), [
+    { atMs: 0, cmd: { emote: 'sad' } },
+    { atMs: 691, cmd: { act: 'lean' } },
+  ]);
+
+  const timers = [];
+  const runner = hpStage.createRunner(function () {}, {
+    setTimer: function (fn, ms) { timers.push({ fn: fn, ms: ms }); return timers.length - 1; },
+    clearTimer: function () {},
+  });
+  runner.start(seg, 3487, { clipStartMs: 158.7 });
+  assert.strictEqual(timers.length, 1);
+  assert.strictEqual(timers[0].ms, 691);
+});
