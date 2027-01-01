@@ -77,6 +77,8 @@ function loadRig() {
   const headWrap = makeEl();
   const microWrap = makeEl();
   const faceGaze = makeEl();
+  const mouthLayer = makeEl();
+  const computedTransforms = new Map();
   const animCalls = [];
   [headLife, headWrap, microWrap, faceGaze].forEach((el) => {
     el.animate = function (frames, opts) {
@@ -95,6 +97,7 @@ function loadRig() {
       if (sel === '#headWrap') return headWrap;
       if (sel === '#microWrap') return microWrap;
       if (sel === '#faceGaze') return faceGaze;
+      if (sel === '#talkMouth') return mouthLayer;
       if (sel === '#fxLayer') return fxLayer;
       return null;
     },
@@ -127,6 +130,7 @@ function loadRig() {
     isFinite,
     setTimeout: setTimeoutFake,
     clearTimeout: clearTimeoutFake,
+    getComputedStyle(el) { return { transform: computedTransforms.get(el) || 'none' }; },
   };
   vm.runInNewContext(RIG_SRC, sandbox, { filename: 'rig.js' });
   return {
@@ -140,6 +144,9 @@ function loadRig() {
     headWrap,
     microWrap,
     faceGaze,
+    mouthLayer,
+    heads,
+    setComputedTransform(el, v) { computedTransforms.set(el, v); },
     rootStyleProps,
   };
 }
@@ -317,4 +324,105 @@ test('P6.7 退出倾听会取消在途动画并恢复待机 LIFE；进入说话�
   advance(26000);
   const during = animCalls.slice(beforeTalk).filter((c) => c.target === headLife || c.target === faceGaze);
   assert.equal(during.length, 0, '说话中不应播放倾听动画');
+});
+
+
+/* ===== P6.9 表情/动作/动画衔接自然化红测 ===== */
+
+test('P6.9 说话口型走独立覆盖层：张嘴/闭嘴不再切换整张 talk 脸，底帧始终是当前表情', () => {
+  const { rig, heads, mouthLayer, emoteText } = loadRig();
+  rig.apply({ emote: 'sad' });
+  assert.equal(heads.sad.classList.contains('on'), true);
+  assert.equal(heads.talk.classList.contains('on'), false);
+
+  rig.setTalking(true);
+  assert.equal(heads.sad.classList.contains('on'), true, '进入说话仍保持 sad 底帧');
+  assert.equal(heads.talk.classList.contains('on'), false, 'talk 不能作为整张脸替换 sad');
+  assert.equal(mouthLayer.classList.contains('on'), true, '默认张嘴应打开口型覆盖层');
+
+  // 模拟连续口型开合：底帧不能被 talk 换掉
+  for (let i = 0; i < 8; i++) {
+    rig.setMouthOpen(false);
+    assert.equal(heads.sad.classList.contains('on'), true, '闭嘴帧底帧仍是 sad');
+    assert.equal(heads.talk.classList.contains('on'), false);
+    assert.equal(mouthLayer.classList.contains('on'), false);
+    rig.setMouthOpen(true);
+    assert.equal(heads.sad.classList.contains('on'), true, '张嘴帧底帧仍是 sad');
+    assert.equal(heads.talk.classList.contains('on'), false);
+    assert.equal(mouthLayer.classList.contains('on'), true);
+  }
+  assert.equal(emoteText(), '难过 sad');
+
+  rig.setTalking(false);
+  assert.equal(heads.sad.classList.contains('on'), true);
+  assert.equal(mouthLayer.classList.contains('on'), false);
+});
+
+test('P6.9 眨眼作为叠加层：不撤销底帧、不触发整脸淡出', () => {
+  const { advance, heads } = loadRig();
+  let blinkSeen = false;
+  for (let i = 0; i < 700; i++) {
+    advance(10);
+    if (heads.blink.classList.contains('on')) { blinkSeen = true; break; }
+  }
+  assert.equal(blinkSeen, true, '应能等到一次眨眼');
+  assert.equal(heads.smile.classList.contains('on'), true, '眨眼时底帧 smile 仍保持 on');
+  advance(140);
+  assert.equal(heads.blink.classList.contains('on'), false);
+  assert.equal(heads.smile.classList.contains('on'), true, '眨眼结束底帧仍保持 smile');
+});
+
+test('P6.9 表情切换采用叠层交接：新帧淡入、旧帧保留在下方淡出，不直接摘掉旧帧', () => {
+  const { rig, heads, advance } = loadRig();
+  rig.apply({ emote: 'sad' });
+  assert.equal(heads.sad.classList.contains('on'), true);
+  assert.equal(heads.smile.classList.contains('leaving'), true, '旧帧 smile 应保留为 leaving 叠层');
+  assert.equal(heads.smile.classList.contains('out'), true, '旧帧应在下方淡出');
+  assert.equal(heads.smile.classList.contains('on'), false);
+  advance(400);
+  assert.equal(heads.smile.classList.contains('leaving'), false, '过渡结束后清理旧帧叠层');
+  assert.equal(heads.sad.classList.contains('on'), true);
+});
+
+test('P6.9 同一动作/倾听预设重复下发时不重启在途动作', () => {
+  const { rig, advance, animCalls } = loadRig();
+  rig.apply({ emote: 'neutral' });
+  rig.apply({ act: 'lean' });
+  const n0 = animCalls.length;
+  assert.equal(rig.apply({ listen: true, act: 'lean', emote: 'neutral' }), true);
+  assert.equal(rig.apply({ act: 'lean' }), true);
+  assert.equal(animCalls.length, n0, 'lean 仍在进行时重复下发不应重新起动画');
+  advance(400);
+  rig.apply({ act: 'lean' });
+  assert.equal(animCalls.length, n0, '中途重复下发同样不应重启');
+  advance(800);
+  rig.apply({ act: 'lean' });
+  assert.equal(animCalls.length, n0 + 1, '动作收尾后再次下发应允许重新播放');
+});
+
+test('P6.9 在途动画被新动画接替时从当前姿态起手，避免瞬间跳回原位', () => {
+  const { rig, microWrap, headWrap, setComputedTransform, animCalls } = loadRig();
+  setComputedTransform(microWrap, 'matrix(1, 0, 0, 1, 0, 3)');
+  rig.apply({ micro: 'nod' });
+  const first = animCalls[animCalls.length - 1];
+  assert.equal(first.frames[0].transform, 'matrix(1, 0, 0, 1, 0, 3)', '首条动画在无旧动画时也应能读取当前姿态');
+
+  const midPose = 'matrix(0.99, 0.1, -0.1, 0.99, 0, 5)';
+  setComputedTransform(microWrap, midPose);
+  rig.apply({ micro: 'tilt' });
+  const second = animCalls[animCalls.length - 1];
+  assert.equal(first.cancelled, true, '旧微动作应被取消');
+  assert.equal(second.frames[0].transform, midPose, '新微动作首帧应接住旧动画当前姿态');
+  assert.equal(second.frames[1].transform, 'rotate(2.4deg)', '其余关键帧保持不变');
+  assert.equal(second.opts.duration, 460);
+
+  // 主动作层同样从当前姿态接续
+  setComputedTransform(headWrap, 'matrix(1, 0, 0, 1, 0, 6)');
+  rig.apply({ act: 'nod' });
+  const a1 = animCalls[animCalls.length - 1];
+  setComputedTransform(headWrap, 'matrix(1, 0, 0, 1, 0, 2)');
+  rig.apply({ act: 'shake' });
+  const a2 = animCalls[animCalls.length - 1];
+  assert.equal(a1.cancelled, true);
+  assert.equal(a2.frames[0].transform, 'matrix(1, 0, 0, 1, 0, 2)');
 });
