@@ -1,10 +1,11 @@
 /* 立绘表演器（从「对话立绘试玩页」抽离）
  *
  * 对外只暴露：window.rig = { apply(cmd), setTalking(bool), setCatalog(c), setMouthLevel(v), setMouthOpen(bool) }
- *   - apply({emote?, act?, fx?, tilt?})  执行一条表演指令：
+ *   - apply({emote?, act?, fx?, tilt?, listen?})  执行一条表演指令：
  *       P5.1 情绪生命周期：emote 更新“当前底色”并保持到下一次显式 emote；
  *       act 只负责一次性动作（+动作自带 fx），不再覆盖表情底色，动作结束也不自动回 smile；
- *       tilt 会 clamp 到白名单范围并保持
+ *       tilt 会 clamp 到白名单范围并保持；
+ *       P6.7 listen:true/false 进入/退出倾听态（只切换 headLife 反馈节奏与动画，不改 emote/act 状态）
  *   - setTalking(true/false)              说话会话开/关：true 默认张嘴（无音量驱动时保持 talk 帧，兼容旧行为），
  *                                         false 恢复 base emote；会话期间眨眼基线照常（P2.3）
  *   - setMouthOpen(bool)                  音量驱动口型（P2.3）：说话中 true→talk 帧，false→base emote 帧
@@ -122,6 +123,27 @@
       {transform:'none', offset:1}] }
   };
 
+  /* P6.7 倾听态反馈：用户说话时在 headLife 层播放比待机更明显、更密的点头/歪头/轻晃；
+   * 只动 headLife 独立图层，不改 emote/act 状态，也不遮挡句级 micro/主动作。 */
+  const LISTEN = {
+    nod:  { dur: 1300, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(1.6%) rotate(-1.5deg)', offset:.35},
+      {transform:'translateY(0.4%) rotate(-0.3deg)', offset:.6},
+      {transform:'none', offset:1}] },
+    tilt: { dur: 2200, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'rotate(2.0deg)', offset:.32},
+      {transform:'rotate(1.4deg)', offset:.66},
+      {transform:'none', offset:1}] },
+    sway: { dur: 2000, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'rotate(-1.4deg) translateY(0.5%)', offset:.28},
+      {transform:'rotate(1.2deg) translateY(0.4%)', offset:.62},
+      {transform:'none', offset:1}] }
+  };
+  const LISTEN_CYCLE = ['nod', 'tilt', 'sway', 'nod', 'tilt'];
+
   /* P6.5 按表情调节呼吸节奏与幅度（写入 CSS 变量，身体呼吸层单独持有一个 transform） */
   const BREATH = {
     smile:      { dur: '4.8s', y: '-3px' },
@@ -168,12 +190,13 @@
 
   /* ===== 状态 ===== */
   const state = { emote: 'smile', act: '待机中', tilt: TILT.def,
-    talking: false, mouthOpen: false, voice: 0 };
+    talking: false, mouthOpen: false, voice: 0, listening: false };
   let seq = 0;
   let actionTimer = null;
   let blinkTimer = null;
   let lifeTimer = null;
   let lifeCount = 0;
+  let listenCount = 0;
   let headAnim = null;
   let microAnim = null;
   let lifeAnim = null;
@@ -351,14 +374,39 @@
     return true;
   }
 
+  /* P6.7 倾听态：进入时立即取消在途待机动画，避免侧目/旧微动残留；退出时也清理在途点头 */
+  function cancelLifeAnims() {
+    lifeAnim = cancelAnim(lifeAnim);
+    gazeAnim = cancelAnim(gazeAnim);
+  }
+
+  function canListenLife() {
+    return state.listening && !state.talking && state.emote !== 'sleepy';
+  }
+
+  function playListenEvent() {
+    const e = bind();
+    if (!e) return false;
+    const ev = LISTEN[LISTEN_CYCLE[(listenCount++) % LISTEN_CYCLE.length]];
+    if (!ev || !e.headLife || typeof e.headLife.animate !== 'function') return false;
+    lifeAnim = cancelAnim(lifeAnim);
+    lifeAnim = e.headLife.animate(ev.frames, { duration: ev.dur, easing: ev.easing, fill: 'none' });
+    return true;
+  }
+
   function scheduleLife() {
     clearTimeout(lifeTimer);
     lifeTimer = null;
+    const delay = state.listening ? (1200 + Math.random() * 900) : (2600 + Math.random() * 2000);
     lifeTimer = setTimeout(() => {
       lifeTimer = null;
-      if (canIdleLife()) playLifeEvent();
+      if (state.listening) {
+        if (canListenLife()) playListenEvent();
+      } else if (canIdleLife()) {
+        playLifeEvent();
+      }
       scheduleLife();
-    }, 2600 + Math.random() * 2000);
+    }, delay);
   }
 
   /* ===== 对外：apply ===== */
@@ -366,6 +414,12 @@
     if (!cmd || typeof cmd !== 'object') return false;
     const e = bind();
     if (!e) return false;
+    if (typeof cmd.listen === 'boolean' && cmd.listen !== state.listening) {
+      state.listening = cmd.listen;
+      cancelLifeAnims();
+      if (cmd.listen) listenCount = 0;
+      scheduleLife();
+    }
     if (cmd.tilt !== undefined && cmd.tilt !== null && cmd.tilt !== '' && !isNaN(Number(cmd.tilt))) {
       setTilt(Number(cmd.tilt));
     }
@@ -389,6 +443,11 @@
   function setTalking(on) {
     on = !!on;
     if (state.talking === on) return;
+    if (on && state.listening) {
+      state.listening = false;
+      cancelLifeAnims();
+      scheduleLife();
+    }
     state.talking = on;
     state.mouthOpen = on;          // 进入说话会话先默认张嘴；音量驱动器每帧会按 RMS 校正
     renderHead();

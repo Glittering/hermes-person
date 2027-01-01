@@ -331,3 +331,20 @@
   - 真实回合「请只回复这一句话，不要加任何字：别哭，我陪着你。」：chat 305ms → thinking 307ms → speaking 22602ms → tts.segment 22606ms → assistant.done 22780ms → 页面 `playback.done` 24456ms，**同毫秒 24456ms** 收到 `rig act:nod` + `status idle`（收尾残尾 0ms，旧验收约 16s）；期间 15028ms 心跳 pong 正常；applied 含 `sad`/`lean`/`nod`，结束截图「难过 sad / 动作：点头」。该回合模型首包排队约 22.3s 属前段生成等待，与 P6.6 收尾链无关。
   - 最终进程 PID 92859 复测双 WS 冒烟：A/B 各自 hello.ok、ping 各自 pong；输出 `/tmp/hp_p66_accept.out`、`/tmp/hp_p66_result.json`、`/tmp/hp_p66_accept.png`。
 - 结论：**P6.6 PASS**。多标签页/多窗口共用会话抢线已根治，收尾回包直达且 0ms 残尾；Python 289/Node 78 全绿，真实页面 0 JS 报错。**更正 D28 备注**：P6.5 验收中「gateway 残尾 20s 级延迟」至少主要是多连接抢线造成的假象，不能再据此断言 gateway 存在独立残尾；后续若再观察到收尾延迟，先看是否多连接/旧缓存/日志时间线再决定是否引入 gateway 状态查询。
+
+## D30（P6.7 定稿，2027-01-01）：倾听态具身反馈（neutral + lean + 加密点头/歪头，替代无语侧目）
+
+- 背景/问题：语音链路里用户一开口（按住说话录音、连续模式检测到 speech、连续模式下打断）前端统一 `rig.apply({act:'lean', emote:'speechless'})`。查看素材对照图后确认 `rig-head-speechless.webp` 是侧目「无语」表情，用户倾诉时角色却侧目显得不耐烦；且 lean 动作 1.06s 结束后只靠空闲 `LIFE` 以 2.6–4.6s 节奏触发，倾听反馈稀疏，和「真的人物对话」的专注倾听感不符。
+- 决定：
+  - **新增倾听态命令**（`app/static/rig.js`，不增公开方法）：`apply({listen:true|false})` 只维护内部 `state.listening`，不改 emote/act 状态；`window.rig` 对外仍是 5 个方法（`test_rig_js_public_surface` 守护）。
+  - **倾听节奏与动画**：新增 `LISTEN` 三式（`nod` 1300ms、`tilt` 2200ms、`sway` 2000ms），轮转顺序 `nod → tilt → sway → nod → tilt`，均走 `headLife` 独立图层；倾听态下 `scheduleLife` 间隔改为 `1200 + rand*900` ms，只播放 `LISTEN` 轮转，`canListenLife` 要求 `state.listening && !state.talking && state.emote !== 'sleepy'`。退出倾听时 `cancelLifeAnims()` 取消在途的 `headLife`/`faceGaze` 动画并重置待机节奏；`setTalking(true)` 若仍在倾听态会自动退出并取消在途动画，保证「她开始说话」时不会残留倾听点头。
+  - **前端接线**（`app/static/app.js`）：新增 `applyListeningPreset()` = `rig.apply({ listen: true, act: 'lean', emote: 'neutral' })` 与 `clearListeningPreset()` = `rig.apply({ listen: false })`；按住说话开始（录音真正启动后）、连续模式 `onContinuousState('speaking')`、连续打断 `onContinuousInterrupt()`、以及 `status` 里 `cont.speaking` 分支全部改用倾听预设，替换掉全部 4 处 `emote:'speechless'`。退出路径 `abortVoice`（含断线）、`finishVoiceRecord`（松手/提交）、`onContinuousState` 非 speaking、`disableContinuous` 全部调用 `clearListeningPreset()`。静态资源升 `?v=20270101-9`。
+- 原因/取舍：不复用 `speechless` 作为「倾听态」信号（它是模型语义导演真实会用的「无语」表情）；用显式 `listen` 布尔让倾听生命感与情绪底色解耦：`neutral` 由 app 设为默认倾听底色，若导演/模型后续在说话中切表情不受影响。`LISTEN` 放 `headLife` 独立图层而不是 `headWrap`/`microWrap`，可与 lean 身体动作叠加且不打乱说话分镜；退出/说话自动取消在途动画避免点头拖进回复开头。保留 `listen` 布尔值校验，非布尔值忽略。
+- 自动化：红测 `9a1cd04`（`test_rig_lifecycle.js` 假 animate 记录 canceled，新增倾听节奏/退出取消与说话自动结束 2 条；新增 `test_listen_performance.py` 3 条守护倾听预设、退出路径与公开接口不变），红测 Node 2 failed / Python 3 failed。实现后定向转绿；非 live **283 passed, 9 deselected**（11.28s）；全量 **292 passed**（47.67s，含 live 9）；Node **80/80**（`test_rig_lifecycle.js` 12/12）。
+- 真实 8790 验收（重启 PID 94233；`/tmp/hp_p67_accept.py`，headless Chromium + 注入假麦克风/MediaRecorder 走真实 app.js 按住说话流程，真实 WAAPI/rig.apply 记录，0 JS 报错）：
+  - 加载资源全部 `?v=20270101-9`；页面「已连接 · Hermes」。
+  - `pointerdown` 后 68ms 应用 `{listen:true, act:'lean', emote:'neutral'}`，`connHint`「听你说…（松开发送）」、录音按钮 `.rec`；状态显示「平静 neutral」，无 speechless。
+  - 5.2s 倾听期间 `headLife` 依次在 1841ms（1300ms 点头）、3124ms（2200ms 歪头）、4979ms（2000ms 轻晃）触发，前两次被后一次按设计取消，第三次在松手时被取消；2.2s 截图状态「平静 neutral · 头部 -10°」；0 JS 报错。
+  - 松手 `pointerup` 后立刻应用 `{listen:false}` 并取消在途倾听动画（cancel mark true）。验收用假麦克风没有真实音频，服务端记录 `voice.end 无录音数据` 后回 `run.error`（emote speechless + fx sweat），该帧发生在倾听态已退出之后，不是倾听态残留；真实语音会走 STT→transcript→thinking。
+  - 输出：`/tmp/hp_p67_accept.out`、`/tmp/hp_p67_result.json`、`/tmp/hp_p67_accept.png`。
+- 结论：**P6.7 PASS**。用户开口时角色不再侧目「无语」，而是专注 neutral + 凑近 + 每 1.2–2.1s 一次的点头/歪头/轻晃；松手/断句/关闭/断线/她开口均会干净退出倾听态。Python 292/Node 80 全绿，真实页面 0 JS 报错。

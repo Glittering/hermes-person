@@ -647,6 +647,16 @@
     voice.recording = false; voice.mr = null; voice.stream = null; voice.transcribing = false;
     clearSttWatchdog();
     setVoiceUI('idle');
+    clearListeningPreset();
+  }
+
+  /* P6.7 倾听态：用户开口时用 neutral 专注表情 + 凑近 + 加密点头/歪头，不再切无语侧目 */
+  function applyListeningPreset() {
+    if (window.rig) rig.apply({ listen: true, act: 'lean', emote: 'neutral' });
+  }
+
+  function clearListeningPreset() {
+    if (window.rig) rig.apply({ listen: false });
   }
 
   function beginVoice() {
@@ -698,7 +708,7 @@
         sendJson({ type: 'voice.start', mime: voice.mime });
         setVoiceUI('recording');
         setConn('听你说…（松开发送）');
-        if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+        applyListeningPreset();
       })
       .catch(function (err) {
         voice.pending = false;
@@ -719,6 +729,7 @@
   function finishVoiceRecord() {
     const stream = voice.stream;
     voice.recording = false;
+    clearListeningPreset();
     voice.mr = null;
     voice.stream = null;
     if (stream) stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
@@ -840,7 +851,7 @@
     voice.transcribing = false;
     setVoiceUI('idle');
     setConn('听你说…');
-    if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+    applyListeningPreset();
   }
 
   function onContinuousState(state, info) {
@@ -850,10 +861,11 @@
       cont.speaking = true;
       setContUI();
       setConn('听你说…');
-      if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+      applyListeningPreset();
     } else {
       cont.speaking = false;
       setContUI();
+      clearListeningPreset();
       if (info && info.discarded && info.reason === 'too_short' && (info.peakRms || 0) >= 0.04) {
         // 有明显人声却不足 400ms：明确告诉用户没发出去，而不是静默回到待机
         showContNote('刚才太短了，请再说一次', 1600);
@@ -1004,6 +1016,7 @@
     }
     cont.speaking = false;
     setContUI();
+    clearListeningPreset();
     return was;
   }
 
@@ -1089,7 +1102,7 @@
         }
         if (cont.enabled && cont.speaking) {
           setConn('听你说…');
-          if (window.rig) rig.apply({ act: 'lean', emote: 'speechless' });
+          applyListeningPreset();
         } else if (msg.state === 'thinking') setConn('思考中…');
         else if (msg.state === 'speaking') setConn(speakingConnLabel());
         else restoreConn();

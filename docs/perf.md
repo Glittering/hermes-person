@@ -785,3 +785,26 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 输出：`/tmp/hp_p66_accept.out`、`/tmp/hp_p66_result.json`、`/tmp/hp_p66_accept.png`。
 
 **结论：P6.6 PASS**（多连接会话隔离 + 回包直达；Python 289/Node 78 全绿，真实收尾 0ms 残尾）。**更正**：P6.5 所记「gateway 残尾 20s 级延迟」主要是多连接抢线假象；本回合 gateway 首包等待约 22.3s 属前段生成排队，与收尾链无关。新增 D29。
+
+
+## P6.7 倾听态具身反馈（2027-01-01）
+
+**背景/目标**：原来用户一开口前端就 `rig.apply({act:'lean', emote:'speechless'})`，`speechless` 素材是侧目「无语」，用户倾诉时显得不耐烦；1.06s lean 后仅靠 2.6–4.6s 的空闲 LIFE 微动，倾听反馈稀疏。本节点新增 `listen` 模式：neutral 专注底色 + lean + 1.2–2.1s 的倾听点头/歪头/轻晃，并在离开倾听或开始说话时清理。
+
+**实现**（红测 `9a1cd04` → 实现转绿）：
+- `app/static/rig.js`：新增 `LISTEN`（nod 1300ms / tilt 2200ms / sway 2000ms）与 `LISTEN_CYCLE`；`state.listening`；`canListenLife/playListenEvent/cancelLifeAnims`；`scheduleLife` 倾听态间隔 `1200+rand*900` ms；`apply` 支持 `cmd.listen` 布尔；`setTalking(true)` 自动退出倾听并取消在途动画；公开 `window.rig` 仍 5 方法。
+- `app/static/app.js`：`applyListeningPreset()`（`listen:true + act:lean + emote:neutral`）替换 4 处 `speechless` 倾听预设；`clearListeningPreset()` 接入 abortVoice/finishVoiceRecord/onContinuousState 结束/disableContinuous。
+- `app/static/index.html`：静态资源统一 `?v=20270101-9`。
+- 测试：`test_rig_lifecycle.js` 新增 2 条 + 假 animate 记录 canceled；新增 `app/tests/test_listen_performance.py` 3 条。
+
+**自动化测试**：
+- 非 live **283 passed, 9 deselected**（11.28s）；全量 **292 passed**（47.67s，含 live 9）。
+- Node **80/80**（`test_rig_lifecycle.js` 12/12）。
+
+**真实 8790 验收**（PID 94233；`/tmp/hp_p67_accept.py`，headless Chromium + 假 getUserMedia/MediaRecorder 走真实 app.js 按住说话流程，真实 WAAPI/rig.apply 记录，0 JS 报错）：
+- 脚本全部 `?v=20270101-9`；`pointerdown` 后 68ms 应用 `{listen:true, act:'lean', emote:'neutral'}`，状态「平静 neutral」，录音 UI `.rec`。
+- 倾听 5.2s：`headLife` 1841ms 点头 1300ms、3124ms 歪头 2200ms、4979ms 轻晃 2000ms；状态动作在 lean 结束后回「头部 -10°」，底色保持 neutral；2.2s 截图已保存。
+- 松手立刻应用 `{listen:false}` 并取消在途动画；假麦克风无真实音频，服务端 `voice.end 无录音数据` 后回 `run.error` 出现在倾听退出之后（非倾听态残留）。
+- 输出：`/tmp/hp_p67_accept.out`、`/tmp/hp_p67_result.json`、`/tmp/hp_p67_accept.png`。
+
+**结论：P6.7 PASS**（倾听态 neutral + lean + 加密点头/歪头/轻晃 + 退出/说话自动清理；Python 292/Node 80 全绿，真实页面 0 JS 报错）。新增 D30。
