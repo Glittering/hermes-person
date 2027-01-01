@@ -95,6 +95,56 @@
     return false;
   }
 
+  /* P6.12：闲时自处小活动（想事情 / 打盹 / 伸懒腰）。纯逻辑在 idle.js；任何互动都先 wake 再进对话 */
+  const IDLE_ACTIVITY_COMMANDS = {
+    think: { idle: 'think', emote: 'thinking', act: 'think', fx: null },
+    doze: { idle: 'doze', emote: 'sleepy', act: 'doze', fx: null },
+    stretch: { idle: 'stretch' }
+  };
+
+  function startIdleActivity(act) {
+    if (!presence || presence.getState() !== 'idle') return;
+    const cmd = IDLE_ACTIVITY_COMMANDS[act && act.id];
+    if (!cmd) return;
+    presence.enterIdleActivity();
+    applyRig(cmd);
+  }
+
+  function endIdleActivity() {
+    if (!presence || presence.getState() !== 'idleActivity') return;
+    applyRig({ emote: 'neutral' });
+    presence.enterIdle();
+  }
+
+  const idle = (window.hpIdle && typeof window.hpIdle.createIdle === 'function')
+    ? window.hpIdle.createIdle({
+        onStart: startIdleActivity,
+        onEnd: endIdleActivity,
+        canRun: function () {
+          return !!(presence && presence.getState() === 'idle' && presence.getEmote() === 'neutral'
+            && curState === 'idle' && !runActive && !pendingApproval
+            && !cont.enabled && !cont.pending
+            && !voice.recording && !voice.pending && !voice.transcribing
+            && (!document || document.visibilityState !== 'hidden'));
+        }
+      })
+    : null;
+
+  // 用户有动作（发消息/倾听/审批/停止/断线）：立即取消闲时活动，若正在做小活动则收回 neutral
+  function wakeIdle() {
+    if (!idle) return;
+    const was = idle.wake();
+    if (was && presence && presence.getState() === 'idleActivity') {
+      applyRig({ idle: 'stop', emote: 'neutral' });
+      presence.enterIdle();
+    }
+  }
+
+  // 回到真正空闲（已连接、无回复/审批、presence idle + neutral）后开始/恢复闲时计时；arm 幂等
+  function armIdle() {
+    if (idle && presence && presence.getState() === 'idle') idle.arm();
+  }
+
   /* ---------------- 气泡 ---------------- */
   function removeEmpty() {
     if (emptyHint && emptyHint.parentNode) emptyHint.remove();
@@ -666,10 +716,12 @@
     setVoiceUI('idle');
     clearListeningPreset();
     if (presence) presence.enterIdle();
+    armIdle();
   }
 
   /* P6.7 倾听态：用户开口时用 neutral 专注表情 + 凑近 + 加密点头/歪头，不再切无语侧目 */
   function applyListeningPreset() {
+    wakeIdle();
     if (presence) presence.enterListening();
     applyRig({ listen: true, act: 'lean', emote: 'neutral' });
   }
@@ -682,6 +734,7 @@
     if (cont.enabled || cont.pending) disableContinuous();   // 按住说话优先：先退出连续监听
     if (voice.recording || voice.pending) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) { addSys('还没连上服务，请稍候再试…'); return; }
+    wakeIdle();
     unlockAudio();                // 按住说话也是用户手势：顺便解锁 AudioContext
     voice.pressed = true;
     voice.pending = true;
@@ -750,6 +803,7 @@
     voice.recording = false;
     clearListeningPreset();
     if (presence) presence.enterIdle();
+    armIdle();
     voice.mr = null;
     voice.stream = null;
     if (stream) stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
@@ -923,6 +977,7 @@
     if (cont.enabled || cont.pending) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) { addSys('还没连上服务，请稍候再试…'); return; }
     if (voice.recording || voice.pending) return;
+    wakeIdle();
     unlockAudio();
     const ctx = ensureAudioGraph();
     const createProc = ctx && (ctx.createScriptProcessor || ctx.createJavaScriptNode);
@@ -1038,6 +1093,8 @@
     cont.speaking = false;
     setContUI();
     clearListeningPreset();
+    if (presence && presence.getState() === 'listening') presence.enterIdle();
+    armIdle();
     return was;
   }
 
@@ -1069,11 +1126,13 @@
           setConn('正在续传上一轮回复…');
         } else {
           restoreConn();
+          armIdle();
         }
         break;
       case 'resume.ok':
         pendingResume = false;
         curState = msg.state || 'idle';
+        wakeIdle();
         if (presence) {
           if (msg.state === 'thinking') presence.enterThinking();
           else if (msg.state === 'speaking') presence.enterSpeaking();
@@ -1083,6 +1142,7 @@
           runActive = false;
           setBusy(false);
           restoreConn();
+          armIdle();
         } else {
           runActive = true;
           setBusy(true);
@@ -1101,6 +1161,7 @@
       case 'resume.miss':
         pendingResume = false;
         pendingPlaybackDone = null;
+        wakeIdle();
         runActive = false;
         curState = 'idle';
         curRunId = null;
@@ -1113,9 +1174,11 @@
         if (presence) presence.reset('neutral');
         addSys('连接已恢复，但上一轮回复中断了');
         restoreConn();
+        armIdle();
         break;
       case 'status':
         curState = msg.state || 'idle';
+        if (msg.state !== 'idle') wakeIdle();
         if (msg.run_id) curRunId = msg.run_id;
         else if (msg.state === 'thinking') curRunId = null;
         if (msg.state === 'idle') {
@@ -1136,7 +1199,7 @@
           applyListeningPreset();
         } else if (msg.state === 'thinking') setConn('思考中…');
         else if (msg.state === 'speaking') setConn(speakingConnLabel());
-        else restoreConn();
+        else { restoreConn(); armIdle(); }
         break;
       case 'rig':
         if (msg.cmd) applyRig(msg.cmd);
@@ -1168,6 +1231,7 @@
         break;
       case 'approval':
         if (msg.phase === 'request') {
+          wakeIdle();
           applyRig({ emote: 'neutral' });
           showApproval(msg);
           setConn('等待你确认…');
@@ -1223,6 +1287,7 @@
   }
 
   function onSocketClosed() {
+    wakeIdle();
     // 无参签名兼容旧调用；心跳判死时通过 arguments[0] 传 { immediate, reason } 走即时重连
     const opts = arguments[0] || {};
     heartbeat.stop();
@@ -1329,6 +1394,7 @@
     curRunId = null;
     pendingResume = false;
     runActive = true;
+    wakeIdle();
     if (presence) presence.enterThinking();
     addBubble('user', text);
     saveHistory('user', text);
@@ -1345,9 +1411,11 @@
     unlockAudio();
     sendJson({ type: 'stop' });
     hideApproval();
+    wakeIdle();
     stopPlayback();               // 立即静音 + 清队列 + 收 talk 帧
     applyRig({ emote: 'neutral' });
     if (presence) presence.reset('neutral');
+    armIdle();
     finishCharBubble();
     cancelContinuousSpeech();     // 连续模式下丢弃当前半句，麦克风保持监听
     clearSttWatchdog();

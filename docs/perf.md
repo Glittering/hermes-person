@@ -891,3 +891,21 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 视觉：`/tmp/hp_p611_initial.png`、`/tmp/hp_p611_accept.png`；输出 `/tmp/hp_p611_accept.json`、`/tmp/hp_p611_accept.log`。
 
 **结论：P6.11 PASS**（neutral 基线不尬笑、长等待回神、说完余温回落、跨话题不带旧情绪；Python 299/Node 96 全绿，真实页面 0 JS 报错）。新增 D34。
+
+## P6.12 闲时自处小活动（2027-01-01）
+
+**背景/目标**：用户反馈闲下来没事做；在现有仅头帧+肩颈身体素材下，做低频、一次性、可随时打断的闲时小活动（想事情/打盹/伸懒腰），避免回到待机整头乱动。
+
+**实现**（红测 `80db876` → 实现转绿）：
+- 新增 `app/static/idle.js`（UMD 纯逻辑，8 条 Node 单测）：首次 9–14s、间隔 16–32s、hold 3.0/3.2/2.6s、相邻不重复、`canRun=false` 4s 重试、`arm()` 幂等、`wake()` 清全部定时器。
+- `presence.js` 新增 `enterIdleActivity()`（9 条单测）；`rig.js` 新增 `IDLE_MOTION.stretch`、`fx:null` 静音动作、`playIdleMotion`、`stopIdlePresentation`（20 条单测）；`app.js` 接入调度与互动/语音/连续/断线互斥；`index.html` 加载 `idle.js?v=20270101-14`。
+- 测试：Node **107/107**（idle 8/8、presence 9/9、rig_lifecycle 20/20）；Python 非 live **291 passed, 9 deselected**（11.45s）；全量 **300 passed**（47.10s，含 live 9）。
+
+**真实 8790 验收**（重启 PID 8104；`/tmp/hp_p612_accept.py`，仅固定 idle 随机序列、保留默认时间参数，0 JS 报错）：
+- 9032ms `think` → 思考脸+托腮、fx 0、无 smile；12042ms 回 neutral。
+- 28044ms `doze` → 困倦脸+打盹、fx 0、`charMotion` 动画运行；31252ms 回 neutral。
+- 47261ms `stretch` → 表情/动作状态条不变，`charMotion` 动画矩阵 `scale≈1.006 rotate≈-0.3° ty≈-2.5px`（226 次采样）；49862ms 结束动画归 0，回 neutral。
+- 65863ms 第 4 次 `think`，66228ms 发消息立即 `idle:stop` 收回并进入真实回合；回合结束 83078ms「平静 neutral」；+3s 无新 idle apply（5→5）。
+- 视觉：`/tmp/hp_p612_think.png`、`/tmp/hp_p612_doze.png`、`/tmp/hp_p612_stretch.png`、对比图 `/tmp/hp_p612_compare.png`；输出 `/tmp/hp_p612_accept.json`、`/tmp/hp_p612_accept.log`。
+
+**结论：P6.12 PASS**（闲时自处有呼吸感、不重复、不弹多余特效、任何互动立即收回；Python 300/Node 107 全绿，真实页面 0 JS 报错）。新增 D35。

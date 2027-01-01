@@ -44,3 +44,13 @@
 - 静态契约：`app/tests/test_rig_transition_markup.py` 2 条（初始 neutral 与呼吸兜底；`presence.js` 先于 `app.js` 加载、`applyRig`/生命周期 token、审批 neutral）。
 - 服务端：`app/tests/test_director.py` 5 条 mood/默认 neutral 新契约；`test_stage_director.py`、`test_ws_flow.py`、`test_ws_voice.py`、`test_resume.py` 对齐 neutral 默认。
 - 真实 8790：`/tmp/hp_p611_accept.py` 跑通初始待机、难过回合、中性话题、问候回合，数据见 `/tmp/hp_p611_accept.json`。
+
+## 闲下来没人说话时（P6.12 补充）
+
+上面 18 个场景解决的是「有人在互动」时的在场节奏；但两个人待在一起，也总有一段谁都没说话的空档。真人不会一直盯着对方眨眼干等，而是偶尔自己找点轻事做：想事情、打个盹、伸个懒腰，然后自然回到平静。P6.12 把这个空档补成 19 号场景：
+
+| # | 场景 | 真人会怎样 | 角色做法 | 实现 |
+|---|---|---|---|---|
+| 19 | 聊完/刚打开后长时间没人说话 | 安静待一会儿，过一阵自己想想事、打个盹、伸个懒腰，听到动静立刻回神 | 连上或回合结束后 9–14s 首次触发，之后间隔 16–32s；活动池 `think`（思考脸+托腮 3.0s）/`doze`（困倦脸+打盹 3.2s）/`stretch`（平静脸+身体轻抬舒展 2.6s），相邻不重复；做完回 `neutral`；任何发消息/倾听/按住说话/连续/审批/断线/停止都立即收回 | `idle.js` + `presence.enterIdleActivity()` + `rig.IDLE_MOTION.stretch` + `app.js` `wakeIdle/armIdle` |
+
+**边界**：用户举例的「刷手机」需要手臂/手掌/手机素材，现有立绘只有肩颈身体+12 张表情头帧，本轮没有新增或改造版权素材；等新增对应美术帧后再单独接一个活动即可，调度器已经支持扩 `ACTIVITIES`。

@@ -101,7 +101,7 @@ test('P6.12 活动选择随机且相邻不重复', () => {
   assert.ok(ids.length >= 5, `应连续跑多次，实际 ${ids.length}`);
   assert.equal(ids[0], 'c');
   for (let i = 1; i < ids.length; i++) assert.notEqual(ids[i], ids[i - 1], `相邻重复: ${ids.join(',')}`);
-  assert.equal(h.ends.length, h.starts.length);
+  assert.equal(h.ends.length, h.starts.length - 1, '采样截止时最后一次活动正在收尾，此前活动均正常结束');
 });
 
 test('P6.12 等待中 wake：撤掉已排活动，之后 advance 再久也不会自己启动', () => {

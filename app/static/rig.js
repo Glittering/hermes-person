@@ -116,6 +116,15 @@
       {transform:'none', opacity:1, offset:1}] }
   };
 
+  /* P6.12 闲时小活动：伸懒腰/换坐姿，只走 charMotion 的轻量身体伸展，不改表情/动作状态条，不喷特效。 */
+  const IDLE_MOTION = {
+    stretch: { dur: 2600, easing: 'ease-in-out', frames: [
+      {transform:'none', offset:0},
+      {transform:'translateY(-5px) scale(1.012) rotate(-.6deg)', offset:.36},
+      {transform:'translateY(-5px) scale(1.012) rotate(-.6deg)', offset:.62},
+      {transform:'none', offset:1}] }
+  };
+
   const FX = {
     heart:    { char: '💗', n: 3 },
     sparkle:  { char: '✨', n: 5 },
@@ -423,7 +432,7 @@
     }, 160);
   }
 
-  function playAction(id) {
+  function playAction(id, silentFx) {
     const A = ACTIONS[id];
     const e = bind();
     if (!A || !e) return;
@@ -455,7 +464,7 @@
     state.actId = id;
     // P5.1：动作只表演身体/头部，不覆盖当前表情底色（显式 emote 由 apply 负责）
     updateStatus();
-    if (A.fx) spawnFx(A.fx);
+    if (A.fx && !silentFx) spawnFx(A.fx);
     actionTimer = setTimeout(() => {
       if (my !== seq) return;
       actionTimer = null;
@@ -463,6 +472,46 @@
       state.act = '待机中';
       updateStatus();
     }, A.dur + 60);
+  }
+
+  function playIdleMotion(id) {
+    const IM = IDLE_MOTION[id];
+    const e = bind();
+    if (!IM || !e || !e.motion || typeof e.motion.animate !== 'function') return false;
+    if (state.talking || state.listening || actionTimer || activeBody) return false;
+    bodyAnim = startSmoothAnim(e.motion, bodyAnim, IM.frames, { duration: IM.dur, easing: IM.easing, fill: 'none' });
+    activeBody = 'idle:' + id;
+    clearTimeout(bodyTimer);
+    bodyTimer = setTimeout(() => {
+      bodyTimer = null;
+      if (activeBody === 'idle:' + id) {
+        activeBody = null;
+        bodyAnim = null;
+      }
+    }, IM.dur + 20);
+    return true;
+  }
+
+  // 用户一有互动：立刻收掉闲时小活动占用的头/身动画，不把打盹/托腮残影带进回应
+  function stopIdlePresentation() {
+    if (actionTimer) {
+      clearAction();
+      headAnim = cancelAnim(headAnim);
+      clearTimeout(bodyTimer);
+      bodyTimer = null;
+      bodyAnim = cancelAnim(bodyAnim);
+      activeBody = null;
+      state.actId = null;
+      state.act = '待机中';
+      updateStatus();
+      return;
+    }
+    if (activeBody && activeBody.indexOf('idle:') === 0) {
+      clearTimeout(bodyTimer);
+      bodyTimer = null;
+      bodyAnim = cancelAnim(bodyAnim);
+      activeBody = null;
+    }
   }
 
   function playMicro(id) {
@@ -538,14 +587,20 @@
     }
     const act = (typeof cmd.act === 'string' && ACTIONS[cmd.act]) ? cmd.act : null;
     const emote = (typeof cmd.emote === 'string' && EMOTIONS[cmd.emote]) ? cmd.emote : null;
+    const silentFx = cmd.fx === null;   // P6.12：显式 fx:null 只压制动作自带特效（闲时活动不弹疑问符/zzz）
     if (emote) {
       setEmotion(emote);
     }
     if (act) {
-      playAction(act);             // 动作不改表情；也不取消正在进行的动作收尾逻辑
+      playAction(act, silentFx);   // 动作不改表情；也不取消正在进行的动作收尾逻辑
     }
     const fxList = Array.isArray(cmd.fx) ? cmd.fx : (cmd.fx ? [cmd.fx] : []);
     fxList.forEach((f) => { if (FX[f]) spawnFx(f); });
+    if (cmd.idle === 'stop') {
+      stopIdlePresentation();
+    } else if (typeof cmd.idle === 'string' && IDLE_MOTION[cmd.idle]) {
+      playIdleMotion(cmd.idle);
+    }
     const micro = (typeof cmd.micro === 'string' && MICRO[cmd.micro]) ? cmd.micro : null;
     if (micro) playMicro(micro);
     updateStatus();

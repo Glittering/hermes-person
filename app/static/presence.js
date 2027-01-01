@@ -3,6 +3,7 @@
  *   - 初识/待机/说完回落基线：neutral（温和平静，闭嘴轻微笑；不再默认露齿笑 smile）；
  *   - 思考等待：enterThinking() 先保持思考脸，waitMs（2600ms）后仍无回复音频开播则回 neutral，
  *     不让角色顶着一张思考脸干等十几秒；音频真正开播时 enterSpeaking() 取消等待回落；
+ *   - 做完自己的闲时小活动：enterIdleActivity() 进入 idleActivity（不排任何回落）；活动结束 apply neutral 后 enterIdle() 回 idle；
  *   - 说完话：enterIdle() 按当前情绪保留短暂余温（900–2000ms）后回 neutral；
  *     余温期间开始新话题/倾听/说话会取消旧定时器，旧表情绝不回写覆盖新状态；
  *   - 情绪属于当前话语，不跨轮/跨话题延续（服务端不再做跨轮 mood 染色）。
@@ -101,6 +102,13 @@
       scheduleSettle();
     }
 
+    // P6.12：闲时自处小活动（自己找事做）期间不排余温/等待回落；任意交互状态可直接覆盖
+    function enterIdleActivity() {
+      cancelWait();
+      cancelSettle();
+      state = 'idleActivity';
+    }
+
     function noteEmote(next) {
       if (typeof next !== 'string' || !next) return;
       emote = next;
@@ -125,6 +133,7 @@
       enterSpeaking: enterSpeaking,
       enterListening: enterListening,
       enterIdle: enterIdle,
+      enterIdleActivity: enterIdleActivity,
       noteEmote: noteEmote,
       reset: reset,
       getState: function () { return state; },

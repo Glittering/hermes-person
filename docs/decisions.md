@@ -434,3 +434,27 @@
   - 问候「你好呀！」：click 26579ms → 29181ms 等待回 neutral → TTS 段 32403ms `smile@0 / nod@0` → 32609ms 应用 smile+nod → idle 33544ms → **34951ms 回 neutral（idle 后 +1407ms）**；显式规则情绪仍保留，余温按 smile 表回落。
   - 视觉：`/tmp/hp_p611_initial.png`（打开 3.2s 后待机 neutral）、`/tmp/hp_p611_accept.png`（三轮结束余温回落后的 neutral）；输出 `/tmp/hp_p611_accept.json`、`/tmp/hp_p611_accept.log`。
 - 结论：**P6.11 PASS**。基线不再咧嘴笑、长等待不再冻思考脸、说完有短暂余温后自然回落 neutral、话题间不携带旧情绪；Python 299/Node 96 全绿，真实页面 0 JS 报错。
+
+## D35（P6.12 定稿，2027-01-01）：闲时自处小活动（无人说话时角色自己找点轻量事做）
+
+- 背景/问题（用户反馈）：P6.11 解决了「刚打开尬笑、说完挂表情」，但闲下来时角色只是 `neutral` 眨眼干等，用户提出「人闲下来会刷手机、思考或做点别的，现在闲下来没什么做的」。
+- 素材约束：现有 `app/static/assets` 只有 `rig-body.webp`（肩颈以上，无手臂/手）和 12 张 `rig-head-*.webp`（neutral/thinking/sleepy/smile 等，无手机/道具帧），本项目素材版权说明也不得单独再分发/衍生；因此本轮不新增美术资产，「刷手机」需单开新素材/新立绘节点，本轮先用现有素材做 3 个轻量活动。
+- 决定：
+  - 新增 UMD 纯逻辑 `app/static/idle.js`（`window.hpIdle` + CommonJS）：`GRACE_MIN_MS=9000 / GRACE_JITTER_MS=5000`（连上后首次 9–14s 才开始，避免刚开页就自娱自乐）、`GAP_MIN_MS=16000 / GAP_MAX_MS=32000`（活动之间 16–32s，有呼吸感而不抢戏）、`RETRY_MS=4000`；`ACTIVITIES=[{id:'think',holdMs:3000},{id:'doze',holdMs:3200},{id:'stretch',holdMs:2600}]`；`createIdle({onStart,onEnd,setTimer,clearTimer,random,activities,...,canRun})` 返回幂等 `arm()`、`wake()`（清全部定时器并返回被取消活动 id）、`isArmed()`、`getActive()`；选择时排除 `lastId` 避免相邻重复；`canRun=false` 时 4s 后重试，不丢调度。
+  - `presence.js`：新增 `enterIdleActivity()`（清 wait/settle，state=`idleActivity`）；`noteEmote` 在活动态不再排余温定时器；任何 `enterThinking/enterSpeaking/enterListening/reset` 都能覆盖活动态。
+  - `rig.js`：新增 `IDLE_MOTION={stretch:{dur:2600, frames: translateY(-5px) scale(1.012) rotate(-.6deg) 中段保持后回 none}}`；`playAction(id, silentFx)` 在 `cmd.fx===null` 时跳过 `spawnFx(A.fx)`（仅显式 null 静音，省略 fx 仍默认；想事情不弹 ❓、打盹不弹 💤）；`playIdleMotion(id)` 走 `charMotion` WAAPI，talking/listening/actionTimer/activeBody 时拒绝，`activeBody='idle:stretch'`，`bodyTimer` 收尾，不改表情/动作状态条；`stopIdlePresentation()` 在 `cmd.idle==='stop'` 时取消活动头动/身体动画并回 `act=待机中`；`apply` 识别 `cmd.idle==='stop'`/`IDLE_MOTION[cmd.idle]`。
+  - `app.js`：`IDLE_ACTIVITY_COMMANDS={think:{idle:'think',emote:'thinking',act:'think',fx:null}, doze:{idle:'doze',emote:'sleepy',act:'doze',fx:null}, stretch:{idle:'stretch'}}`；`startIdleActivity` 只在 presence state=`idle` 时进入活动并 `applyRig(cmd)`；`endIdleActivity` 回 `{emote:'neutral'}` 并 `presence.enterIdle()`；`wakeIdle()` 调 `idle.wake()`，若取消的是活动则 `applyRig({idle:'stop',emote:'neutral'})` + `presence.enterIdle()`；`armIdle()` 只在 presence state=`idle` 时 `idle.arm()`。
+  - `canRun` 条件：presence `idle` 且 emote `neutral`、服务端 `curState==='idle'`、`!runActive`、`!pendingApproval`、非连续对话、非按住说话/准备/识别中（`!cont.enabled && !cont.pending && !voice.recording && !voice.pending && !voice.transcribing`）、页面非 hidden。
+  - 接线点：`submitChat`、`applyListeningPreset`、`beginVoice`、`enableContinuous`、审批 request、`hello.ok` 重连、`resume.ok`、`resume.miss`、`status` 非 idle、`stop` 按钮、`onSocketClosed` 都先 `wakeIdle()`；`hello.ok`/`resume.ok`/`resume.miss`/`status:idle`/`stop`/`abortVoice`/`finishVoiceRecord`/`disableContinuous` 在适合时 `armIdle()`；socket 断线也收回活动，重连后重新等 9–14s 再开始。
+  - `index.html`：`presence.js` 后新增 `idle.js`，所有静态资源统一 `?v=20270101-14`，加载顺序 rig→mouth→reconnect→playback→stage→presence→idle→voice→app。
+- 原因/取舍：不做随机每几秒小动作（会回到用户否决的「头上上下下」），而是低频、一次性、有明确起止的「小活动」，做完必回 neutral。首次 9–14s 给刚打开/刚说完留安静陪伴时间；16–32s 间隔避免连续表演感。所有活动只借用现有语义素材：think=思考脸+托腮、doze=困倦脸+打盹、stretch=平静脸+身体轻抬。想事情/打盹显式 `fx:null` 是因为 ❓/💤 在安静独处时太卡通、抢注意；伸懒腰只动身体不改表情，避免又变成「换表情闪笑」。
+- 自动化：红测 `80db876`（`test_idle.js` 8 条、`test_presence.js` +2 至 9 条、`test_rig_lifecycle.js` +1 至 20 条、`test_rig_transition_markup.py` +1 至 16 条静态守护）；实现后 Node 全部 **107/107**；Python 非 live **291 passed, 9 deselected**（11.45s）；全量 **300 passed**（47.10s，含 live 9）。
+- 真实 8790 验收（重启 PID 8104；`/tmp/hp_p612_accept.py`，headless Chromium，0 JS 报错，仅固定 idle 调度随机序列、保留默认 9–14s/16–32s 节奏）：
+  - 资源全部 `?v=20270101-14`，`idle.js` 在 `app.js` 前加载；初始 `neutral`、`smileOn=false`；8.5s 前无任何 idle apply；首活动 9032ms 启动（在 9–14s 内）。
+  - `think` 9032ms `{idle:'think',emote:'thinking',act:'think',fx:null}` → 状态「思考 thinking / 动作：托腮思考」、fx 0、smileOn=false；12042ms `{emote:'neutral'}` 回「平静 neutral」。
+  - `doze` 28044ms `{idle:'doze',emote:'sleepy',act:'doze',fx:null}` → 状态「困倦 sleepy / 动作：打盹」、fx 0、`charMotion` 1 个动画（打盹动作，matrix 运行）；31252ms 回 neutral。
+  - `stretch` 47261ms `{idle:'stretch'}` → 表情/动作状态条保持「平静 neutral / 头部 -10°」不变，`charMotion` 动画运行、矩阵 `scale≈1.006 / rotate≈-0.3° / ty≈-2.5px`（226 次采样均非 none）；49862ms 仅下发 `{emote:'neutral'}` 收尾，动画归 0。
+  - 打断：65863ms 第 4 次活动 `think` 启动，66228ms（点击发送后 0ms）立即 `{idle:'stop',emote:'neutral'}` 收回，66231ms 进入真实回合 `{act:'think',emote:'thinking'}`；回合结束 80353/80842 收尾 nod，最终 83078ms「平静 neutral」；回合后 +3s 无新 idle apply（5→5），调度未泄漏。
+  - 视觉：`/tmp/hp_p612_think.png`、`/tmp/hp_p612_doze.png`、`/tmp/hp_p612_stretch.png`；对比图 `/tmp/hp_p612_compare.png`；输出 `/tmp/hp_p612_accept.json`、`/tmp/hp_p612_accept.log`。
+- 遗留/边界：「刷手机」未做——现有素材没有手臂/手/手机，需新增美术资产或新立绘帧后单开节点；本轮不修改版权素材，不伪造手机动作。
+- 结论：**P6.12 PASS**。闲下来不再只是干等：9–14s 后开始想事情/打盹/伸懒腰，间隔 16–32s、相邻不重复、做完回 neutral，任何互动立刻收回；Python 300/Node 107 全绿，真实页面 0 JS 报错。
