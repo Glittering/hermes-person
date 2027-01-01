@@ -383,23 +383,24 @@ def _reply(d, run_id, text):
 def test_mood_carries_into_next_neutral_reply_then_decays():
     d = Director()
     r1 = _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
-    assert {"emote": "sad"} in r1 and d._mood == "sad" and d._mood_left == 2
+    assert any(r.get("emote") == "sad" for r in r1)
+    assert d._mood == "sad" and d._mood_left == 2
 
     # 下一轮中性内容：不立刻切回微笑，而是延续上一轮难过底色
     r2 = _reply(d, "r2", "今天周五，多云转晴。")
-    assert {"emote": "sad"} in r2
-    assert {"emote": "smile"} not in r2
+    assert any(r.get("emote") == "sad" for r in r2)
+    assert not any(r.get("emote") == "smile" for r in r2)
     assert d._mood == "sad" and d._mood_left == 1
 
     # 第二个中性回合仍保留短暂余韵，随后衰减
     r3 = _reply(d, "r3", "明天也是周末。")
-    assert {"emote": "sad"} in r3
+    assert any(r.get("emote") == "sad" for r in r3)
     assert d._mood is None and d._mood_left == 0
 
     # 余韵用尽后回到默认微笑
     r4 = _reply(d, "r4", "后天也轻松。")
-    assert {"emote": "smile"} in r4
-    assert {"emote": "sad"} not in r4
+    assert any(r.get("emote") == "smile" for r in r4)
+    assert not any(r.get("emote") == "sad" for r in r4)
 
 
 def test_new_strong_emotion_replaces_carried_mood():
@@ -407,11 +408,28 @@ def test_new_strong_emotion_replaces_carried_mood():
     _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
     assert d._mood == "sad"
     r2 = _reply(d, "r2", "哈哈，笑得我也跟着乐起来了～")
-    assert {"emote": "happy"} in r2
+    assert any(r.get("emote") == "happy" for r in r2)
     assert d._mood == "happy" and d._mood_left == 2
     r3 = _reply(d, "r3", "今天周五，多云转晴。")
-    assert {"emote": "happy"} in r3
-    assert {"emote": "smile"} not in r3
+    assert any(r.get("emote") == "happy" for r in r3)
+    assert not any(r.get("emote") == "smile" for r in r3)
+
+
+def test_carried_mood_overrides_model_uncertain_smile_on_neutral_text():
+    # 模型收到“不确定选 smile”指令，常在普通文本上贴 [emote:smile]；此时不能让默认微笑冲掉余韵
+    d = Director()
+    _reply(d, "r1", "我的眼角有点热，主人你别哭呀。")
+    _reply(d, "r2", "[emote:smile] 今天周五，多云转晴。")
+    assert d._last_emote == "sad"
+    assert d._mood_left == 1
+    assert d._mood == "sad"
+
+    # 模型给出强情绪（非 smile/neutral）则可信，会替换 mood
+    d2 = Director()
+    _reply(d2, "r1", "我的眼角有点热，主人你别哭呀。")
+    r = _reply(d2, "r2", "[emote:happy] 今天周五，多云转晴。")
+    assert any(x.get("emote") == "happy" for x in r)
+    assert d2._mood == "happy" and d2._mood_left == 2
 
 
 def test_mood_survives_thinking_phase_and_stop_does_not_set_mood():
@@ -423,7 +441,7 @@ def test_mood_survives_thinking_phase_and_stop_does_not_set_mood():
     d.on_stop()
     assert d._mood == "sad" and d._mood_left == 2   # stop 不写入新 mood / 不消耗余韵
     r3 = _reply(d, "r3", "今天周五，多云转晴。")
-    assert {"emote": "sad"} in r3
+    assert any(r.get("emote") == "sad" for r in r3)
 
 
 def test_micro_for_segment_uses_seq_text_and_current_emote():

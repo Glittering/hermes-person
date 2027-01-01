@@ -324,7 +324,9 @@
       prefetchLimit: 3,
       pauses: pcfg.pauses,
       trim: pcfg.trim,
-      onPlayStart: function () {
+      onPlayStart: function (seg) {
+        // P5.3：该段真正开播时触发句级轻量微动作（首段无 micro；主动作期间 rig 会跳过）
+        if (window.rig && seg && seg.micro) rig.apply({ micro: seg.micro });
         if (window.rig) rig.setTalking(true);
         startMouth();
       },
@@ -462,7 +464,10 @@
       } catch (e) { routed = false; }
     }
     if (routed) startMouth(); else stopMouth();
-    audio.onplay = function () { if (window.rig) rig.setTalking(true); };
+    audio.onplay = function () {
+      if (window.rig && seg.micro) rig.apply({ micro: seg.micro });
+      if (window.rig) rig.setTalking(true);
+    };
     audio.onended = function () { currentAudio = null; playNext(); };
     audio.onerror = function () { currentAudio = null; playNext(); };
     const p = audio.play();

@@ -1,8 +1,8 @@
-"""P5.2 服务端舞台语义兜底（纯规则、无 IO）。
+"""P5.2/P5.3 服务端舞台语义导演（纯规则、无 IO）。
 
-模型的内联 `[emote|act|fx]` 标签是“增强项”：模型给了合法标签就优先用模型的；
-模型没给或只给了非法值时，由这里按回复文本给出一个稳定的表演方案，保证角色每轮
-都有符合语气的表情/动作，而不是停在“思考”或永远微笑。
+模型的内联 `[emote|act|fx]` 标签是“增强项”：正文命中规则时以这里的语义方案为准
+（模型给错标签会被纠正，相同则不重复发）；正文无线索时才保留模型给的合法 emote，
+仍没有则在流终兜底默认微笑。另提供长回复后续句的轻量微动作 `pick_micro`。
 
 设计约束：
 - 返回值里的 emote/act/fx 必须都在 app/catalog.py 白名单内；
@@ -95,3 +95,37 @@ def classify_performance(text: str) -> dict | None:
             best_score = score
             best_plan = plan(t) if callable(plan) else dict(plan)
     return best_plan
+
+
+# ---------------------------------------------------------------- P5.3 句级微动作
+
+MICRO_ACTIONS = ("nod", "tilt", "sway")
+_MICRO_QUESTION_RE = re.compile(r"[?？]|吗|呢|怎么|为什么|什么")
+_MICRO_EXCLAIM_RE = re.compile(r"[!！]")
+
+
+def pick_micro(seq: int, text: str, emote: str | None = None) -> str | None:
+    """为多段回复的后续段选择轻量头部微动作（首段 seq=0 返回 None，由整轮主表演负责）。
+
+    - 困倦/过短文本不做；
+    - 疑问语气 → 轻歪头；难过/生气 → 轻点头（安抚/克制）；害羞 → 轻歪头；
+    - 感叹或其余长回复按 seq 轮换 nod/tilt/sway，避免每句都做同一个动作。
+    """
+    if seq <= 0:
+        return None
+    t = (text or "").strip()
+    if len(t) < 2:
+        return None
+    if emote == "sleepy":
+        return None
+    if _MICRO_QUESTION_RE.search(t):
+        return "tilt"
+    if emote == "sad":
+        return "nod"
+    if emote == "shy":
+        return "tilt"
+    if emote == "angry":
+        return "nod"
+    if _MICRO_EXCLAIM_RE.search(t):
+        return "nod"
+    return MICRO_ACTIONS[(seq - 1) % len(MICRO_ACTIONS)]

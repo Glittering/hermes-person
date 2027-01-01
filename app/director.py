@@ -6,8 +6,10 @@
   （未命中回退 act:lean，同 run 2.5s 节流）；tool.completed(error)→emote:sad+fx:sweat；approval.request→
   approval 审批条消息 + act:tilt（P3.1）；run.completed→act:nod；run.failed/cancelled→emote:speechless+fx:sweat；
   stop→status idle + rig emote neutral
-- P5.2 语义兜底：模型没给合法 emote 标签时，首句末/16 字处用 app.stage_rules 分类器补表演，流终仍没有则
-  默认 emote:smile；模型显式 emote 始终优先（不被兜底覆盖）；emote 别名 question/think 归一到 thinking。
+- P5.2 语义导演：首句末/16 字处用 app.stage_rules 分类器按正文定表演方案（正文优先，可纠正模型
+  错误 emote/重复 act），流终无线索且模型没给合法 emote 则默认 emote:smile；emote 别名归一 thinking。
+- P5.3 自然化：跨轮 mood 延续/衰减（强情绪结束后中性回复保留短暂余色，默认 TTL=2 轮）；长回复
+  后续段在真正开播时触发轻量 micro 动作（nod/tilt/sway）；审批允许/拒绝后点头/摇头反馈。
 - 标签流式剥离：正文里的 `[emote|act|fx|tilt:值]` 立刻转成 rig 消息，不进气泡/朗读文本。
   未闭合的 `[` 尾巴（≤32 字符）暂存等下一个 delta；超长 / 非白名单类型当普通文本原样放行；非法值丢弃并 warn。
 - 白名单（唯一来源 app/catalog.py）：emote 只开放 MODEL_EMOTIONS（talk/blink 不行）；act 每轮只采纳第一个；
@@ -24,7 +26,7 @@ from typing import Callable
 
 from app import catalog as catalog_mod
 from app.catalog import ACTIONS, FX, MODEL_EMOTIONS, TILT
-from app.stage_rules import classify_performance
+from app.stage_rules import classify_performance, pick_micro
 
 log = logging.getLogger("hermes_person.director")
 
@@ -37,6 +39,8 @@ APPROVAL_COMMAND_MAX = 600
 APPROVAL_DESC_MAX = 300
 EMOTE_ALIASES = {"question": "thinking", "think": "thinking", "疑问": "thinking"}
 _SENTENCE_END_RE = re.compile(r"[。！？!?~～…\n]")
+MOOD_CARRY_TURNS = 2
+MOOD_EMOTES = ("sad", "happy", "shy", "angry", "surprised", "sleepy")
 
 
 def _tool_move(tool: str) -> dict:
@@ -86,6 +90,9 @@ class Director:
         self._saw_emote = False
         self._saw_fx = False
         self._fallback_done = False
+        self._mood: str | None = None       # P5.3：跨轮情绪余韵（底色）
+        self._mood_left = 0                  # 还能延续几个中性回合
+        self._mood_carried = False           # 本轮是否用了延续 mood 作为默认表情
         self._last_lean: float | None = None
         self.approval_request_id: str | None = None   # P3.1：当前待用户确认的审批请求号
         self._resolved_approvals: set[str] = set()    # 本轮已处理过的审批号（去重 approvals.responded）
@@ -106,6 +113,7 @@ class Director:
         self._last_emote = "thinking"
         self._last_act = "think"
         self._fallback_done = False
+        self._mood_carried = False
         self._last_lean = None
         self.approval_request_id = None
         self._resolved_approvals = set()
@@ -321,10 +329,17 @@ class Director:
         if plan is None:
             if not force:
                 return []
-            if self._saw_emote:
+            low_conf_model_tag = self._saw_emote and self._last_emote in ("smile", "neutral")
+            if self._saw_emote and not (self._mood and self._mood_left > 0 and low_conf_model_tag):
                 self._fallback_done = True
-                return []                 # 模型自身的合法 emote 保留，不覆盖
-            plan = {"emote": "smile"}
+                return []                 # 模型自身的合法强 emote 保留，不覆盖
+            if self._mood and self._mood_left > 0:
+                # P5.3：中性回复延续上一轮情绪余韵；模型不确定时默认贴的 smile/neutral
+                # 视为低置信标签，不冲掉上一轮 mood
+                plan = {"emote": self._mood}
+                self._mood_carried = True
+            else:
+                plan = {"emote": "smile"}
         cmd: dict = {}
         want_emote = plan.get("emote")
         if want_emote and want_emote != self._last_emote:
@@ -343,6 +358,22 @@ class Director:
         if not cmd:
             return []
         return [_rig(**cmd)]
+
+    def _remember_mood(self) -> None:
+        """P5.3：一轮正常收尾后记录/衰减跨轮情绪余韵（不用于 stop/error/failed）。"""
+        emote = self._last_emote
+        if self._mood_carried or emote not in MOOD_EMOTES:
+            if self._mood and self._mood_left > 0:
+                self._mood_left -= 1
+                if self._mood_left <= 0:
+                    self._mood = None
+            return
+        self._mood = emote
+        self._mood_left = MOOD_CARRY_TURNS
+
+    def micro_for_segment(self, seq: int, text: str) -> str | None:
+        """P5.3：多段回复第 seq 段开播时的轻量微动作（server 写入 tts.segment.micro）。"""
+        return pick_micro(seq, text, self._last_emote)
 
     # ------------------------------------------------------------ 工具事件
 
@@ -395,7 +426,10 @@ class Director:
         return [msg, _rig(act="tilt")]
 
     def on_approval_resolved(self, request_id: str, choice: str) -> list[dict]:
-        """本客户端 POST 审批成功 / 外部（超时、别处）已处理：发 resolved 并关闭审批条（同号去重）。"""
+        """本客户端 POST 审批成功 / 外部（超时、别处）已处理：发 resolved 并关闭审批条（同号去重）。
+
+        P5.3：允许（once/session/always）补一个点头确认，拒绝（deny）补摇头；其他 choice 只关条。
+        """
         rid = str(request_id or "")[:128]
         key = rid or "_"
         if key in self._resolved_approvals:
@@ -403,7 +437,15 @@ class Director:
         self._resolved_approvals.add(key)
         if self.approval_request_id == rid:
             self.approval_request_id = None
-        return [{"type": "approval", "phase": "resolved", "request_id": rid, "choice": str(choice or "")[:32]}]
+        c = str(choice or "")[:32]
+        out = [{"type": "approval", "phase": "resolved", "request_id": rid, "choice": c}]
+        if c in ("once", "session", "always"):
+            self._last_act = "nod"
+            out.append(_rig(act="nod"))
+        elif c == "deny":
+            self._last_act = "shake"
+            out.append(_rig(act="shake"))
+        return out
 
     def _on_approval_responded(self, frame: dict) -> list[dict]:
         """Hermes SSE 的 approval.responded（legacy 模式会发；authority 模式可能不发）。无请求号的帧忽略。"""
@@ -428,6 +470,7 @@ class Director:
         out = self._close_pending_approval("completed") + self._flush()
         fb = self._maybe_fallback(force=True)
         out += fb
+        self._remember_mood()
         fb_has_act = any("act" in (m.get("cmd") or {}) for m in fb)
         done = self._done_msg()
         if self.tts_enabled and self.tts_segments > 0:

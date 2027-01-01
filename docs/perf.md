@@ -612,3 +612,30 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 对比证据：本轮修正前两次安慰实测（「我有点难过，你抱抱我好吗」「今天工作好累，想要你抱我一下」）模型均输出 `[act:lean] [emote:happy]`，当时显式优先导致页面最终显示开心 happy（现场帧记录 final `开心 happy`，已被新验收覆盖）；修正后同一路径语义 sad+lean 覆盖错误 happy，并保留模型 act lean 不重复发。
 
 **结论：P5.1–P5.2 PASS**（红测 `9e7a967` → 实现转绿并修正为语义优先；全量 224 passed、Node 67/67；真实页面从思考→难过+凑近→说话口型→点头收尾→idle 持续保持难过，0 JS 报错；语义导演修正模型错误 happy 标签）。**剩余**：P5.3 跨轮 mood 延续/衰减、长回复句级微动作、审批/工具叠加强化；P5.4 可选小成本模型语义分类；首轮偶发 ~20s 级模型思考延迟仍未处理。新增 D22。
+
+
+## P5.3 角色表演自然化：跨轮情绪余韵 + 句级微动作 + 审批反馈（2027-01-01）
+
+**背景/问题**：P5.1–P5.2 解决了单轮内「表情跟正文联动、动作结束不改底色」，但对话仍像逐轮重置：上一轮难过，下一轮中性回复会立刻切回默认 smile；长回复只有开头一个整轮动作，后半段没有微小头部节奏；审批允许/拒绝只有审批条关闭，角色没有即时肢体回应。
+
+**实现**（红测 `76de359` → 实现转绿）：
+- `app/stage_rules.py`：新增 `MICRO_ACTIONS=("nod","tilt","sway")` 与 `pick_micro(seq,text,emote)`；首段 seq<=0、长度<2、困倦 sleepy 返回 None；疑问（`?？吗呢怎么为什么什么`）→ tilt；sad → nod；shy → tilt；angry → nod；感叹 → nod；默认按 `(seq-1)%3` 轮换 nod/tilt/sway。
+- `app/director.py`：新增 `MOOD_CARRY_TURNS=2`、`MOOD_EMOTES=("sad","happy","shy","angry","surprised","sleepy")` 与 `_mood/_mood_left/_mood_carried`；`on_chat` 只清 `_mood_carried` 不清 mood；`_maybe_fallback(force=True)` 规则无命中时优先沿用未用完的 mood（模型若只贴低置信 `smile/neutral` 且 mood 有效，视为不确定标签改发 mood；模型强 emote 仍可替换）；`_remember_mood` 在正常 `_finish_completed` 收尾后记录/衰减：carried 或非 MOOD_EMOTES 每次消耗 1 点，归零清空，强情绪重设 2 点；stop/error/failed 不写 mood；`micro_for_segment(seq,text)` 供 TTS 段注入微动作；`on_approval_resolved` 对允许追加 `{"act":"nod"}`、拒绝追加 `{"act":"shake"}`（去重、timeout 不加）。
+- `app/server.py`：`_RunTTS._segment` 调用 `director.micro_for_segment(seq,text)`，非空时写入 `tts.segment.micro`（seq0 无字段）。
+- `app/static/app.js`：`onPlayStart(seg)` 与旧 `<audio>.onplay` 在该段真正开播时 `rig.apply({micro:seg.micro})`。
+- `app/static/rig.js`：新增 `MICRO`（nod 320ms / tilt 460ms / sway 520ms，仅 `headWrap` 关键帧），`playMicro` 仅在 `state.act==='待机中'` 时播放，不改 emote/act/状态/特效；`clearAction` 取消 micro；`apply` 支持 `cmd.micro`；`MICRO` 不进模型 catalog；`window.rig` 对外仍是 5 个方法。
+- `app/static/index.html`：静态资源版本 `?v=20270101-4`。
+
+**自动化测试**：
+- Python：`test_stage_rules.py` + `test_director.py` 定向 72 passed；`test_ws_flow.py`/`test_playback_wiring.py`/`test_p31_approval.py`/`test_ws_approval.py` 等全量**非 live 238 passed, 9 deselected**（7.57s 左右）；**全量 247 passed**（42.18s，含 live 9）。
+- Node：`test_rig_lifecycle.js` 7 条（含 micro 状态不变/主动作跳过/未知 micro 忽略），7 文件合计 **69/69**（0 fail）。
+
+**真实 8790 UI 验收**（`/tmp/hp_p53_accept.py`，headless Chromium 直连生产 8790 与真实 Hermes gateway；生产已重启为 P5.3 PID 73698，静态资源 `?v=20270101-4`；全程 0 JS 报错）：
+- 回合 A（「我今天有点委屈，你安慰我一下好吗」）：回复「委屈就说给我听，我先不急着哭。」拆 2 段；模型原标签 `sway + happy` 在 t=8062ms 被语义导演纠正为 `{"emote":"sad","act":"lean","fx":"sweat"}`，回合结束保持「难过 sad / 头部 -10°」；第二段在 t=9536ms 真正开播时触发 `micro:nod`（headWrap animate 320ms，前后表情/动作均为「难过 sad / 头部 -10°」不变）。
+- 回合 B（「请原样复述，不要多说一个字：今天多云」）：模型仅输出 4 字、无标签；t=14337ms 服务端兜底发 `{"emote":"sad"}` 延续余韵，最终仍「难过 sad」，余韵 2→1。
+- 回合 C（「请原样复述，不要多说一个字：明天晴天」）：t=20259ms 发 `{"emote":"sad"}`，最终仍「难过 sad」，余韵 1→0。
+- 回合 D（「请原样复述，不要多说一个字：后天有风」）：t=25220ms 发 `{"emote":"smile"}`，余韵用尽衰减回「微笑 smile」，截图 `/tmp/hp_p53_decay.png`。
+- 回合 E（要求三句话）：回复「今天多云，风有点大。出门的话得注意保暖。周末要不要出门？」拆 3 段（seq0 无 micro，seq1 `micro:nod`，seq2 `micro:tilt`）；t=32764ms 应用 nod（headWrap 320ms）、t=34846ms 应用 tilt（headWrap 460ms），两次 before/after 均为「思考 thinking / 头部 -10°」，未改变表情与动作状态；最终截图 `/tmp/hp_p53_accept.png`，结果明细 `/tmp/hp_p53_result.json`。
+- 审批允许/拒绝的 nod/shake 由单元测试（`test_p31_approval.py`、`test_ws_approval.py`）覆盖，本轮未在真实 Hermes 会话主动触发需授权的工具命令。
+
+**结论：P5.3 PASS**（跨轮 mood 2 轮延续后衰减、多段回复后续段微动作与真实开播对齐、审批 resolved 反馈；全量 247 passed、Node 69/69；真实页面 0 JS 报错）。**剩余**：P5.4 可选小成本模型语义分类；`tear` 特效未做；真实审批按钮点击验收未做；首轮偶发 ~20s 级模型思考延迟仍未处理。新增 D23。

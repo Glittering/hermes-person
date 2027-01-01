@@ -70,6 +70,23 @@
     flower:   { char: '🌸', n: 4 }
   };
 
+  /* P5.3 句级轻量微动作：只动头部、短促、不改表情/状态/特效；主动作进行中跳过 */
+  const MICRO = {
+    nod:  { dur: 320, easing: 'ease-in-out', head: [
+      {transform:'none', offset:0},
+      {transform:'translateY(1.5%) rotate(-1.2deg)', offset:.4},
+      {transform:'none', offset:1}] },
+    tilt: { dur: 460, easing: 'ease-in-out', head: [
+      {transform:'none', offset:0},
+      {transform:'rotate(2.4deg)', offset:.45},
+      {transform:'none', offset:1}] },
+    sway: { dur: 520, easing: 'ease-in-out', head: [
+      {transform:'none', offset:0},
+      {transform:'rotate(-1.6deg)', offset:.3},
+      {transform:'rotate(1.6deg)', offset:.65},
+      {transform:'none', offset:1}] }
+  };
+
   const BLINKABLE = ['smile', 'neutral', 'talk', 'thinking']; // 其他表情闭眼帧不匹配，跳过
 
   /* ===== DOM 绑定 ===== */
@@ -102,6 +119,7 @@
   let actionTimer = null;
   let blinkTimer = null;
   let headAnim = null;
+  let microAnim = null;
   let catalog = null;
 
   /* ===== 头部角度（骨骼） ===== */
@@ -192,6 +210,7 @@
     seq++;
     clearTimeout(actionTimer);
     actionTimer = null;
+    if (microAnim) { try { microAnim.cancel(); } catch (err) {} microAnim = null; }
   }
 
   function playAction(id) {
@@ -220,6 +239,16 @@
     }, A.dur + 60);
   }
 
+  function playMicro(id) {
+    const M = MICRO[id];
+    const e = bind();
+    if (!M || !e || !e.headWrap || typeof e.headWrap.animate !== 'function') return false;
+    if (state.act !== '待机中') return false;          // 主表演优先，不和动作抢头部骨骼
+    if (microAnim) { try { microAnim.cancel(); } catch (err) {} microAnim = null; }
+    microAnim = e.headWrap.animate(M.head, { duration: M.dur, easing: M.easing, fill: 'none' });
+    return true;
+  }
+
   /* ===== 对外：apply ===== */
   function apply(cmd) {
     if (!cmd || typeof cmd !== 'object') return false;
@@ -238,6 +267,8 @@
     }
     const fxList = Array.isArray(cmd.fx) ? cmd.fx : (cmd.fx ? [cmd.fx] : []);
     fxList.forEach((f) => { if (FX[f]) spawnFx(f); });
+    const micro = (typeof cmd.micro === 'string' && MICRO[cmd.micro]) ? cmd.micro : null;
+    if (micro) playMicro(micro);
     updateStatus();
     return true;
   }

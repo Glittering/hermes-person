@@ -341,13 +341,18 @@ class _RunTTS:
             log.warning("TTS 空闲切句定时器异常: %s: %s", type(exc).__name__, exc)
 
     def _segment(self, seq: int, text: str) -> dict:
-        return {
+        seg = {
             "type": "tts.segment",
             "seq": seq,
             "text": text,
             "url": stream_url(text),
             "run_id": self.run_id,
         }
+        # P5.3：后续句在真正开播时由前端触发轻量 micro 动作（首段返回 None，不写字段）
+        micro = self.session.director.micro_for_segment(seq, text)
+        if micro:
+            seg["micro"] = micro
+        return seg
 
     def _track(self, task: asyncio.Task) -> asyncio.Task:
         self.tasks.add(task)
