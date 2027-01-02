@@ -956,3 +956,32 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 **发现**：TinyASR 在中文口语准确率（尤其噪声下）和速度/内存/磁盘全面占优；beam4 与 beam1 在这批样本 CER 相同，beam1 再快约 40%。多音色测试中两边都未攻克「今儿天真够冷」句的「今儿天」；整体 Tiny 略胜但差距不大。局限：没有真实麦克风/用户本人音色样本，AI 合成噪声不能完全替代真实环境噪声；接入需自行构建 Rust 动态库并管理模型缓存。
 
 **结论**：P6.14 评估通过，具备替换/新增引擎价值；但按约定本轮不改产品代码与默认 STT。建议 P6.15 按测试先行增加 `HERMES_PERSON_STT_ENGINE`（默认仍 faster_whisper，`tinyasr` 可选，缺失回退 small/base），并用真实 8790/8791 WS 与用户真实录音复验后再决定是否切默认。详见 D37。
+
+
+## P6.15 可选 TinyASR 引擎接入与真实 8791 WS 验收（2027-01-02）
+
+**目标**：把 P6.14 评估通过的 TinyASR v10（中文包 `zh.tzf` + `silero_vad.onnx` + `tinypar.tpar`）接成可选本地 STT 引擎，默认仍为 faster-whisper small；支持 `HERMES_PERSON_STT_ENGINE=tinyasr|auto`、缺失/异常自动回退，并用真实 8791 WS 语音链路验收。
+
+**实现**：
+- `app/config.py`：`DEFAULT_STT_ENGINE="faster_whisper"`、`STT_ENGINE_CHOICES=("faster_whisper","tinyasr","auto")`、`DEFAULT_TINYASR_BEAM=4`；`HERMES_PERSON_STT_ENGINE` / `HERMES_PERSON_TINYASR_DIR`（默认 `app/cache/tinyasr`）/ `HERMES_PERSON_TINYASR_BEAM`；engine 大小写/连字符归一，非法值回默认；beam 非法/≤0 回 4；线程复用 `HERMES_PERSON_STT_THREADS`（>0 否则 4）。
+- `app/tinyasr_stt.py`：ctypes 封装（全部 argtypes/restype 显式声明，含 `tinyasr_free`）；仅接受有 `libtinyasr.dylib`/`.so` + `zh.tzf` + `silero_vad.onnx` 的目录（tinypar 可选）；模型按 `dir:threads` 缓存；`decode_audio` 解码任意音频为 16k 单声道 float32；file API `zh-Hans` / beam 4 / 4 线程；`join_words` 拼接；`transcribe_file` 返回原始文本（交 `app.stt` 做 OpenCC）。
+- `app/stt.py`：`faster_whisper` 默认不探测 TinyASR；`tinyasr` 缺失/异常 warning 后回退 faster-whisper small→base；`auto` 可用时优先 TinyASR、不可用时静默回退；空转写不触发回退；结果统一 OpenCC `t2s`；`reset_model_cache` 同时清 tinyasr 缓存。
+- `scripts/install_tinyasr.sh`：固定 `TINYASR_REF=82df8aa`，`cargo build --release --features c-api`（Cargo.toml 加 `cdylib`），经 `hf-mirror.com/TelegramMessenger/TinyASR` 按 `models.json` 选 ≤v10 的 `zh-Hans`/`silero-vad`/`tinypar`，安装到 `app/cache/tinyasr`，写 `manifest.json` 并校验 `tinyasr_version()`。实跑：编译 9.16s，安装后 `libtinyasr.dylib` 1.1MB、`zh.tzf` 48MB、`silero_vad.onnx` 2.1MB、`tinypar.tpar` 790KB，API v10，源提交 `82df8aa`。
+
+**自动化**：
+- 红测 `c82216a`（`app/tests/test_stt_tinyasr.py` 14 非 live + 1 live）→ 实现转绿；STT 相关非 live **21 passed, 3 deselected**。
+- 全量 Python 非 live：**309 passed, 11 deselected**（11.38s）；live：**11 passed, 309 deselected**（43.60s）；Node **107/107**（142.8ms）。
+- live TinyASR：mp3 口语样本转写相似度 **1.000**，耗时 **367ms**（含首次加载与 mp3 解码；P6.13 small 同链路约 1749–1959ms 含首次加载）。
+
+**真实 8791 验收**（`HERMES_PERSON_STT_ENGINE=tinyasr`，启动 PID 61704，`/tmp/hermes-person-p615.log`）：
+- 预热：`TinyASR 模型已加载: .../app/cache/tinyasr（api=v10, lang=zh-Hans, beam=4, threads=4, para=True）`，`STT warm-up done in 221ms`（P6.13 small 为 475ms）。
+- 真实 WS `/ws?client_id=p615-accept`，`voice.start → base64 voice.chunk → voice.end`：
+
+| 样本 | 字节 | `voice.end`→`transcript` | 服务端 `STT ok` | 转写文本 |
+| --- | --- | --- | --- | --- |
+| s1 干净（约 5.6s） | 179,022 | **78ms** | 77ms | 你帮我瞅瞅呗，我这个微信语音怎么半天发不出去啊？是不是网又断了？ |
+| n1 12dB 白噪 | 178,988 | **83ms** | 83ms | 你帮我瞅瞅呗，我这个微信语音怎么半天发不出去啊？是不是网又断了？ |
+
+对比 P6.13 的 8790 small 同两样本 1364ms、n1 有「又→就」1 字差：P6.15 约 **17×** 提速，且干净/噪声均逐字正确。页面加载冒烟（`/tmp/hp_p615_page_check.py`）：`已连接 · Hermes`、`sendBtn.disabled=false`、window 异常 0、CDP 异常 0。
+
+**结论：P6.15 PASS**。默认仍 `faster_whisper small`（行为不变），`tinyasr`/`auto` 可按需启用并自动回退；真实 8791 WS 语音 78–83ms 返回且逐字正确；Python 320（309 非 live + 11 live）/Node 107 全绿，真实页面 0 JS 报错。真实麦克风/用户本人音色样本仍待提供后再决定是否切默认。详见 D38。

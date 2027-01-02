@@ -18,6 +18,9 @@ DEFAULT_APP_PORT = 8790
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxuanNeural"  # D5：edge_tts 直连，与 cute 脚本同音色
 DEFAULT_STT_MODEL = "small"  # P6.13：口语中文识别从 base 升到 small（项目内直连 faster-whisper，不改 Hermes 全局配置）
 DEFAULT_STT_BEAM_SIZE = 3  # P6.13：beam 3 比 5 快 ~0.1–0.2s，噪声样本准确率持平
+DEFAULT_STT_ENGINE = "faster_whisper"  # P6.15：默认仍是 faster-whisper small；tinyasr/auto 可选
+STT_ENGINE_CHOICES = ("faster_whisper", "tinyasr", "auto")
+DEFAULT_TINYASR_BEAM = 4  # P6.14 基准：beam4 与 beam1 CER 相同，beam4 更稳
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -79,6 +82,9 @@ class Settings:
     stt_model: str = DEFAULT_STT_MODEL
     stt_beam_size: int = DEFAULT_STT_BEAM_SIZE
     stt_cpu_threads: int = 0
+    stt_engine: str = DEFAULT_STT_ENGINE
+    stt_tinyasr_dir: Path = field(default_factory=lambda: APP_DIR / "cache" / "tinyasr")
+    stt_tinyasr_beam: int = DEFAULT_TINYASR_BEAM
     # 本地服务
     app_host: str = DEFAULT_APP_HOST
     app_port: int = DEFAULT_APP_PORT
@@ -136,7 +142,19 @@ def load_settings(hermes_home: str | os.PathLike | None = None) -> Settings:
         except (TypeError, ValueError):
             return default
 
+    def env_positive_int(default: int, *keys: str) -> int:
+        raw = env_get(*keys, default=str(default))
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return default
+        return value if value >= 1 else default
+
     stt_model = str(env_get("HERMES_PERSON_STT_MODEL", default=DEFAULT_STT_MODEL)).strip() or DEFAULT_STT_MODEL
+    raw_engine = str(env_get("HERMES_PERSON_STT_ENGINE", default=DEFAULT_STT_ENGINE)).strip().lower().replace("-", "_")
+    stt_engine = raw_engine if raw_engine in STT_ENGINE_CHOICES else DEFAULT_STT_ENGINE
+    raw_tiny_dir = str(env_get("HERMES_PERSON_TINYASR_DIR", default="")).strip()
+    tinyasr_dir = Path(raw_tiny_dir).expanduser() if raw_tiny_dir else APP_DIR / "cache" / "tinyasr"
 
     return Settings(
         hermes_home=home,
@@ -152,6 +170,9 @@ def load_settings(hermes_home: str | os.PathLike | None = None) -> Settings:
         stt_model=stt_model,
         stt_beam_size=env_int(DEFAULT_STT_BEAM_SIZE, "HERMES_PERSON_STT_BEAM", minimum=1),
         stt_cpu_threads=env_int(0, "HERMES_PERSON_STT_THREADS", minimum=0),
+        stt_engine=stt_engine,
+        stt_tinyasr_dir=tinyasr_dir,
+        stt_tinyasr_beam=env_positive_int(DEFAULT_TINYASR_BEAM, "HERMES_PERSON_TINYASR_BEAM"),
         app_host=os.environ.get("HERMES_PERSON_HOST", DEFAULT_APP_HOST),
         app_port=int(os.environ.get("HERMES_PERSON_PORT", DEFAULT_APP_PORT)),
     )

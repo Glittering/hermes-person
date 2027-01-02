@@ -25,7 +25,8 @@ import wave
 from pathlib import Path
 from typing import Any, Optional
 
-from app.config import DEFAULT_STT_BEAM_SIZE, DEFAULT_STT_MODEL, Settings, get_settings
+from app import tinyasr_stt
+from app.config import DEFAULT_STT_BEAM_SIZE, DEFAULT_STT_ENGINE, DEFAULT_STT_MODEL, Settings, get_settings
 
 log = logging.getLogger("hermes_person.stt")
 
@@ -84,9 +85,10 @@ _MODEL_CACHE: dict[str, tuple[Any, str]] = {}
 
 
 def reset_model_cache() -> None:
-    """测试/诊断用：清空进程内模型缓存（不会释放已加载对象，GC 后回收）。"""
+    """测试/诊断用：清空进程内 faster-whisper 与 TinyASR 模型缓存。"""
     with _MODEL_LOCK:
         _MODEL_CACHE.clear()
+    tinyasr_stt.reset_cache()
 
 
 def _thread_count(settings: Settings) -> int:
@@ -163,9 +165,8 @@ def _join_segments(segments: Any) -> str:
     return " ".join(parts).strip()
 
 
-def transcribe_file(path: str | Path, *, settings: Optional[Settings] = None) -> str:
+def _transcribe_whisper_file(path: str | Path, settings: Settings) -> str:
     """对磁盘音频文件跑项目 faster-whisper，返回 opencc 规范化后的文本（可能为空串）。"""
-    settings = settings or get_settings()
     model, model_name = _get_model(settings)
     language = (settings.stt_language or "zh").strip() or "zh"
     beam = max(1, int(settings.stt_beam_size or _BEAM_SIZE))
@@ -197,6 +198,41 @@ def transcribe_file(path: str | Path, *, settings: Optional[Settings] = None) ->
     return _opencc().convert(raw).strip()
 
 
+def _transcribe_tinyasr_file(path: str | Path, settings: Settings) -> Optional[str]:
+    """尝试用 TinyASR；成功返回转写文本（空串表示静音无文本），失败返回 None 以便回退 whisper。"""
+    available = tinyasr_stt.is_available(settings)
+    engine = (settings.stt_engine or DEFAULT_STT_ENGINE).strip().lower() or DEFAULT_STT_ENGINE
+    if not available:
+        if engine == "tinyasr":
+            log.warning(
+                "TinyASR 未安装或模型不完整（%s），回退 faster-whisper；可运行 scripts/install_tinyasr.sh 安装",
+                settings.stt_tinyasr_dir,
+            )
+        return None
+    t0 = time.monotonic()
+    try:
+        raw = tinyasr_stt.transcribe_file(path, settings=settings)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("TinyASR 转写失败，回退 faster-whisper: %s: %s", type(exc).__name__, exc)
+        return None
+    raw = raw or ""
+    log.debug("STT tinyasr %.0fms chars=%d", (time.monotonic() - t0) * 1000, len(raw))
+    if not raw:
+        return ""
+    return _opencc().convert(raw).strip()
+
+
+def transcribe_file(path: str | Path, *, settings: Optional[Settings] = None) -> str:
+    """磁盘音频 → 项目 STT（默认 faster-whisper small；tinyasr/auto 可用时优先 TinyASR，失败回退）。"""
+    settings = settings or get_settings()
+    engine = (settings.stt_engine or DEFAULT_STT_ENGINE).strip().lower() or DEFAULT_STT_ENGINE
+    if engine in ("tinyasr", "auto"):
+        result = _transcribe_tinyasr_file(path, settings)
+        if result is not None:
+            return result
+    return _transcribe_whisper_file(path, settings)
+
+
 def _silent_wav(seconds: float = 0.3, sample_rate: int = 16000) -> bytes:
     """标准 16k 单声道 16bit PCM 静音 WAV（预热用）。"""
     buf = io.BytesIO()
@@ -209,7 +245,7 @@ def _silent_wav(seconds: float = 0.3, sample_rate: int = 16000) -> bytes:
 
 
 def warm_up(*, settings: Optional[Settings] = None) -> bool:
-    """服务启动预热：0.3s 静音 WAV 走一遍 transcribe_bytes 全链路，触发 faster-whisper 模型加载。
+    """服务启动预热：0.3s 静音 WAV 走一遍 transcribe_bytes 全链路，触发当前 STT 引擎模型加载。
 
     失败只记 warning 并返回 False，不阻塞/不影响服务（首次语音识别时再冷加载）。
     """
