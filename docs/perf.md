@@ -934,3 +934,25 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 - 页面冒烟（`/tmp/hp_p613_page_check.py`）：`已连接 · Hermes`、`sendBtn.disabled=false`、全部脚本 `?v=20270101-14`、window 异常 0、CDP 异常 0。
 
 **结论：P6.13 PASS**（干净 CER 9.32%→2.99%，噪声 14.18%→7.09%；真实 WS 5.6s 口语 1.36s 返回且语义保留；代价是平均 +0.93s，可用 `HERMES_PERSON_STT_MODEL=base` 或 `HERMES_PERSON_STT_BEAM=1` 自行换速度）。新增 D36。
+
+
+## P6.14 评估：TinyASR 同题盲测（2027-01-02，不改默认引擎）
+
+**目的**：验证 Telegram TinyASR（v10，Apache-2.0，INT4 Zipformer，中文包 35.5MiB 压缩）能否在中文口语上优于当前 `faster-whisper small`，并比较延迟、内存、接入成本。构建方式：Rust 1.101.0 `cargo build --release --features c-api` + `cdylib`，通过 ctypes 加载；模型来自 `TelegramMessenger/TinyASR`（hf-mirror）：`zh.tzf`（48MB 解压）+ `silero_vad.onnx` 2.1MB + `tinypar.tpar` 0.79MB，参数 `zh-Hans` / beam 4 / 4 threads。
+
+**同题基准（6 条 5–7s TTS 口语样本 s0–s5 + 12dB 白噪 n0–n5，CER 去标点空白）**
+
+| 场景 | TinyASR beam4（CER / 耗时） | TinyASR beam1（CER / 耗时） | faster-whisper small（CER / 耗时） |
+| --- | --- | --- | --- |
+| 干净 6 条 | **2.39%** / **87.0ms** | 2.39% / 50.5ms | 2.99% / 1504.8ms |
+| 12dB 白噪 6 条 | **2.93%** / **76.7ms** | 2.93% / 49.4ms | 7.09% / 1375.6ms |
+| 6dB 白噪 6 条 | **6.88%** / 73.4ms | — | 13.05% / 1376.2ms |
+| 0dB 白噪 6 条 | **15.46%** / 73.3ms | — | 25.48% / 1285.5ms |
+| -24dB 低音量 6 条 | **2.39%** / 78.2ms | — | 3.42% / 1356.3ms |
+| 4 音色/东北口音 12 条 | **6.93%** / 78–116ms | — | 7.28% / 1484–1671ms |
+
+（Tiny 耗时为纯 file 推理，不含 WAV 加载/解码；small 耗时为项目 `transcribe_file` 含文件解码的实测。内存 RSS：Tiny 130.2MB vs small 956.8MB；冷加载 Tiny 83–99ms vs small 464ms。端到端含 `decode_audio`：s0.wav 99.0ms / s0.webm(opus) 101.8ms，文本一致。）
+
+**发现**：TinyASR 在中文口语准确率（尤其噪声下）和速度/内存/磁盘全面占优；beam4 与 beam1 在这批样本 CER 相同，beam1 再快约 40%。多音色测试中两边都未攻克「今儿天真够冷」句的「今儿天」；整体 Tiny 略胜但差距不大。局限：没有真实麦克风/用户本人音色样本，AI 合成噪声不能完全替代真实环境噪声；接入需自行构建 Rust 动态库并管理模型缓存。
+
+**结论**：P6.14 评估通过，具备替换/新增引擎价值；但按约定本轮不改产品代码与默认 STT。建议 P6.15 按测试先行增加 `HERMES_PERSON_STT_ENGINE`（默认仍 faster_whisper，`tinyasr` 可选，缺失回退 small/base），并用真实 8790/8791 WS 与用户真实录音复验后再决定是否切默认。详见 D37。

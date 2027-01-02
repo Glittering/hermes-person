@@ -486,3 +486,20 @@
   - 产物：`/tmp/hp_p613_bench_base.json`、`/tmp/hp_p613_bench_small.json`、`/tmp/hp_p613_bench.py`、`/tmp/hp_p613_ws_accept.py`、`/tmp/hp_p613_ws_accept.json`、`/tmp/hp_p613_page_check.py`、`/tmp/hp_p613_page_check.json`。
 - 边界：默认 small 模型需预先缓存（约 473MB）；未缓存会回退 base 并警告，准确率回到旧水平。仍不是流式语音识别（整段说完再转写，small 较 base 增加约 0.9s）；唤醒词/声纹过滤、`刷手机` 等美术素材不在本节点范围。
 - 结论：**P6.13 PASS**。口语识别从「一堆错别字、语义错」提升到高相似度（干净 CER 3.0%、噪声 7.1%），真实 8790 WS 5.6s 口语 1.36s 返回且语义正确；Python 非 live 295 + live 10、Node 107 全绿，真实页面 0 JS 报错。
+
+## D37（P6.14 评估，2027-01-02）：TinyASR 同题盲测通过，暂不直接替换默认引擎，进入 P6.15 可选引擎接入 + 真实麦克风验收
+
+- 背景：用户提出「为什么不用 TinyASR，它很火且非常小」。P6.13 当时选型只对比了已装 faster-whisper 体系的 base/small/turbo，未把刚开源（2026-12 下旬）的 TinyASR 纳入基准；本节点做同题离线评估，不改产品代码、不改默认 STT（仍为 faster-whisper small）。
+- 环境与构建：TinyASR v10（`dkaraush/tinyasr`，commit `82df8aa`，2027-01-01，Apache-2.0；模型卡 Apache-2.0），Rust toolchain 1.101.0 在 `/tmp` 构建 `--release --features c-api` 并加 `cdylib` 供 ctypes 加载（`/tmp/hp_tinyasr/target/release/libtinyasr.dylib`，1.1MB）；中文包 `zh-Hans/zh-Hant` 来自 `TelegramMessenger/TinyASR`（经 hf-mirror 下载：`zh.tzf.gz` 36MB → 解压 48MB；`silero_vad.onnx` 2.1MB；`tinypar.tpar` 0.79MB；`zh.tzf` 压缩后官方标注 35.5MiB）。不写用户目录、不改项目/全局 Hermes 配置。
+- 同题基准（同一批 6 条 TTS 口语样本 s0–s5 5–7s + 12dB 白噪版 n0–n5；CER 去标点空白；TinyASR `zh-Hans`, file API, beam 4/1, tinypar 开启, 4 threads；small 用当前项目 `transcribe_file` 15s 实测）：
+  - 干净样本：TinyASR beam4 **CER 2.39%**、平均 **87.0ms**（beam1 同为 2.39%、50.5ms）；faster-whisper small **2.99%**、**1504.8ms**。
+  - 12dB 噪声：TinyASR beam4 **2.93%**、**76.7ms**（beam1 2.93%、49.4ms）；small **7.09%**、**1375.6ms**。
+  - TinyASR 错例只剩 s0「得→的、拖→偷」、s4「儿→∅、冻→动」、s5 噪声「回→回来」；small 噪声错例包括「网就断了」「取吧」「别急…」「老长啊」「别有动感冒了」等。
+  - 额外噪声档（6 条干净样本生成）：6dB 白噪 Tiny 6.88% vs small 13.05%；0dB 白噪 Tiny 15.46% vs small 25.48%；-24dB 低音量 Tiny 2.39% vs small 3.42%；耗时 Tiny 73–78ms vs small 1285–1376ms。
+  - 多音色/口音（Xiaoxiao、Xiaoyi、Yunjian、东北 liaoning-Xiaobei 各 3 句）：总体 CER Tiny 6.93% vs small 7.28%（基本打平，3/4 音色 Tiny 略好，Xiaoyi 音色 small 略好 4.78% vs 5.42%；「今儿天」句两边都错）；Tiny 78–116ms vs small 1484–1671ms。
+  - 内存（psutil RSS，单独进程）：TinyASR 基线 22.5MB → 加载后 98.0MB → 转写后 130.2MB；small 基线 22.4MB → 加载后 842.0MB → 转写后 956.8MB。冷加载 Tiny 83–99ms vs small 464ms（本次机器负载下）。
+  - 端到端验证：用 Hermes venv 已装的 `faster_whisper.audio.decode_audio` + ctypes 加载 TinyASR，s0.wav 解码 6.1ms + 推理 → **99.0ms**；同一句压成 webm/opus 后解码 10.7ms + 推理 → **101.8ms**，文本一致。说明现有 `faster_whisper` 的 PyAV 解码能力可直接复用，不需要新增解码依赖。
+  - 流式 session 探针（100ms 块推送）：5.6s 音频总计 708ms（约 8× 实时），首个 partial 在音频 0.1s 时产出（调用 0.08ms），finish 68.8ms；短句 commit 在 finish 才出现。当前项目是整段说完再识别，file API 的 50–90ms 已足够；流式留待未来真·实时对话。
+- 判断：TinyASR 在中文口语准确率（噪声下更明显）、速度（约 15–20×）、磁盘（~51MB vs 473MB）和内存（~130MB vs ~957MB）全面优于 small，冷加载也更快；P6.13 的「不换」理由已被实测推翻。唯一未覆盖的是真实麦克风录音和用户本人音色（本轮只有 TTS 多音色+合成噪声；Apple 官方指标仍称其 FLEURS/CommonVoice 中文略低于 Apple Speech），因此**不直接切换默认**，先做可选引擎接入和真实麦克风验收，保留 faster-whisper small/base 兜底。
+- 下一步（P6.15 建议，待用户确认）：`HERMES_PERSON_STT_ENGINE=auto|tinyasr|faster_whisper`（默认先保留 faster_whisper；可选 tinyasr），封装 `app/tinyasr_stt.py`（ctypes 全部 argtypes 显式声明，避免 free 指针截断崩溃；Audio 解码复用 `decode_audio`；file API 拼接 join 词；zh-Hans；beam 4；4 threads；tinypar 可选；本地 artifacts 目录可配置，缺失/加载失败 warning 回退 faster-whisper small→base）；补红测、构建/下载脚本、README、真实 8790/8791 WS 语音验收与用户真实麦克风样本。
+- 产物：`/tmp/hp_tinyasr/`（源码构建）、`/tmp/hp_tinyasr_models/`（模型）、`/tmp/hp_p614_bench.py` / `.json`、`/tmp/hp_p614_noise.py` / `.json`、`/tmp/hp_p614_noise/`、`/tmp/hp_p614_voices.py` / `.json`、`/tmp/hp_p614_voices/`、`/tmp/hp_p614_mem.py`、`/tmp/hp_tinyasr_probe.py`。
