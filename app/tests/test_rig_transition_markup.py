@@ -73,9 +73,9 @@ def test_p611_initial_rest_face_is_neutral_not_grinning_smile():
 def test_p611_presence_controller_is_wired_into_conversation_lifecycle():
     """P6.11：对话层 presence 控制器接进 app.js：思考等待回落、开播、倾听、说完余温。"""
     html = INDEX_HTML.read_text(encoding="utf-8")
-    assert 'presence.js?v=20270101-14' in html, "index.html 需加载 presence.js（-13 版本）"
+    assert 'presence.js?v=20270102-15' in html, "index.html 需加载 presence.js（-13 版本）"
     assert html.index('presence.js') < html.index('app.js'), "presence.js 必须在 app.js 之前加载"
-    assert 'rig.js?v=20270101-14' in html and 'app.js?v=20270101-14' in html
+    assert 'rig.js?v=20270102-15' in html and 'app.js?v=20270102-15' in html
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     for token in ("hpPresence", "presence.enterThinking()", "presence.enterSpeaking()",
                   "presence.enterListening()", "presence.enterIdle()", "presence.noteEmote("):
@@ -86,9 +86,9 @@ def test_p611_presence_controller_is_wired_into_conversation_lifecycle():
 def test_p612_idle_self_activities_are_wired():
     """P6.12：闲时小活动 idle.js 独立调度，加载顺序 presence < idle < app，rig 支持 fx:null 与 idle stretch。"""
     html = INDEX_HTML.read_text(encoding="utf-8")
-    assert 'idle.js?v=20270101-14' in html, "index.html 需加载 idle.js（-14 版本）"
+    assert 'idle.js?v=20270102-15' in html, "index.html 需加载 idle.js（-14 版本）"
     assert html.index('presence.js') < html.index('idle.js') < html.index('app.js')
-    assert 'app.js?v=20270101-14' in html
+    assert 'app.js?v=20270102-15' in html
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     for token in ("hpIdle", "createIdle", "wakeIdle(", "armIdle(", "enterIdleActivity()", "startIdleActivity", "endIdleActivity"):
         assert token in app, f"app.js 缺少闲时小活动接线 {token}"
