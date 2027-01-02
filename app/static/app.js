@@ -25,6 +25,8 @@
   const stopBtn = $('stopBtn');
   const voiceBtn = $('voiceBtn');
   const contBtn = $('contBtn');
+  const sttSelect = $('sttEngine');
+  const sttNote = $('sttNote');
   const connHint = $('connHint');
   const toolLine = $('toolLine');
   const toolText = $('toolText');
@@ -38,6 +40,8 @@
   const HISTORY_KEY = 'hermes-person.history.v1';
   const HISTORY_MAX = 50;
   const SESSION_KEY = 'hermes-person.session.v1';
+  const STT_ENGINE_KEY = 'hermes-person.stt_engine.v1';   // P6.16：只存本机浏览器偏好，不改 Hermes
+  const STT_ENGINES = ['faster_whisper', 'tinyasr', 'auto'];
   const CLIENT_KEY = 'hp_client_id';  // P6.6：每个标签页稳定的 WS 会话 key（sessionStorage：刷新保留、新标签页独立）
   let tabClientId = '';
   function wsClientId() {
@@ -65,6 +69,7 @@
     onDead: function (reason) { onHeartbeatDead(reason); }
   });
   let savedSessionId = '';
+  let savedSttEngine = '';
 
   let ws = null;
   let busy = false;
@@ -79,6 +84,7 @@
   let pendingApproval = null;      // P3.1：当前待确认的审批 {request_id, choices}
   let assistantDone = false;       // 本轮 assistant.done 已到（P4.1.1：队列空闲才发 playback.done，避免标点间提前收口）
   let pendingLocalDrain = false;   // 音频先播完但 assistant.done 未到：等 done 再发 playback.done
+  const sttState = { engine: 'faster_whisper', choices: STT_ENGINES.slice(), tinyasr_available: false, ready: false };
 
   /* P6.11：对话在场节奏（基线 neutral / 长思考回神 / 说完余温回落）。纯逻辑在 presence.js，Node 单测覆盖 */
   const presence = (window.hpPresence && typeof window.hpPresence.createPresence === 'function')
@@ -1107,6 +1113,54 @@
     enableContinuous();
   }
 
+  /* ---------------- P6.16 语音识别引擎下拉框 ---------------- */
+  function updateSttNote() {
+    if (!sttNote) return;
+    if (!sttState.ready) { sttNote.textContent = ''; return; }
+    if (sttState.engine === 'tinyasr') {
+      sttNote.textContent = sttState.tinyasr_available ? 'TinyASR 已就绪' : 'TinyASR 未安装，将回退';
+    } else if (sttState.engine === 'auto') {
+      sttNote.textContent = sttState.tinyasr_available ? '优先 TinyASR' : '用 faster-whisper';
+    } else {
+      sttNote.textContent = 'faster-whisper small';
+    }
+  }
+
+  function applySttState(info) {
+    const data = (info && typeof info === 'object') ? info : {};
+    if (Array.isArray(data.choices)) {
+      const choices = data.choices.filter(function (c) { return STT_ENGINES.indexOf(c) >= 0; });
+      if (choices.length) sttState.choices = choices;
+    }
+    if (typeof data.engine === 'string' && sttState.choices.indexOf(data.engine) >= 0) {
+      sttState.engine = data.engine;
+    }
+    if (typeof data.tinyasr_available === 'boolean') sttState.tinyasr_available = data.tinyasr_available;
+    sttState.ready = true;
+    if (sttSelect) {
+      const tinyOpt = sttSelect.querySelector('option[value="tinyasr"]');
+      if (tinyOpt) tinyOpt.textContent = sttState.tinyasr_available ? 'TinyASR' : 'TinyASR（未安装）';
+      sttSelect.value = sttState.engine;
+      sttSelect.disabled = false;
+    }
+    updateSttNote();
+  }
+
+  function rememberSttEngine(engine) {
+    savedSttEngine = engine;
+    try { localStorage.setItem(STT_ENGINE_KEY, engine); } catch (e) { /* 忽略配额/隐私模式 */ }
+  }
+
+  if (sttSelect) sttSelect.addEventListener('change', function () {
+    const engine = sttSelect.value;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      sttSelect.value = sttState.engine;
+      return;
+    }
+    if (sttNote) sttNote.textContent = '切换中…';
+    sendJson({ type: 'stt.set', engine: engine });
+  });
+
   /* ---------------- 收到服务器消息 ---------------- */
   function onServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
@@ -1114,11 +1168,24 @@
     switch (msg.type) {
       case 'pong':
         break;                        // P4.7：心跳回包（sock.onmessage 已先 heartbeat.onSeen()）
+      case 'stt.state':
+        applySttState(msg);
+        rememberSttEngine(sttState.engine);
+        break;
+      case 'stt.error':
+        if (sttSelect) sttSelect.value = sttState.engine;
+        updateSttNote();
+        addSys('语音识别引擎切换失败：' + (msg.message || '未知错误'));
+        break;
       case 'hello.ok':
         if (window.rig && msg.catalog) rig.setCatalog(msg.catalog);
         if (msg.session_id) {
           savedSessionId = msg.session_id;
           try { localStorage.setItem(SESSION_KEY, savedSessionId); } catch (e) { /* 忽略配额/隐私模式 */ }
+        }
+        if (msg.stt) {
+          applySttState(msg.stt);
+          if (savedSttEngine && savedSttEngine !== sttState.engine) rememberSttEngine(sttState.engine);
         }
         if (pendingResume) {
           pendingResume = false;
@@ -1294,6 +1361,7 @@
     sendBtn.disabled = true;
     voiceBtn.disabled = true;
     if (contBtn) contBtn.disabled = true;
+    if (sttSelect) sttSelect.disabled = true;
     clearSttWatchdog();
     abortVoice();
     disableContinuous();                          // 断线释放麦克风，重连后不自动重开
@@ -1343,6 +1411,7 @@
       if (contBtn) contBtn.disabled = false;
       const hello = { type: 'hello' };
       if (savedSessionId) hello.session_id = savedSessionId;
+      if (savedSttEngine) hello.stt_engine = savedSttEngine;
       sendJson(hello);
       heartbeat.start();                        // P4.7：建连即启动常驻心跳（立即 ping 一次 + 定时探活）
     };
@@ -1472,6 +1541,8 @@
   /* ---------------- 启动 ---------------- */
   loadHistory();
   try { savedSessionId = localStorage.getItem(SESSION_KEY) || ''; } catch (e) { savedSessionId = ''; }
+  try { savedSttEngine = localStorage.getItem(STT_ENGINE_KEY) || ''; } catch (e) { savedSttEngine = ''; }
+  if (sttSelect) sttSelect.disabled = true;
   sendBtn.disabled = true;
   voiceBtn.disabled = true;
   if (contBtn) contBtn.disabled = true;

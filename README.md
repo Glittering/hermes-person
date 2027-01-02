@@ -5,7 +5,7 @@
 ![Hermes Agent 陪伴端](https://img.shields.io/badge/Hermes%20Agent-companion-2f6f5e?style=flat-square)
 ![形态](https://img.shields.io/badge/%E5%BD%A2%E6%80%81-Web%20%C2%B7%20Electron%20%E5%B0%8F%E7%AA%97%20%C2%B7%20Dashboard%20%E6%8F%92%E4%BB%B6-c47a4a?style=flat-square)
 ![语音](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-%E6%8C%89%E4%BD%8F%E8%AF%B4%E8%AF%9D%20%C2%B7%20%E8%BF%9E%E7%BB%AD%E5%AF%B9%E8%AF%9D%20%C2%B7%20%E6%B5%81%E5%BC%8F%20TTS-8b5cf6?style=flat-square)
-![测试](https://img.shields.io/badge/tests-320%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-328%20passed-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 > 你跟她说话，她不会只回你一行冷冰冰的字：
@@ -58,6 +58,8 @@ bash app/run.sh          # 自动复用 ~/.hermes 安装环境里的 venv Python
 > HERMES_PERSON_STT_ENGINE=tinyasr bash app/run.sh    # 指定 TinyASR；缺失或加载失败自动回退 faster-whisper small→base
 > HERMES_PERSON_STT_ENGINE=auto bash app/run.sh       # 有 TinyASR 就优先用，没有则静默用 faster-whisper
 > ```
+>
+> 也可以直接在网页输入框上方的「语音识别」下拉框切换 `faster-whisper small` / `TinyASR` / `自动（优先 TinyASR）`：只改当前浏览器会话的引擎（WebSocket `stt.set` → `stt.state`），偏好记在 localStorage，刷新或重连自动恢复；不改 Hermes，也不用重启服务，非法值服务端拒绝并保持原引擎。
 
 ---
 
@@ -204,6 +206,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 闲时自处小活动（P6.12） | 真实 8790（默认节奏，仅固定调度随机序列）：连上后 **9.0s** 首次 `think`（思考脸+托腮，问号特效 0）→ **12.0s** 回 `neutral` → **28.0s** `doze`（困倦脸+打盹，Zzz 特效 0，身体动画运行）→ **31.2s** `neutral` → **47.2s** `stretch`（平静脸+身体轻抬舒展 2.6s，`charMotion` 动画 226 次采样）→ **49.8s** 回 `neutral`；**65.9s** 再次 `think`，**66.2s** 发消息立即 `idle:stop` 收回并进入真实回合，回合后余温回落 neutral；0 JS 报错（详见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)） |
 | 口语 STT 升级（P6.13） | 6 条 TTS 口语样本（含 12dB 白噪版）：同链路换用 `base` 干净 CER **9.32%** / 噪声 **14.18%**，新默认 `small`（项目内直连 + opencc）干净 **2.99%** / 噪声 **7.09%**；`small` 平均耗时 1.53s（5–7s 音频均值 6.1s，base 0.61s，+0.93s）；真实 8790 WS `voice.end`→`transcript` **1.36s**（干净样本逐字正确，噪声样本仅「又→就」1 字）；live 25 字相似度 **1.000**、口语长句相似度 **0.961**；0 JS 报错 |
 | 可选 TinyASR 引擎（P6.15） | 默认仍 `faster-whisper small`；新增 `HERMES_PERSON_STT_ENGINE=tinyasr\|auto` 与 `scripts/install_tinyasr.sh`（Rust 构建 v10 动态库 + 中文包约 51MB 到 `app/cache/tinyasr`）；缺失/加载异常自动回退 `small→base`。live 真语音相似度 **1.000** / **367ms**（含首次加载与 mp3 解码）；真实 8791 WS `voice.end`→`transcript` 干净 s1 **78ms**、12dB 噪声 n1 **83ms**，两条均逐字正确；页面加载 0 JS 报错 |
+| 网页 STT 引擎下拉框（P6.16） | 真实 8791：初始 `faster-whisper small` → 选 `TinyASR` 提示「TinyASR 已就绪」并写入 localStorage → 清 sessionStorage client_id 模拟新会话刷新仍恢复 `TinyASR` → 切 `auto` 提示「优先 TinyASR」；真实 WS 切换后语音：s1 指定 `tinyasr` 首次 **224ms**（含冷加载）、n1 `auto` **85ms**，两条均逐字正确；非法引擎回 `stt.error` 且保持原引擎；异步切换只改当前会话、不污染全局/其他 client；普通与 `?mini=1` 页面 0 JS 报错 |
 | WS 常驻心跳（P4.7） | 真实 Chromium（生产 8790，`hpWsConfig={heartbeatMs:600,pongTimeoutMs:400}`）：开页自动连接后 1.8s 内 **3 ping / 3 pong**、0 关闭、0 JS 报错；CDP 断网 1.2s 期间提示「连接无响应，正在重连…」并退避重试，恢复网络后自动重连成功（opens=2、pings=6/pongs=5、连接恢复「已连接 · Hermes」、0 JS 报错） |
 | 连续对话实用化（P4.3） | 约 0.52s 的「你好」自动提交 WAV（118KB）→ 本地 STT 1.14s 转写「你好」→ 回复并播完 2 段；实时电平峰值 1.0，标题 `[连续]` → `[听你说]` → `[连续]` 切换正确；0.28s 短促发音触发「刚才太短了，请再说一次」并回待机；吞掉 `voice.end` 后 1s 看门狗触发「识别超时了，请再说一次」并恢复，下一句仍可正常对话；安静回声 0 误打断、大声插话仍能打断并开启新回复；0 JS 报错 |
 | 按住说话松手 → 收到转写 | 真实口语语音（约 5.6s）**1.36s**（P6.13 `small`；5–7s 样本旧 `base` 平均 0.61s）；25 字 live 样本 **1.75s**（含首次加载，相似度 1.000；验收门槛 ≤ 2.0s） |
@@ -212,9 +215,9 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | 真实浏览器人工验收 | P3.1 工具/审批 **40/40**；Gate P2 语音 **40/40** |
 | 真实 Electron 验收 | **43/43**（冷启动、透明角 alpha=0、置顶、OS 拖拽、最小化、真实聊天、离线恢复、退出） |
 | 真实 Hermes Dashboard 验收 | **28/28**（侧栏标签、iframe 尺寸、真实聊天、刷新恢复、深链、0 JS 报错） |
-| 自动化测试 | 全量 **320 passed**（非 live 309 + live 11）；Node 单测 **107/107**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/待机静养/动作衔接 20/20、对话在场节奏 9/9、闲时自处调度 8/8、舞台时钟 8/8） |
+| 自动化测试 | 全量 **328 passed**（非 live 317 + live 11）；Node 单测 **107/107**（含连续语音 VAD 16/16、播放引擎 11/11、重连/心跳 12/12、情绪/微动作/待机静养/动作衔接 20/20、对话在场节奏 9/9、闲时自处调度 8/8、舞台时钟 8/8） |
 
-工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D38），对话在场节奏场景分析与闲时自处见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)。
+工程上每个节点都按 **红测先行 → 实现转绿 → 真实环境验收 → 文档同步** 推进，关键取舍记在 [`docs/decisions.md`](docs/decisions.md)（D1–D39），对话在场节奏场景分析与闲时自处见 [`docs/dialogue-presence.md`](docs/dialogue-presence.md)。
 
 ---
 
@@ -239,7 +242,7 @@ hermes dashboard --no-open --skip-build    # 启动 Dashboard（默认 9119）
 | `HERMES_PERSON_HOST` | `127.0.0.1` | 陪伴端监听地址 |
 | `HERMES_PERSON_PORT` | `8790` | 陪伴端端口 |
 | `HERMES_PERSON_STT_WARMUP` | `1` | 设为 `0` 关闭启动时 STT 预热 |
-| `HERMES_PERSON_STT_ENGINE` | `faster_whisper` | STT 引擎：`faster_whisper`（默认）/ `tinyasr` / `auto`（有 TinyASR 就优先用，否则静默回退 faster-whisper）；`tinyasr` 缺失或加载失败会告警并回退 `small→base`；非法值回默认 |
+| `HERMES_PERSON_STT_ENGINE` | `faster_whisper` | STT 引擎：`faster_whisper`（默认）/ `tinyasr` / `auto`（有 TinyASR 就优先用，否则静默回退 faster-whisper）；`tinyasr` 缺失或加载失败会告警并回退 `small→base`；非法值回默认。网页下拉框选择只覆盖当前浏览器会话，不改此环境变量/全局配置 |
 | `HERMES_PERSON_STT_MODEL` | `small` | faster-whisper 模型；设为 `base` 回退旧模型（快约 0.9s/句，但口语错别字明显更多） |
 | `HERMES_PERSON_STT_BEAM` | `3` | faster-whisper beam size；`1` 最快但准确率略降，`5` 更慢 |
 | `HERMES_PERSON_STT_THREADS` | `0` | CPU 线程数；faster-whisper `0` = 自动取 `min(8, CPU 核数)`；TinyASR `0` = 用默认 4 线程 |
@@ -347,7 +350,7 @@ Hermes Agent 内核（工具 / 技能 / 记忆 / cron / 审批）
 ```bash
 HERMES_PY="/path/to/hermes/venv/bin/python"
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q -m "not live"
-# 309 passed, 11 deselected（含 test_stt_tinyasr.py 14 条非 live）
+# 317 passed, 11 deselected（含 test_stt_tinyasr.py 14 条、test_stt_engine_ui.py 8 条非 live）
 # 可选 TinyASR live（需先跑 scripts/install_tinyasr.sh）：
 # HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests/test_stt_tinyasr.py -m live -q
 ```
@@ -356,7 +359,7 @@ HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/
 
 ```bash
 HERMES_PY="$HERMES_PY" uv run --python "$HERMES_PY" --with pytest -m pytest app/tests -q
-# 320 passed
+# 328 passed
 ```
 
 **Node 单测**
@@ -382,7 +385,7 @@ node --test app/tests/test_stage_clock.js   # 舞台分镜按音频时钟/词边
 - **依赖本机 Hermes**：这是一个本地前端，不是云端托管服务；需要本机 Gateway 与 8790 后端在线。Electron 只是轻壳，服务没起时会先显示离线页并自动探测恢复。
 - **Dashboard 形态**：Hermes v1.1.2 推荐迁移到 Gateway Webapp，Dashboard 顶部有弃用横幅；当前 Dashboard 插件仍正常可用，Webapp 版适配尚未做。
 - **Electron 分发**：当前是开发态 `npm start`，未做安装包打包、签名与公证；不注册系统开机自启。
-- **语音依赖**：TTS 走 `edge_tts` 需要联网；离线时文字聊天与表情动作仍可用，语音合成会失败。STT 复用 Hermes venv 里的 `faster-whisper` 包但不走 Hermes 转写配置，默认 `small`（`Systran/faster-whisper-small` 模型需在本机缓存，约 473MB；未缓存自动回退 `base`，启动日志会提示）。`small` 比 `base` 平均慢约 0.9s/句（5–7s 口语样本实测 1.53s vs 0.61s），口语 CER 从 9.3% 降到 3.0%；如嫌慢可设 `HERMES_PERSON_STT_MODEL=base` 或 `HERMES_PERSON_STT_BEAM=1`。P6.15 起可选 TinyASR（`HERMES_PERSON_STT_ENGINE=tinyasr|auto`）：需本机 Rust 构建一次、artifacts 在 `app/cache/tinyasr` 约 51MB（含模型），缺失/异常自动回退 faster-whisper；本轮只用 TTS 多音色/合成噪声与真实 WS 样本验证，尚未用真实麦克风/用户本人音色验收，因此默认仍保持 `faster_whisper small`，是否切换由用户真实录音后再定。
+- **语音依赖**：TTS 走 `edge_tts` 需要联网；离线时文字聊天与表情动作仍可用，语音合成会失败。STT 复用 Hermes venv 里的 `faster-whisper` 包但不走 Hermes 转写配置，默认 `small`（`Systran/faster-whisper-small` 模型需在本机缓存，约 473MB；未缓存自动回退 `base`，启动日志会提示）。`small` 比 `base` 平均慢约 0.9s/句（5–7s 口语样本实测 1.53s vs 0.61s），口语 CER 从 9.3% 降到 3.0%；如嫌慢可设 `HERMES_PERSON_STT_MODEL=base` 或 `HERMES_PERSON_STT_BEAM=1`。P6.15 起可选 TinyASR（`HERMES_PERSON_STT_ENGINE=tinyasr|auto`）：需本机 Rust 构建一次、artifacts 在 `app/cache/tinyasr` 约 51MB（含模型），缺失/异常自动回退 faster-whisper；本轮只用 TTS 多音色/合成噪声与真实 WS 样本验证，尚未用真实麦克风/用户本人音色验收，因此默认仍保持 `faster_whisper small`，是否切换由用户真实录音后再定。P6.16 起网页输入框上方有「语音识别」下拉框（默认选 faster-whisper small），可按浏览器会话切到 TinyASR 或自动，偏好存 localStorage；切换不写回 `HERMES_PERSON_STT_ENGINE`、不改 Hermes，也不持久化到服务端配置文件。
 - **表演规则边界**：情绪与微动作由服务端纯规则 + 模型标签增强决定（P5.1–P5.3），不是深层语义模型；P6.11 起取消跨轮 mood 染色，改为本轮短余温回落 neutral；P6.12 闲时活动只用现有立绘表情/动作（想事情、打盹、伸懒腰），因立绘没有手臂/手掌/手机素材，暂未实现「刷手机」；长回复微动作仅在主动作结束时生效（主动作进行中跳过），反讽/复合情绪与更细的节奏留待后续。
 - **立绘素材**：仓库自带一套白裙少女 2D 分层素材（`app/static/assets/`）；替换角色需要按现有 `rig-body.webp` + `rig-head-<表情>.webp` 命名与对位关系替换，并同步调整 `rig.js` / `rig.css`。
 

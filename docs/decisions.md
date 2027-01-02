@@ -523,3 +523,21 @@
   - 产物：`/tmp/hermes-person-p615.log`、`/tmp/hp_8791.pid`、`/tmp/hp_p615_ws_accept.py`、`/tmp/hp_p615_ws_accept.json`、`/tmp/hp_p615_page_check.py`、`/tmp/hp_p615_page_check.json`。
 - 边界：默认引擎未切换；真实麦克风/用户本人音色尚未验收；TinyASR 仅支持 macOS/Linux，首次安装需 Rust 工具链；模型与动态库不入库（`app/cache/` gitignored）；继续沿用「说完一段再识别」而非边说边流式识别。
 - 结论：**P6.15 PASS**。默认 faster-whisper small 行为不变，`HERMES_PERSON_STT_ENGINE=tinyasr|auto` 可启用 TinyASR（缺失/异常自动回退），真实 8791 WS 5.6s 口语 78–83ms 返回且干净/噪声均逐字正确；Python 非 live 309 + live 11、Node 107 全绿，真实页面 0 JS 报错。
+
+
+## D39（P6.16 定稿，2027-01-02）：网页「语音识别」STT 引擎下拉框（只改当前会话 + 浏览器偏好，不触 Hermes/全局）
+
+- 背景：用户确认 ASR/TTS 全部在 hermes-person 项目内、不改 Hermes 后，要求在网页上增加下拉框切换 STT 引擎（默认 faster-whisper small / TinyASR / auto）。
+- 决定：
+  - **配置归一单一实现**：`app/config.py` 新增 `normalize_stt_engine(value)`（strip/lower/`-`→`_`，不在 `STT_ENGINE_CHOICES` 返回 None），`load_settings` 与 `server` 共用，避免两处规则漂移。
+  - **只改当前 `ChatSession`**：`server.ChatSession` 新增 `stt_state()`（`engine/choices/tinyasr_available`，可用性实时调用 `tinyasr_stt.is_available(settings)`，只检查文件存在，廉价）与 `set_stt_engine(engine)`（`dataclasses.replace(self.settings, stt_engine=normalized)` 替换会话引用，绝不就地改 `get_settings()` 共享单例）。两处均只影响该 `client_id` 会话。
+  - **WS 协议**：`hello` 新增可选 `stt_engine`（合法偏好直接应用到该会话，非法忽略），`hello.ok` 新增 `stt` 描述；新增 `stt.set{engine}` → 合法回直达 `stt.state{engine, choices, tinyasr_available}`，非法回直达 `stt.error{message}` 且原引擎不变。所有消息不进入 RunBuffer/seq，避免污染断线续传。
+  - **前端**：`index.html` 在输入框上方增加 `.voice-options`（`<label for="sttEngine">语音识别</label>` + `<select id="sttEngine" disabled>` + `#sttNote`），选项顺序/值 `faster_whisper` / `tinyasr` / `auto`；初始禁用，`hello.ok.stt` 到达后按服务端状态启用并显示提示（faster-whisper small / TinyASR 已就绪 / TinyASR 未安装，将回退 / 优先 TinyASR / 用 faster-whisper）。`app.js`：`change` 发 `stt.set`，收到 `stt.state` 应用并保存 localStorage `hermes-person.stt_engine.v1`；`stt.error` 回退并 `addSys` 提示；`onSocketClosed` 禁用；`connect()` 的 `hello` 携带已保存偏好，新会话/刷新后服务端直接应用，若偏好非法服务端忽略并回写实际引擎；TinyASR 未安装时不隐藏/不禁选，文案标注「未安装」并提示会回退（与后端回退策略一致）。`?mini=1` 增加紧凑样式。
+  - **缓存版本**：静态资源版本统一从 `20270101-14` 升到 `20270102-15`，同步更新 `test_rig_transition_markup.py` 断言。
+- 取舍：选择「按浏览器会话 + localStorage」而不是服务端全局配置，避免多个标签页/客户端互相切换、避免写配置文件；也不改 `HERMES_PERSON_STT_ENGINE` 环境变量。服务端不持久化对话式偏好，浏览器每次 `hello` 重放；无 JS 依赖，保持单文件原生实现。
+- 自动化：红测独立提交 `b02aaff`（新 `app/tests/test_stt_engine_ui.py` 8 条 + 版本断言更新，首跑 10 failed）；实现转绿：新文件 + 相关 16 passed；全量 Python 非 live **317 passed, 11 deselected**，live **11 passed, 317 deselected**（合计 328），Node **107/107**。
+- 真实 8791 验收（PID 66434，env 默认 `faster_whisper`，TinyASR 已安装；日志 `/tmp/hermes-person-p616.log`）：
+  - WS `/tmp/hp_p616_ws_accept.py`：初始 `hello.stt={engine:faster_whisper, choices:[faster_whisper,tinyasr,auto], tinyasr_available:true}`；`stt.set tinyasr` 后 s1 干净 5.6s `voice.end`→`transcript` **224ms**（TinyASR 冷加载，逐字正确）；`stt.set auto` 后 n1 12dB 噪声 **85ms**（逐字正确）；非法 `whisper-turbo` → `stt.error` 且 hello 仍为 `auto`；新连接 `hello.stt_engine=TinyASR` 归一应用为 `tinyasr`。
+  - CDP 页面 `/tmp/hp_p616_page_check.py`（`/tmp/hp_p616_accept.png`）与 mini `/tmp/hp_p616_mini_check.py`（`/tmp/hp_p616_mini.png`）：初始下拉框 `faster_whisper`/提示 `faster-whisper small`/localStorage 空；选 TinyASR → `TinyASR 已就绪`、localStorage `tinyasr`；清 sessionStorage `hp_client_id` + reload 模拟全新会话 → hello 带偏好自动恢复 `TinyASR`（服务端日志 `ws stt.set engine=tinyasr`）；切 `auto` → `优先 TinyASR`；两页面 window errors 0 / CDP errors 0。
+- 边界：偏好仅存当前浏览器 localStorage（换浏览器/清站点数据回环境变量默认）；不改 Hermes、不写服务端配置文件、不重启服务；TinyASR 未安装机器仍可见选项但会回退 faster-whisper；默认仍 faster-whisper small，真实麦克风/用户本人音色验收前不切默认。
+- 结论：**P6.16 PASS**。

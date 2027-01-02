@@ -985,3 +985,25 @@ D3 无需回退到「状态机 + 关键词情绪规则」。
 对比 P6.13 的 8790 small 同两样本 1364ms、n1 有「又→就」1 字差：P6.15 约 **17×** 提速，且干净/噪声均逐字正确。页面加载冒烟（`/tmp/hp_p615_page_check.py`）：`已连接 · Hermes`、`sendBtn.disabled=false`、window 异常 0、CDP 异常 0。
 
 **结论：P6.15 PASS**。默认仍 `faster_whisper small`（行为不变），`tinyasr`/`auto` 可按需启用并自动回退；真实 8791 WS 语音 78–83ms 返回且逐字正确；Python 320（309 非 live + 11 live）/Node 107 全绿，真实页面 0 JS 报错。真实麦克风/用户本人音色样本仍待提供后再决定是否切默认。详见 D38。
+
+
+## P6.16 网页 STT 引擎下拉框与真实 8791 验收（2027-01-02）
+
+**目标**：在网页输入框上方加「语音识别」下拉框，可不重启地切换当前会话 STT 引擎（`faster_whisper small` / `TinyASR` / `auto`），偏好存浏览器 localStorage，不改 Hermes/全局配置。
+
+**实现**：`app/config.py` 新增 `normalize_stt_engine()`；`app/server.py` 新增 `ChatSession.stt_state()` / `set_stt_engine()`（`replace` 只换当前会话 settings）、`hello.stt_engine` 偏好、`hello.ok.stt`、WS `stt.set` → `stt.state` / `stt.error`；`app/static/index.html` 增加 `.voice-options`（`#sttEngine` 三选项 + `#sttNote`，连接前禁用）+ mini 紧凑样式，静态资源版本 `20270102-15`；`app/static/app.js` 应用 `hello.ok.stt`、`change` 发 `stt.set`、`stt.state` 存 localStorage、断线禁用、重连 hello 带偏好、`stt.error` 回退提示。
+
+**自动化**：新 `app/tests/test_stt_engine_ui.py` 8 条红测（`b02aaff`）→ 转绿；Python 非 live **317 passed / 11 deselected**（11.5s），live **11 passed / 317 deselected**（38.5s），合计 **328**；Node **107/107**（140ms）。
+
+**真实 8791 验收**（PID 66434，启动 env 默认 `faster_whisper`，TinyASR 已装；`/tmp/hermes-person-p616.log`）：
+- 启动：`STT 模型已加载: small`，预热 574ms。
+- WS `/tmp/hp_p616_ws_accept.py`：
+  - `hello.ok.stt = {engine: faster_whisper, choices: [faster_whisper, tinyasr, auto], tinyasr_available: true}`
+  - `stt.set tinyasr` → s1 干净 5.6s（179,022 bytes）：`voice.end`→`transcript` **224ms**（TinyASR 首次冷加载，日志 `TinyASR 模型已加载 ... api=v10`、`STT ok 224ms`），逐字正确；
+  - `stt.set auto` → n1 12dB 噪声（178,988 bytes）：**85ms**（日志 `STT ok 85ms`），逐字正确；
+  - 非法 `stt.set whisper-turbo` → `stt.error`，随后 `hello.ok.stt.engine` 仍为 `auto`；
+  - 新连接 `hello{stt_engine:"TinyASR"}` → `hello.ok.stt.engine="tinyasr"`（归一 + 应用）。
+- 页面 CDP（`/tmp/hp_p616_page_check.py`，headless Chromium，0 window/CDP 错误；截图 `/tmp/hp_p616_accept.png`）：初始下拉框 `faster_whisper`/提示 `faster-whisper small`/localStorage 空 → 选 `TinyASR` 提示 `TinyASR 已就绪`、localStorage `tinyasr` → 清 `sessionStorage.hp_client_id` 后刷新（全新服务端会话）仍自动恢复 `TinyASR`（日志 `ws stt.set engine=tinyasr`）→ 切 `auto` 提示 `优先 TinyASR`。
+- `?mini=1` CDP（`/tmp/hp_p616_mini_check.py`，截图 `/tmp/hp_p616_mini.png`）：同样流程全过，下拉框/提示单行紧凑显示，0 JS 报错。
+
+**结论：P6.16 PASS**。详见 D39。

@@ -19,6 +19,7 @@ import os
 import re
 import time
 from collections import OrderedDict, deque
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -27,7 +28,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.catalog import catalog_dict
-from app.config import APP_DIR, Settings, get_settings
+from app.config import APP_DIR, STT_ENGINE_CHOICES, Settings, get_settings, normalize_stt_engine
 from app.director import APPROVAL_CHOICES, STAGE_INSTRUCTIONS, Director
 from app.hermes_runs import (
     TERMINAL_EVENTS,
@@ -38,6 +39,7 @@ from app.hermes_runs import (
     stream_events,
 )
 import app.stt as stt_mod
+import app.tinyasr_stt as tinyasr_stt
 import app.tts as tts_mod
 from app.stt import transcribe_bytes
 from app.tts import FOLLOWUP_SOFT_MIN_LEN, IDLE_FLUSH_S, IDLE_MIN_LEN, TAIL_IDLE_S, IncrementalSplitter, SOFT_MIN_LEN, cache_key, start_stream, stream_url, words_for_text
@@ -573,13 +575,34 @@ class ChatSession:
         for m in msgs:
             await self.send(m, record=record)
 
+    def stt_state(self) -> dict:
+        """P6.16：当前会话的 STT 下拉框状态；tinyasr 可用性按文件是否存在实时探测。"""
+        return {
+            "engine": self.settings.stt_engine,
+            "choices": list(STT_ENGINE_CHOICES),
+            "tinyasr_available": bool(tinyasr_stt.is_available(self.settings)),
+        }
+
+    def set_stt_engine(self, engine: Any) -> str | None:
+        """切换本会话 STT 引擎；返回归一后的引擎名，非法返回 None。不修改全局 get_settings()。"""
+        normalized = normalize_stt_engine(engine)
+        if normalized is None:
+            return None
+        if normalized != self.settings.stt_engine:
+            self.settings = replace(self.settings, stt_engine=normalized)
+            log.info("ws stt.set engine=%s", normalized)
+        return normalized
+
     async def handle(self, msg: Any, websocket: WebSocket | None = None) -> None:
         if not isinstance(msg, dict):
             return
         mtype = msg.get("type")
         if mtype == "hello":
+            if "stt_engine" in msg:
+                self.set_stt_engine(msg.get("stt_engine"))
             await self._send_direct(websocket, {
                 "type": "hello.ok", "catalog": catalog_dict(), "session_id": self.settings.session_id,
+                "stt": self.stt_state(),
             })
         elif mtype == "ping":
             # P4.7/P6.6：前端常驻心跳；立即回 pong 给请求方，不进入 run 缓冲、不占续传 seq、不写日志
@@ -604,6 +627,14 @@ class ChatSession:
             await self.on_voice_chunk(msg.get("data"))
         elif mtype == "voice.end":
             await self.on_voice_end(msg.get("mime"))
+        elif mtype == "stt.set":
+            engine = self.set_stt_engine(msg.get("engine"))
+            if engine is None:
+                await self._send_direct(websocket, {
+                    "type": "stt.error", "message": "不支持的语音识别引擎",
+                })
+            else:
+                await self._send_direct(websocket, {"type": "stt.state", **self.stt_state()})
         # 未知类型忽略
 
     async def _stop_run_quietly(self, run_id: str | None) -> None:

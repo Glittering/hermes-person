@@ -23,6 +23,12 @@ STT_ENGINE_CHOICES = ("faster_whisper", "tinyasr", "auto")
 DEFAULT_TINYASR_BEAM = 4  # P6.14 基准：beam4 与 beam1 CER 相同，beam4 更稳
 
 
+def normalize_stt_engine(value: object) -> str | None:
+    """归一 STT 引擎名：小写、连字符转下划线；不在白名单返回 None。"""
+    raw = str(value or "").strip().lower().replace("-", "_")
+    return raw if raw in STT_ENGINE_CHOICES else None
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     """解析 KEY=VALUE 形式的 .env（忽略注释/空行，去掉成对引号）。"""
     out: dict[str, str] = {}
@@ -151,8 +157,7 @@ def load_settings(hermes_home: str | os.PathLike | None = None) -> Settings:
         return value if value >= 1 else default
 
     stt_model = str(env_get("HERMES_PERSON_STT_MODEL", default=DEFAULT_STT_MODEL)).strip() or DEFAULT_STT_MODEL
-    raw_engine = str(env_get("HERMES_PERSON_STT_ENGINE", default=DEFAULT_STT_ENGINE)).strip().lower().replace("-", "_")
-    stt_engine = raw_engine if raw_engine in STT_ENGINE_CHOICES else DEFAULT_STT_ENGINE
+    stt_engine = normalize_stt_engine(env_get("HERMES_PERSON_STT_ENGINE", default=DEFAULT_STT_ENGINE)) or DEFAULT_STT_ENGINE
     raw_tiny_dir = str(env_get("HERMES_PERSON_TINYASR_DIR", default="")).strip()
     tinyasr_dir = Path(raw_tiny_dir).expanduser() if raw_tiny_dir else APP_DIR / "cache" / "tinyasr"
 
